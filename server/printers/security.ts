@@ -165,7 +165,7 @@ export function validateCameraUrl(
   const effectivePort = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
   const portCheck = validatePrinterPort(effectivePort, effectivePort, options);
   if (!portCheck.ok) {
-    return portCheck;
+    return { ok: false, error: portCheck.error };
   }
   return { ok: true, url: parsed.toString() };
 }
