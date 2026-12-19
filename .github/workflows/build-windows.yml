@@ -2,16 +2,6 @@ name: Build Jarvis Windows EXE
 
 on:
   workflow_dispatch:
-    inputs:
-      target:
-        description: Build target
-        required: true
-        default: all
-        type: choice
-        options:
-          - all
-          - nsis
-          - portable
   push:
     tags:
       - 'v*'
@@ -66,14 +56,7 @@ jobs:
         run: |
           if (-not $env:CSC_LINK) { Remove-Item env:CSC_LINK -ErrorAction SilentlyContinue }
           if (-not $env:CSC_KEY_PASSWORD) { Remove-Item env:CSC_KEY_PASSWORD -ErrorAction SilentlyContinue }
-          $target = "${{ github.event.inputs.target }}"
-          if ($target -eq "nsis") {
-            node scripts/build-electron.mjs --skip-root-install --skip-build --skip-electron-install --nsis
-          } elseif ($target -eq "portable") {
-            node scripts/build-electron.mjs --skip-root-install --skip-build --skip-electron-install --portable
-          } else {
-            node scripts/build-electron.mjs --skip-root-install --skip-build --skip-electron-install
-          }
+          node scripts/build-electron.mjs --skip-root-install --skip-build --skip-electron-install
 
       - name: Inspect Authenticode signature status
         id: sign_audit
