@@ -17,34 +17,48 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-windows:
+  build-and-test:
+    name: Build & Smoke Test Windows Package
     runs-on: windows-latest
+    permissions:
+      contents: read
+
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Setup Node.js LTS
-        uses: actions/setup-node@v4
+      - name: Setup Node.js 22 LTS
+        uses: actions/setup-node@1d0ff469b7ec7b3cb9d8673fde0c81c44821de2a # v4.2.0
         with:
           node-version: '22'
+          cache: 'npm'
 
-      - name: Install root dependencies
-        run: npm install --legacy-peer-deps --no-audit --no-fund
+      - name: Deterministic root dependency install
+        run: npm ci --no-audit --no-fund
 
-      - name: Install Electron dependencies
-        run: npm --prefix electron install --no-audit --no-fund
+      - name: Deterministic Electron dependency install
+        run: npm --prefix electron ci --no-audit --no-fund
 
-      - name: Run TypeScript check, production build, and test suites
+      - name: Validate release tag version parity (tag builds only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          node scripts/prepare-release-notes.mjs --tag "${{ github.ref_name }}" --skip-artifacts
+
+      - name: Run TypeScript check, production build, and full test suite
         run: |
           npm run lint
           npm run build
           npm run test:all
 
-      - name: Build Jarvis Windows EXE
+      - name: Build Jarvis Windows Binaries
         shell: pwsh
+        env:
+          CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
         run: |
           $target = "${{ github.event.inputs.target }}"
           if ($target -eq "nsis") {
@@ -55,32 +69,90 @@ jobs:
             node scripts/build-electron.mjs --skip-root-install --skip-build --skip-electron-install
           }
 
-      - name: Verify checksums and prepare release notes
+      - name: Inspect Authenticode signature status
+        id: sign_audit
         shell: pwsh
         run: |
+          $exes = Get-ChildItem -Path electron/dist-installer -Filter "*.exe"
+          $allSigned = $true
+          foreach ($exe in $exes) {
+            $sig = Get-AuthenticodeSignature -FilePath $exe.FullName
+            Write-Host "Signature for $($exe.Name): Status=$($sig.Status), Subject=$($sig.SignerCertificate.Subject)"
+            if ($sig.Status -ne "Valid") {
+              $allSigned = $false
+            }
+          }
+          $status = if ($allSigned -and $exes.Count -gt 0) { "signed" } else { "unsigned" }
+          Write-Host "Overall release signature status: $status"
+          "signed_status=$status" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Run Windows release smoke test suite
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File scripts/test-windows-release.ps1
+
+      - name: Generate release notes and metadata
+        shell: pwsh
+        run: |
+          $signedStatus = "${{ steps.sign_audit.outputs.signed_status }}"
           if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
-            node scripts/prepare-release-notes.mjs --tag "${{ github.ref_name }}"
+            node scripts/prepare-release-notes.mjs --tag "${{ github.ref_name }}" --signed-status "$signedStatus"
           } else {
-            node scripts/prepare-release-notes.mjs
+            node scripts/prepare-release-notes.mjs --signed-status "$signedStatus"
           }
 
-      - name: Upload Windows EXE artifacts
-        uses: actions/upload-artifact@v4
+      - name: Upload Windows distribution artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: jarvis-windows-exe
           path: |
             electron/dist-installer/*.exe
             electron/dist-installer/SHA256SUMS.txt
             electron/dist-installer/release-notes.md
+            electron/dist-installer/release-env.json
           if-no-files-found: error
 
-      - name: Publish GitHub Release (tags only)
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-and-test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: jarvis-windows-exe
+          path: dist-release
+
+      - name: Re-verify SHA256 checksums before publication
+        run: |
+          cd dist-release
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Determine release channel (stable vs prerelease)
+        id: channel
+        run: |
+          IS_PRERELEASE=$(node -e "const meta = require('./dist-release/release-env.json'); console.log(meta.isPrerelease);")
+          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            echo "make_latest=false" >> "$GITHUB_OUTPUT"
+            echo "channel_name=Pre-release" >> "$GITHUB_OUTPUT"
+          else
+            echo "make_latest=true" >> "$GITHUB_OUTPUT"
+            echo "channel_name=Stable" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           name: "Jarvis ${{ github.ref_name }}"
-          body_path: electron/dist-installer/release-notes.md
+          body_path: dist-release/release-notes.md
+          prerelease: ${{ steps.channel.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ steps.channel.outputs.make_latest }}
           generate_release_notes: false
           files: |
-            electron/dist-installer/*.exe
-            electron/dist-installer/SHA256SUMS.txt
+            dist-release/*.exe
+            dist-release/SHA256SUMS.txt

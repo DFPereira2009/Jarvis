@@ -8,12 +8,12 @@
 
 Install and launch Jarvis like any Windows desktop app — **no Node.js, Git, Python, terminal commands, or external database required**.
 
-[![Download Windows Installer](https://img.shields.io/badge/Download-Jarvis--Setup--x64.exe-0ea5e9?style=for-the-badge)](https://github.com/DFPereira2009/Jarvis/releases/latest/download/Jarvis-Setup-x64.exe)
-[![Download Portable](https://img.shields.io/badge/Portable-Jarvis--Portable--x64.exe-10b981?style=for-the-badge)](https://github.com/DFPereira2009/Jarvis/releases/latest/download/Jarvis-Portable-x64.exe)
+[![Download Windows Installer](https://img.shields.io/badge/Download-Jarvis--Setup--1.0.0--x64.exe-0ea5e9?style=for-the-badge)](https://github.com/DFPereira2009/Jarvis/releases/latest/download/Jarvis-Setup-1.0.0-x64.exe)
+[![Download Portable](https://img.shields.io/badge/Portable-Jarvis--Portable--1.0.0--x64.exe-10b981?style=for-the-badge)](https://github.com/DFPereira2009/Jarvis/releases/latest/download/Jarvis-Portable-1.0.0-x64.exe)
 [![All Releases](https://img.shields.io/badge/GitHub-Releases-1e293b?style=for-the-badge)](https://github.com/DFPereira2009/Jarvis/releases)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-38bdf8.svg)](./LICENSE)
-[![Platform: Windows 10/11 x64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0ea5e9.svg)](./docs/windows-desktop.md)
+[![Platform: Windows 10/11 x64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0ea5e9.svg)](./WINDOWS_EXE_GUIDE.md)
 [![Version](https://img.shields.io/badge/Version-1.0.0-0284c7.svg)](./CHANGELOG.md)
 [![CI](https://img.shields.io/badge/CI-Lint%20%2B%20Tests%20%2B%20Build-10b981.svg)](./.github/workflows/ci.yml)
 
@@ -24,7 +24,7 @@ Install and launch Jarvis like any Windows desktop app — **no Node.js, Git, Py
 Jarvis combines hardware-adaptive AI routing, a persistent **SQLite + FTS5 knowledge graph memory**, hardened web research, multi-agent approval controls, and optional **LAN 3D printer integration** (Klipper / Moonraker, OctoPrint, Creality Stock LAN) inside a dedicated Windows desktop window.
 
 > [!NOTE]
-> Looking for a published build? Visit the [Jarvis Releases page](https://github.com/DFPereira2009/Jarvis/releases). If the repository maintainer has not published a tagged release yet, see [How Maintainers Publish a Release](./docs/windows-desktop.md#publishing-an-official-release) or [Build From Source](#3-build-from-source-developers).
+> Looking for a published build? Visit the [Jarvis Releases page](https://github.com/DFPereira2009/Jarvis/releases) or read the comprehensive [Windows Executable Guide](./WINDOWS_EXE_GUIDE.md). If the repository maintainer has not published a tagged release yet, see [How Maintainers Publish a Release](./docs/windows-desktop.md#publishing-an-official-release) or [Build From Source](#3-build-from-source-developers).
 
 ---
 
@@ -32,8 +32,8 @@ Jarvis combines hardware-adaptive AI routing, a persistent **SQLite + FTS5 knowl
 
 | Mode | Download / Command | Best For | Where Data Is Saved |
 | --- | --- | --- | --- |
-| **1. Standard Windows Installer** *(Recommended)* | [`Jarvis-Setup-x64.exe`](https://github.com/DFPereira2009/Jarvis/releases/latest/download/Jarvis-Setup-x64.exe) | Everyday Windows 10 / 11 users | `%APPDATA%\Jarvis\data` *(preserved across updates and uninstalls)* |
-| **2. Portable Windows Edition** | [`Jarvis-Portable-x64.exe`](https://github.com/DFPereira2009/Jarvis/releases/latest/download/Jarvis-Portable-x64.exe) | USB drives, no-install folders, zero admin rights | `Jarvis-Data` folder right next to `Jarvis-Portable-x64.exe` |
+| **1. Standard Windows Installer** *(Recommended)* | [`Jarvis-Setup-1.0.0-x64.exe`](https://github.com/DFPereira2009/Jarvis/releases/latest/download/Jarvis-Setup-1.0.0-x64.exe) | Everyday Windows 10 / 11 users | `%APPDATA%\Jarvis\data` *(preserved across updates and uninstalls)* |
+| **2. Portable Windows Edition** | [`Jarvis-Portable-1.0.0-x64.exe`](https://github.com/DFPereira2009/Jarvis/releases/latest/download/Jarvis-Portable-1.0.0-x64.exe) | USB drives, no-install folders, zero admin rights | `Jarvis-Data` folder right next to `Jarvis-Portable-1.0.0-x64.exe` |
 | **3. Source Build (Developers)** | `npm run dev:desktop` | Contributors editing React / Node / Electron code | `./data` in workspace (or OS AppData in production preview) |
 
 ---
@@ -42,9 +42,9 @@ Jarvis combines hardware-adaptive AI routing, a persistent **SQLite + FTS5 knowl
 
 You do **not** need Node.js, npm, Git, Python, or a command prompt.
 
-1. Download **`Jarvis-Setup-x64.exe`** from [GitHub Releases](https://github.com/DFPereira2009/Jarvis/releases/latest/download/Jarvis-Setup-x64.exe).
-2. Double-click **`Jarvis-Setup-x64.exe`** to start the Windows Setup Wizard.
-   - *SmartScreen notice:* Because open-source community releases are currently unsigned, Windows Defender SmartScreen may show *"Windows protected your PC"*. Click **More info → Run anyway** after verifying the file hash against `SHA256SUMS.txt` on the Releases page.
+1. Download **`Jarvis-Setup-1.0.0-x64.exe`** from [GitHub Releases](https://github.com/DFPereira2009/Jarvis/releases/latest/download/Jarvis-Setup-1.0.0-x64.exe).
+2. Double-click **`Jarvis-Setup-1.0.0-x64.exe`** to start the Windows Setup Wizard.
+   - *SmartScreen notice:* Because open-source community releases are currently unsigned, Windows Defender SmartScreen may show *"Windows protected your PC"*. Click **More info → Run anyway** after verifying the file hash against `SHA256SUMS.txt` on the Releases page (`Get-FileHash .\Jarvis-Setup-1.0.0-x64.exe -Algorithm SHA256`).
 3. Choose your installation folder (per-user install by default; administrator elevation is optional) and finish installation.
 4. Launch **Jarvis** from the **Start Menu** or **Desktop shortcut**.
 5. Complete the **First-Launch Setup Wizard**:
@@ -54,7 +54,7 @@ You do **not** need Node.js, npm, Git, Python, or a command prompt.
 
 ### Updating, Backing Up, and Uninstalling
 
-- **Updating:** Download and run the newer `Jarvis-Setup-x64.exe`. Your configuration, encrypted secrets vault, and SQLite memory in `%APPDATA%\Jarvis` are kept intact.
+- **Updating:** Download and run the newer version's setup executable. Your configuration, encrypted secrets vault, and SQLite memory in `%APPDATA%\Jarvis` are kept intact.
 - **Backing Up:** Open **Settings → Storage & Backup → Create Local Backup** (or export a sanitized config JSON without secrets). Backups are stored inside your `backups` folder.
 - **Uninstalling:** Open Windows **Settings → Apps → Installed apps → Jarvis → Uninstall**. The uninstaller removes application binaries and shortcuts while keeping `%APPDATA%\Jarvis` safe so you never lose your memory database by accident (delete that folder manually only if you want a full wipe).
 
@@ -62,9 +62,9 @@ You do **not** need Node.js, npm, Git, Python, or a command prompt.
 
 ## 2. Portable Mode (No Installation Required)
 
-1. Download **`Jarvis-Portable-x64.exe`** from [GitHub Releases](https://github.com/DFPereira2009/Jarvis/releases/latest/download/Jarvis-Portable-x64.exe).
-2. Move **`Jarvis-Portable-x64.exe`** into any writable folder (for example `D:\Apps\Jarvis\` or a USB SSD—avoid read-only folders like `C:\Program Files`).
-3. Double-click **`Jarvis-Portable-x64.exe`**.
+1. Download **`Jarvis-Portable-1.0.0-x64.exe`** from [GitHub Releases](https://github.com/DFPereira2009/Jarvis/releases/latest/download/Jarvis-Portable-1.0.0-x64.exe).
+2. Move **`Jarvis-Portable-1.0.0-x64.exe`** into any writable folder (for example `D:\Apps\Jarvis\` or a USB SSD—avoid read-only folders like `C:\Program Files`).
+3. Double-click **`Jarvis-Portable-1.0.0-x64.exe`**.
 4. Jarvis automatically creates a **`Jarvis-Data`** folder next to the executable containing your `config`, `database` (SQLite memory), `backups`, `logs`, `devices`, and `window-state.json`. Move the folder to another Windows PC and your workspace moves with it.
 
 ---
@@ -114,12 +114,12 @@ You do **not** need Node.js, npm, Git, Python, or a command prompt.
 ```bash
 git clone https://github.com/DFPereira2009/Jarvis.git
 cd Jarvis
-npm install --legacy-peer-deps
-npm --prefix electron install
+npm ci
+npm --prefix electron ci
 ```
 
 > [!TIP]
-> **Windows PowerShell note:** If PowerShell blocks `npm` scripts with *"running scripts is disabled on this system"*, either use **`npm.cmd`** (e.g. `npm.cmd install --legacy-peer-deps`, `npm.cmd run dev:desktop`) or run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once.
+> **Windows PowerShell note:** If PowerShell blocks `npm` scripts with *"running scripts is disabled on this system"*, either use **`npm.cmd`** (e.g. `npm.cmd ci`, `npm.cmd run dev:desktop`) or run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once.
 
 ### Common Developer Commands
 
@@ -129,10 +129,11 @@ npm --prefix electron install
 | `npm run build` | Builds frontend (`dist/`) and bundles production backend (`dist-server/server.mjs`). |
 | `npm run start:desktop` | Launches Electron against the compiled production bundle (without Vite). |
 | `npm run dev:browser` | Optional browser-only dev server for quick UI inspection. |
-| `npm run build:win` | Builds both **`Jarvis-Setup-x64.exe`** and **`Jarvis-Portable-x64.exe`** plus **`SHA256SUMS.txt`** on Windows. |
-| `npm run build:win:nsis` | Builds only the NSIS installer (`Jarvis-Setup-x64.exe`) on Windows. |
-| `npm run build:win:portable` | Builds only the Portable executable (`Jarvis-Portable-x64.exe`) on Windows. |
-| `npm run verify` | Runs TypeScript checks (`tsc --noEmit`), production build, all 6 test suites, and Electron runtime staging validation. |
+| `npm run build:win` | Builds both **`Jarvis-Setup-<version>-x64.exe`** and **`Jarvis-Portable-<version>-x64.exe`** plus **`SHA256SUMS.txt`** on Windows. |
+| `npm run build:win:nsis` | Builds only the NSIS installer on Windows. |
+| `npm run build:win:portable` | Builds only the Portable executable on Windows. |
+| `npm run build:electron:prepare` | Validates bundles, runtime dependencies, and stages `electron/server-runtime/` (cross-platform). |
+| `npm run verify` | Runs TypeScript checks (`tsc --noEmit`), production build, all 6 test suites, and Electron staging validation. |
 
 You can also double-click **`build-windows.bat`** on Windows to execute the automated `.exe` build script.
 
@@ -140,7 +141,8 @@ You can also double-click **`build-windows.bat`** on Windows to execute the auto
 
 ## Documentation
 
-- [Windows Desktop, Packaging & Release Guide](./docs/windows-desktop.md)
+- [Windows Executable & Distribution Guide](./WINDOWS_EXE_GUIDE.md)
+- [Windows Desktop Architecture & Release Details](./docs/windows-desktop.md)
 - [System Architecture](./docs/architecture.md)
 - [Memory Graph & Internet Research](./docs/memory-and-research.md)
 - [Universal 3D Printer Integration](./docs/printer-integration.md)

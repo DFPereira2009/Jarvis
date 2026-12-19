@@ -7,7 +7,7 @@ coverage/
 .vite/
 .eslintcache
 electron/node_modules/
-electron/server-runtime/
+electron/server-runtime/node_modules/
 electron/dist-installer/
 data/
 *.sqlite-wal

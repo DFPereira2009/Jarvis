@@ -1,0 +1,13 @@
+{
+  "name": "jarvis-server-runtime",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "dependencies": {
+    "@google/genai": "^2.4.0",
+    "dotenv": "^17.2.3",
+    "express": "^4.21.2",
+    "qrcode": "^1.5.4",
+    "ws": "^8.23.4"
+  }
+}

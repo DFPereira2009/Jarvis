@@ -11,11 +11,11 @@ Thank you for helping improve Jarvis. This guide covers how to set up a local de
 ## Local Setup
 
 1. Fork and clone the repository.
-2. Install both root and Electron dependencies:
+2. Install both root and Electron dependencies using standard npm:
 
    ```bash
-   npm install
-   npm --prefix electron install
+   npm ci
+   npm --prefix electron ci
    ```
 
 3. Start the desktop application in development mode:
@@ -29,6 +29,13 @@ Thank you for helping improve Jarvis. This guide covers how to set up a local de
 Before opening a pull request, run the full verification suite:
 
 ```bash
+# Run unit & module test suites
+npm test
+
+# Run Electron desktop security and backend lifecycle tests
+npm run test:electron
+
+# Run full cross-platform verification (TypeScript, Vite build, all 6 test suites, and Electron staging)
 npm run verify
 ```
 

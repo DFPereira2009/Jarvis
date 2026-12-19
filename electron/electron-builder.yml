@@ -36,7 +36,7 @@ extraResources:
 win:
   icon: assets/icon.ico
   requestedExecutionLevel: asInvoker
-  artifactName: ${productName}-${arch}.${ext}
+  artifactName: ${productName}-${version}-${arch}.${ext}
   target:
     - target: nsis
       arch:
@@ -60,7 +60,7 @@ nsis:
   installerIcon: assets/icon.ico
   uninstallerIcon: assets/icon.ico
   installerHeaderIcon: assets/icon.ico
-  artifactName: ${productName}-Setup-${arch}.${ext}
+  artifactName: ${productName}-Setup-${version}-${arch}.${ext}
 
 portable:
-  artifactName: ${productName}-Portable-${arch}.${ext}
+  artifactName: ${productName}-Portable-${version}-${arch}.${ext}

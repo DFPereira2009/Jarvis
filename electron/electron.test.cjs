@@ -387,8 +387,8 @@ test('packaging: electron-builder.yml, main.cjs, and loading/error HTML enforce 
     'deleteAppDataOnUninstall: false',
     'createDesktopShortcut: true',
     'createStartMenuShortcut: true',
-    'artifactName: ${productName}-Setup-${arch}.${ext}',
-    'artifactName: ${productName}-Portable-${arch}.${ext}',
+    'artifactName: ${productName}-Setup-${version}-${arch}.${ext}',
+    'artifactName: ${productName}-Portable-${version}-${arch}.${ext}',
     '- main.cjs',
     '- preload.cjs',
     '- backend-manager.cjs',
@@ -476,6 +476,11 @@ test('release: prepare-release-notes validates version parity, extracts CHANGELO
   const electronPkg = JSON.parse(fs.readFileSync(path.join(ELECTRON_DIR, 'package.json'), 'utf-8'));
   const changelog = fs.readFileSync(path.join(ROOT_DIR, 'CHANGELOG.md'), 'utf-8');
 
+  // Verify channel detection
+  assert.equal(mod.isPrereleaseVersion('1.0.0'), false);
+  assert.equal(mod.isPrereleaseVersion('1.0.0-beta.1'), true);
+  assert.equal(mod.isPrereleaseVersion('2.0.0-rc.0'), true);
+
   assert.equal(
     mod.assertReleaseVersionsMatch({
       rootVersion: rootPkg.version,
@@ -496,20 +501,23 @@ test('release: prepare-release-notes validates version parity, extracts CHANGELO
   );
 
   const section = mod.parseChangelogSection(changelog, rootPkg.version);
-  assert.match(section.body, /Jarvis-Setup-x64\.exe/);
+  assert.match(section.body, /Jarvis-Setup-1\.0\.0-x64\.exe/);
 
   const tmpReleaseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-release-sums-'));
   try {
     const setupBuf = Buffer.from('dummy-nsis-binary');
     const portableBuf = Buffer.from('dummy-portable-binary');
-    fs.writeFileSync(path.join(tmpReleaseDir, 'Jarvis-Setup-x64.exe'), setupBuf);
-    fs.writeFileSync(path.join(tmpReleaseDir, 'Jarvis-Portable-x64.exe'), portableBuf);
+    const setupName = `Jarvis-Setup-${rootPkg.version}-x64.exe`;
+    const portableName = `Jarvis-Portable-${rootPkg.version}-x64.exe`;
+
+    fs.writeFileSync(path.join(tmpReleaseDir, setupName), setupBuf);
+    fs.writeFileSync(path.join(tmpReleaseDir, portableName), portableBuf);
 
     const setupHash = crypto.createHash('sha256').update(setupBuf).digest('hex');
     const portableHash = crypto.createHash('sha256').update(portableBuf).digest('hex');
     fs.writeFileSync(
       path.join(tmpReleaseDir, 'SHA256SUMS.txt'),
-      `${setupHash}  Jarvis-Setup-x64.exe\n${portableHash}  Jarvis-Portable-x64.exe\n`,
+      `${setupHash}  ${setupName}\n${portableHash}  ${portableName}\n`,
       'utf-8'
     );
 
@@ -520,13 +528,15 @@ test('release: prepare-release-notes validates version parity, extracts CHANGELO
       version: rootPkg.version,
       changelogBody: section.body,
       checksumsRaw: verified.raw,
+      signedStatus: 'unsigned',
     });
-    assert.match(notes, /Jarvis-Setup-x64\.exe/);
-    assert.match(notes, /Jarvis-Portable-x64\.exe/);
+    assert.match(notes, new RegExp(setupName));
+    assert.match(notes, new RegExp(portableName));
     assert.match(notes, new RegExp(setupHash));
+    assert.match(notes, /Code Signing & Trust/);
 
     // Tampered binary fails checksum verification
-    fs.writeFileSync(path.join(tmpReleaseDir, 'Jarvis-Setup-x64.exe'), Buffer.from('tampered'));
+    fs.writeFileSync(path.join(tmpReleaseDir, setupName), Buffer.from('tampered'));
     assert.throws(() => mod.verifySha256Sums(tmpReleaseDir), /SHA-256 mismatch/);
   } finally {
     fs.rmSync(tmpReleaseDir, { recursive: true, force: true });

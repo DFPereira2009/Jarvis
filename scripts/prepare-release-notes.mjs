@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 /**
  * Validates release version parity, verifies Windows artifact SHA-256 checksums,
+ * determines release channel (stable vs. prerelease), records code-signing status,
  * and builds GitHub Release markdown notes from CHANGELOG.md.
  *
  * Usage:
- *   node scripts/prepare-release-notes.mjs [--tag v1.0.0 | --version 1.0.0] [--out <path>] [--skip-artifacts]
+ *   node scripts/prepare-release-notes.mjs [--tag v1.0.0 | --version 1.0.0] [--out <path>] [--skip-artifacts] [--signed-status <signed|unsigned>]
  */
 
 import crypto from 'node:crypto';
@@ -22,6 +23,11 @@ export function normalizeTagToVersion(tagOrVersion) {
     throw new Error(`Invalid semantic version or tag: "${tagOrVersion}"`);
   }
   return cleaned;
+}
+
+export function isPrereleaseVersion(version) {
+  const norm = normalizeTagToVersion(version);
+  return norm.includes('-');
 }
 
 export function assertReleaseVersionsMatch({ rootVersion, electronVersion, tagOrVersion }) {
@@ -116,16 +122,33 @@ export function verifySha256Sums(installerDir) {
   return { raw, entries };
 }
 
-export function buildReleaseNotes({ version, changelogBody, checksumsRaw = null }) {
+export function buildReleaseNotes({
+  version,
+  changelogBody,
+  checksumsRaw = null,
+  signedStatus = 'unsigned',
+}) {
+  const isPrerelease = isPrereleaseVersion(version);
+  const setupFilename = `Jarvis-Setup-${version}-x64.exe`;
+  const portableFilename = `Jarvis-Portable-${version}-x64.exe`;
+
   const sections = [
-    `## Jarvis v${version} — Windows Desktop Release`,
+    `## Jarvis v${version} ${isPrerelease ? '(Pre-release)' : '— Windows Desktop Release'}`,
+    '',
+    `> **Release Channel:** ${isPrerelease ? '🧪 Pre-release (Preview Build)' : '🌟 Stable Release'}`,
     '',
     '### Quick Windows Downloads (No Node.js, Git, or Python Required)',
     '',
     '| Package | Best For | Behavior |',
     '| --- | --- | --- |',
-    '| **`Jarvis-Setup-x64.exe`** | Most Windows 10/11 users (Recommended) | Standard installation wizard with Start Menu shortcut, Desktop shortcut, clean uninstaller, and persistent storage in `%APPDATA%\\Jarvis`. |',
-    '| **`Jarvis-Portable-x64.exe`** | USB / folder-contained usage without installation | Runs directly from any writable folder without admin rights and stores all data in `<ExecutableFolder>\\Jarvis-Data`. |',
+    `| **\`${setupFilename}\`** | Most Windows 10/11 users (Recommended) | Standard installation wizard with Start Menu shortcut, Desktop shortcut, clean uninstaller, and persistent storage in \`%APPDATA%\\Jarvis\`. |`,
+    `| **\`${portableFilename}\`** | USB / folder-contained usage without installation | Runs directly from any writable folder without admin rights and stores all data in \`<ExecutableFolder>\\Jarvis-Data\`. |`,
+    '',
+    '### Code Signing & Trust',
+    '',
+    signedStatus === 'signed'
+      ? '✅ **Authenticode Signed**: These executables are digitally signed with an Authenticode code-signing certificate.'
+      : '⚠️ **Unsigned Community Open-Source Build**: Windows Defender SmartScreen may display a warning (*"Windows protected your PC"*). Click **"More info" → "Run anyway"** after verifying the SHA-256 checksum below.',
     '',
     '### What’s Included',
     '',
@@ -143,7 +166,7 @@ export function buildReleaseNotes({ version, changelogBody, checksumsRaw = null 
       '',
       'Verify on Windows PowerShell:',
       '```powershell',
-      'Get-FileHash .\\Jarvis-Setup-x64.exe -Algorithm SHA256',
+      `Get-FileHash .\\${setupFilename} -Algorithm SHA256`,
       '```'
     );
   }
@@ -156,8 +179,10 @@ function parseArgs(argv) {
     tag: null,
     version: null,
     out: path.join(ROOT_DIR, 'electron', 'dist-installer', 'release-notes.md'),
+    envOut: path.join(ROOT_DIR, 'electron', 'dist-installer', 'release-env.json'),
     installerDir: path.join(ROOT_DIR, 'electron', 'dist-installer'),
     skipArtifacts: false,
+    signedStatus: process.env.JARVIS_SIGNED_STATUS || 'unsigned',
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -168,8 +193,12 @@ function parseArgs(argv) {
       parsed.version = argv[++i];
     } else if (arg === '--out' && argv[i + 1]) {
       parsed.out = path.resolve(argv[++i]);
+    } else if (arg === '--env-out' && argv[i + 1]) {
+      parsed.envOut = path.resolve(argv[++i]);
     } else if (arg === '--installer-dir' && argv[i + 1]) {
       parsed.installerDir = path.resolve(argv[++i]);
+    } else if (arg === '--signed-status' && argv[i + 1]) {
+      parsed.signedStatus = argv[++i];
     } else if (arg === '--skip-artifacts') {
       parsed.skipArtifacts = true;
     }
@@ -192,6 +221,7 @@ export function runPrepareReleaseNotes(argv = process.argv.slice(2)) {
   });
 
   const { body } = parseChangelogSection(changelog, version);
+  const isPrerelease = isPrereleaseVersion(version);
 
   let checksumsRaw = null;
   if (!opts.skipArtifacts) {
@@ -206,12 +236,27 @@ export function runPrepareReleaseNotes(argv = process.argv.slice(2)) {
     version,
     changelogBody: body,
     checksumsRaw,
+    signedStatus: opts.signedStatus,
   });
 
   fs.mkdirSync(path.dirname(opts.out), { recursive: true });
   fs.writeFileSync(opts.out, markdown, 'utf-8');
-  console.log(`==> Wrote GitHub Release notes for v${version} to ${path.relative(ROOT_DIR, opts.out)}`);
-  return { version, outPath: opts.out };
+
+  const metadata = {
+    version,
+    tag: `v${version}`,
+    isPrerelease,
+    channel: isPrerelease ? 'prerelease' : 'stable',
+    signedStatus: opts.signedStatus,
+    setupFile: `Jarvis-Setup-${version}-x64.exe`,
+    portableFile: `Jarvis-Portable-${version}-x64.exe`,
+    releaseNotesPath: opts.out,
+  };
+  fs.mkdirSync(path.dirname(opts.envOut), { recursive: true });
+  fs.writeFileSync(opts.envOut, `${JSON.stringify(metadata, null, 2)}\n`, 'utf-8');
+
+  console.log(`==> Wrote GitHub Release notes for v${version} (${metadata.channel}) to ${path.relative(ROOT_DIR, opts.out)}`);
+  return metadata;
 }
 
 const isEntrypoint =

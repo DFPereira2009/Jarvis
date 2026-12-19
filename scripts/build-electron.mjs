@@ -202,6 +202,7 @@ function stageServerRuntime(rootPkg, targetVersion) {
     }
     deps[name] = version;
   }
+  const runtimePkgPath = path.join(RUNTIME_DIR, 'package.json');
   const runtimePkg = {
     name: 'jarvis-server-runtime',
     private: true,
@@ -209,12 +210,15 @@ function stageServerRuntime(rootPkg, targetVersion) {
     type: 'module',
     dependencies: deps,
   };
-  fs.writeFileSync(path.join(RUNTIME_DIR, 'package.json'), `${JSON.stringify(runtimePkg, null, 2)}\n`, 'utf-8');
+  fs.writeFileSync(runtimePkgPath, `${JSON.stringify(runtimePkg, null, 2)}\n`, 'utf-8');
+
   if (!flags.skipInstall) {
+    const hasLockfile = fs.existsSync(path.join(RUNTIME_DIR, 'package-lock.json'));
+    const installSubcmd = hasLockfile ? 'ci' : 'install';
     runStep(
-      'Installing server runtime dependencies (--omit=dev)',
+      `Installing server runtime dependencies (npm ${installSubcmd} --omit=dev)`,
       npmCmd,
-      ['install', '--omit=dev', '--no-audit', '--no-fund'],
+      [installSubcmd, '--omit=dev', '--no-audit', '--no-fund'],
       RUNTIME_DIR
     );
   } else {
@@ -232,20 +236,38 @@ function stageServerRuntime(rootPkg, targetVersion) {
   console.log(`==> Verified all ${RUNTIME_DEPENDENCY_NAMES.length} staged server runtime packages`);
 }
 
-function syncElectronVersion(rootPkg) {
+function assertVersionParity(rootPkg) {
   const electronPkgPath = path.join(ELECTRON_DIR, 'package.json');
   const electronPkg = JSON.parse(fs.readFileSync(electronPkgPath, 'utf-8'));
-  const targetVersion =
-    rootPkg.version && rootPkg.version !== '0.0.0' ? rootPkg.version : electronPkg.version || '1.0.0';
-  if (electronPkg.version !== targetVersion) {
-    electronPkg.version = targetVersion;
-    fs.writeFileSync(electronPkgPath, `${JSON.stringify(electronPkg, null, 2)}\n`, 'utf-8');
-    console.log(`==> Synced electron/package.json version to ${targetVersion}`);
+  const rootVer = String(rootPkg.version || '').trim();
+  const electronVer = String(electronPkg.version || '').trim();
+
+  if (!rootVer || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(rootVer)) {
+    throw new Error(`Root package.json version "${rootVer}" is not valid Semantic Versioning.`);
   }
-  return targetVersion;
+
+  if (rootVer !== electronVer) {
+    throw new Error(
+      `Version mismatch between package.json (${rootVer}) and electron/package.json (${electronVer}). ` +
+        'Version updates must be deliberate and committed in both files before building.'
+    );
+  }
+
+  const releaseTag = process.env.GITHUB_REF_NAME || process.env.JARVIS_RELEASE_TAG;
+  if (releaseTag && releaseTag.startsWith('v')) {
+    const tagVer = releaseTag.replace(/^v/, '');
+    if (tagVer !== rootVer) {
+      throw new Error(
+        `Git release tag (${releaseTag}) does not match package.json version (${rootVer}).`
+      );
+    }
+  }
+
+  console.log(`==> Verified version parity: ${rootVer} (package.json == electron/package.json)`);
+  return rootVer;
 }
 
-function writeChecksumsAndReport() {
+function writeChecksumsAndReport(targetVersion) {
   if (!fs.existsSync(INSTALLER_DIR)) {
     throw new Error(`Expected installer output directory not found: ${INSTALLER_DIR}`);
   }
@@ -263,11 +285,14 @@ function writeChecksumsAndReport() {
     throw new Error(`No .exe installers were produced in ${INSTALLER_DIR}`);
   }
 
-  if (!flags.portableOnly && !files.includes('Jarvis-Setup-x64.exe')) {
-    throw new Error('Expected NSIS installer electron/dist-installer/Jarvis-Setup-x64.exe was not generated.');
+  const expectedSetup = `Jarvis-Setup-${targetVersion}-x64.exe`;
+  const expectedPortable = `Jarvis-Portable-${targetVersion}-x64.exe`;
+
+  if (!flags.portableOnly && !files.includes(expectedSetup)) {
+    throw new Error(`Expected NSIS installer electron/dist-installer/${expectedSetup} was not generated.`);
   }
-  if (!flags.nsisOnly && !files.includes('Jarvis-Portable-x64.exe')) {
-    throw new Error('Expected Portable executable electron/dist-installer/Jarvis-Portable-x64.exe was not generated.');
+  if (!flags.nsisOnly && !files.includes(expectedPortable)) {
+    throw new Error(`Expected Portable executable electron/dist-installer/${expectedPortable} was not generated.`);
   }
 
   const checksumLines = [];
@@ -308,7 +333,7 @@ function main() {
   console.log('================================================');
 
   if (!flags.skipRootInstall && !flags.skipBuild && !flags.skipInstall) {
-    runStep('Installing root dependencies', npmCmd, ['install', '--legacy-peer-deps', '--no-audit', '--no-fund'], ROOT_DIR);
+    runStep('Installing root dependencies', npmCmd, ['install', '--no-audit', '--no-fund'], ROOT_DIR);
   }
 
   if (!flags.skipBuild) {
@@ -320,7 +345,7 @@ function main() {
   assertCleanServerBundle();
   assertElectronSourceFiles();
   ensureWindowsIcon();
-  const targetVersion = syncElectronVersion(rootPkg);
+  const targetVersion = assertVersionParity(rootPkg);
   stageServerRuntime(rootPkg, targetVersion);
 
   if (flags.prepareOnly) {
@@ -340,7 +365,7 @@ function main() {
   else if (flags.portableOnly) distScript = 'dist:portable';
 
   runStep(`Packaging Windows target (${distScript})`, npmCmd, ['run', distScript], ELECTRON_DIR);
-  writeChecksumsAndReport();
+  writeChecksumsAndReport(targetVersion);
 }
 
 try {
