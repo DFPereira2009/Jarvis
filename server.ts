@@ -835,7 +835,7 @@ app.post('/api/chat', async (req, res) => {
     extraContext,
   });
 
-  if (!aiResult.ok) {
+  if ('error' in aiResult) {
     // If real web research succeeded, return the honest citation-backed report even when no LLM backend is running
     if (fallbackResearchSummary) {
       const groundedMsg: ChatMessage = {
@@ -860,7 +860,7 @@ app.post('/api/chat', async (req, res) => {
     const errMsg: ChatMessage = {
       id: `msg-${crypto.randomUUID().slice(0, 8)}`,
       role: 'assistant',
-      text: aiResult.error,
+      text: 'error' in aiResult ? aiResult.error : 'AI request failed.',
       timestamp: new Date().toISOString(),
       agentId: agent.id,
       agentName: agent.name,
@@ -873,7 +873,11 @@ app.post('/api/chat', async (req, res) => {
       draft.jarvisState = 'ERROR';
     });
     syncClients();
-    res.status(502).json({ error: aiResult.error, message: errMsg, state: store.getState() });
+    res.status(502).json({
+      error: 'error' in aiResult ? aiResult.error : 'AI request failed.',
+      message: errMsg,
+      state: store.getState(),
+    });
     return;
   }
 
@@ -1072,7 +1076,7 @@ app.post('/api/vision/analyze', async (req, res) => {
     imageMimeType,
     language: store.getState().voiceSettings.language,
   });
-  if (!result.ok) {
+  if ('error' in result) {
     res.status(502).json({ error: result.error });
     return;
   }
@@ -1194,7 +1198,7 @@ app.post('/api/agents/:id/run', async (req, res) => {
     agentName: agent.name,
     prompt: prompt.trim(),
     status: okWithFallback ? ('completed' as const) : ('error' as const),
-    output: reply.ok ? reply.text : researchFallback || reply.error,
+    output: reply.ok ? reply.text : researchFallback || ('error' in reply ? reply.error : 'Request failed'),
     modelUsed: reply.ok ? reply.executedBy : researchFallback ? 'research-tool:grounded' : route.modelId,
     startedAt: new Date(startedAt).toISOString(),
     finishedAt: new Date().toISOString(),
@@ -1542,7 +1546,7 @@ app.put('/api/memory/edges/:id', (req, res) => {
     confidence: typeof body.confidence === 'number' ? body.confidence : undefined,
     sourceRef: typeof body.sourceRef === 'string' ? body.sourceRef : undefined,
     isCurrent: typeof body.isCurrent === 'boolean' ? body.isCurrent : undefined,
-    validTo: body.validTo === null || typeof body.validTo === 'string' ? body.validTo : undefined,
+    validTo: typeof body.validTo === 'string' ? body.validTo : undefined,
   });
   if (!updated) {
     res.status(404).json({ error: 'Relationship not found.' });
@@ -1683,7 +1687,7 @@ app.put('/api/research/providers/:id', (req, res) => {
     patch.endpoint = body.endpoint;
   }
   const result = searchProviders.updateProvider(id, patch);
-  if (!result.ok) {
+  if ('error' in result) {
     res.status(400).json({ error: result.error });
     return;
   }
@@ -1795,7 +1799,7 @@ app.post('/api/research/sources/:id/save-memory', (req, res) => {
     createFinding: Boolean(createFinding),
     freshnessDays: typeof freshnessDays === 'number' ? freshnessDays : undefined,
   });
-  if (!result.ok) {
+  if ('error' in result) {
     res.status(404).json({ error: result.error });
     return;
   }
@@ -1812,7 +1816,7 @@ app.post('/api/research/sources/:id/save-memory', (req, res) => {
 app.post('/api/research/sources/:id/unlink-memory', (req, res) => {
   const { deleteNode = false } = (req.body ?? {}) as { deleteNode?: boolean };
   const result = researchAgent.unlinkSourceFromMemory(req.params.id, Boolean(deleteNode));
-  if (!result.ok) {
+  if ('error' in result) {
     res.status(404).json({ error: result.error });
     return;
   }
@@ -2201,7 +2205,7 @@ app.post('/api/printers', async (req, res) => {
     cameraUrl,
     apiKey,
   });
-  if (!result.ok) {
+  if ('error' in result) {
     res.status(400).json({ error: result.error });
     return;
   }
@@ -2278,7 +2282,7 @@ app.put('/api/printers/:id', (req, res) => {
     cameraUrl,
     apiKey,
   });
-  if (!result.ok) {
+  if ('error' in result) {
     res.status(result.notFound ? 404 : 400).json({ error: result.error });
     return;
   }
@@ -2397,7 +2401,7 @@ app.get('/api/printers/:id/camera', (req, res) => {
     return;
   }
   const camCheck = validateCameraUrl(profile.cameraUrl, profile.host);
-  if (!camCheck.ok) {
+  if ('error' in camCheck) {
     res.status(400).json({ error: camCheck.error });
     return;
   }

@@ -164,7 +164,7 @@ export function validateCameraUrl(
   }
   const effectivePort = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
   const portCheck = validatePrinterPort(effectivePort, effectivePort, options);
-  if (!portCheck.ok) {
+  if ('error' in portCheck) {
     return { ok: false, error: portCheck.error };
   }
   return { ok: true, url: parsed.toString() };
@@ -253,7 +253,7 @@ export function authorizePrinterCommand(
 
   if (cmd.type === 'upload_gcode' || cmd.type === 'start_print') {
     const fileCheck = validateGcodeFilename(cmd.filename);
-    if (!fileCheck.ok) {
+    if ('error' in fileCheck) {
       return {
         allowed: false,
         code: 'INVALID_FILENAME',

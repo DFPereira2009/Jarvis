@@ -251,7 +251,7 @@ export class SearchProviderRegistry {
     if (patch.endpoint !== undefined) {
       if (id === 'searxng') {
         const check = validateSearxngEndpoint(patch.endpoint);
-        if (!check.ok) return check;
+        if ('error' in check) return { ok: false, error: check.error };
         nextEndpoint = check.endpoint;
       } else {
         // External API endpoints stay locked to official provider URLs
@@ -364,7 +364,7 @@ export class SearchProviderRegistry {
     const timer = setTimeout(() => controller.abort(), 5500);
     try {
       const res = await adapter.search(provider, query, maxResults, controller.signal);
-      if (!res.ok) {
+      if ('error' in res) {
         if (res.status === 429) {
           this.setProviderHealth(
             provider.id,
@@ -411,7 +411,7 @@ export class SearchProviderRegistry {
       return this.listProviders().find((p) => p.id === id) ?? null;
     }
     const res = await this.executeProvider(provider, 'SQLite', 1);
-    if (!res.ok) {
+    if ('error' in res) {
       this.setProviderHealth(id, 'unavailable', res.error);
     }
     return this.listProviders().find((p) => p.id === id) ?? null;
@@ -461,7 +461,7 @@ export class SearchProviderRegistry {
         continue;
       }
       const res = await this.executeProvider(provider, cleanQuery, maxResults);
-      if (!res.ok) {
+      if ('error' in res) {
         errors.push({ provider: provider.name, error: res.error });
         continue;
       }
