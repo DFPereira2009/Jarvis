@@ -40,7 +40,8 @@ jobs:
         run: npm ci --no-audit --no-fund
 
       - name: Deterministic Electron dependency install
-        run: npm --prefix electron ci --no-audit --no-fund
+        working-directory: electron
+        run: npm ci --no-audit --no-fund
 
       - name: Validate release tag version parity (tag builds only)
         if: startsWith(github.ref, 'refs/tags/v')
@@ -48,11 +49,14 @@ jobs:
         run: |
           node scripts/prepare-release-notes.mjs --tag "${{ github.ref_name }}" --skip-artifacts
 
-      - name: Run TypeScript check, production build, and full test suite
-        run: |
-          npm run lint
-          npm run build
-          npm run test:all
+      - name: Type check (TypeScript)
+        run: npm run lint
+
+      - name: Production bundle build (Vite + esbuild)
+        run: npm run build
+
+      - name: Run full test suite
+        run: npm run test:all
 
       - name: Build Jarvis Windows Binaries
         shell: pwsh
@@ -91,7 +95,7 @@ jobs:
       - name: Run Windows release smoke test suite
         shell: pwsh
         run: |
-          powershell -ExecutionPolicy Bypass -File scripts/test-windows-release.ps1
+          pwsh -ExecutionPolicy Bypass -File scripts/test-windows-release.ps1
 
       - name: Generate release notes and metadata
         shell: pwsh
