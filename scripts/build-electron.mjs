@@ -260,7 +260,7 @@ function main() {
   console.log('================================================');
 
   if (!flags.skipRootInstall && !flags.skipBuild && !flags.skipInstall) {
-    runStep('Installing root dependencies', npmCmd, ['install', '--no-audit', '--no-fund'], ROOT_DIR);
+    runStep('Installing root dependencies', npmCmd, ['install', '--legacy-peer-deps', '--no-audit', '--no-fund'], ROOT_DIR);
   }
 
   if (!flags.skipBuild) {

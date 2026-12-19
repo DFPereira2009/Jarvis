@@ -1,7 +1,23 @@
 {
-  "name": "react-example",
+  "name": "jarvis-desktop",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
+  "description": "Local-first personal AI desktop workspace with SQLite + FTS5 knowledge graph memory, multi-agent orchestration, internet research, and Creality LAN printer integration.",
+  "license": "MIT",
+  "author": "Jarvis Contributors",
+  "keywords": [
+    "jarvis",
+    "ai-assistant",
+    "electron",
+    "windows-desktop",
+    "knowledge-graph",
+    "sqlite",
+    "local-first",
+    "typescript"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
@@ -17,14 +33,16 @@
     "build:electron:prepare": "node scripts/build-electron.mjs --prepare-only",
     "start": "node dist-server/server.mjs",
     "preview": "vite preview",
-    "clean": "rm -rf dist dist-server server.js electron/dist-installer electron/server-runtime",
+    "clean": "rm -rf dist dist-server dev-dist server.js electron/dist-installer electron/server-runtime",
     "lint": "tsc --noEmit",
     "test": "tsx --test src/shared/core.test.ts",
     "test:electron": "node --test electron/electron.test.cjs",
     "test:printer": "tsx --test server/printers/printer.test.ts",
     "test:printer:live": "node scripts/probe-creality-live.mjs",
     "test:memory": "tsx --test server/memory/memory.test.ts",
-    "test:research": "tsx --test server/research/research.test.ts"
+    "test:research": "tsx --test server/research/research.test.ts",
+    "test:all": "npm test && npm run test:memory && npm run test:research && npm run test:printer && npm run test:electron",
+    "verify": "npm run lint && npm run build && npm run test:all && node scripts/build-electron.mjs --prepare-only --skip-root-install --skip-build"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

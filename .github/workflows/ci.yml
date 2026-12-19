@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    name: Lint, Build & Test (Node 22)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install root dependencies
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Install Electron dependencies
+        run: npm --prefix electron install --no-audit --no-fund
+
+      - name: Type check
+        run: npm run lint
+
+      - name: Production frontend & server build
+        run: npm run build
+
+      - name: Run full test suite
+        run: npm run test:all
+
+      - name: Validate Electron packaging & server runtime staging
+        run: node scripts/build-electron.mjs --prepare-only --skip-root-install --skip-build
