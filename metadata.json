@@ -1,0 +1,6 @@
+{
+  "name": "OpenJarvis",
+  "description": "Local-first personal AI operating system with hybrid autonomy, Portuguese (PT-PT) voice control, multi-agent orchestration, automation studio, and direct Android companion sync.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

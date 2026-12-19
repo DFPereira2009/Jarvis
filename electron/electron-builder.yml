@@ -1,0 +1,54 @@
+appId: com.jarvis.desktop
+productName: Jarvis
+copyright: Copyright © Jarvis
+asar: true
+compression: normal
+
+directories:
+  output: dist-installer
+  buildResources: assets
+
+files:
+  - main.cjs
+  - package.json
+
+extraResources:
+  - from: ../dist
+    to: app-dist
+  - from: ../dist-server
+    to: app-server
+  - from: server-runtime/node_modules
+    to: app-server/node_modules
+  - from: ../public/pwa-512x512.png
+    to: icon.png
+  - from: assets/icon.ico
+    to: icon.ico
+
+win:
+  icon: assets/icon.ico
+  artifactName: ${productName}-${version}-${arch}.${ext}
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowElevation: true
+  allowToChangeInstallationDirectory: true
+  deleteAppDataOnUninstall: false
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Jarvis
+  uninstallDisplayName: Jarvis
+  installerIcon: assets/icon.ico
+  uninstallerIcon: assets/icon.ico
+  installerHeaderIcon: assets/icon.ico
+  artifactName: ${productName}-Setup-${version}-${arch}.${ext}
+
+portable:
+  artifactName: ${productName}-Portable-${version}-${arch}.${ext}

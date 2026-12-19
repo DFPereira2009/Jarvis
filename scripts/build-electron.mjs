@@ -1,0 +1,274 @@
+#!/usr/bin/env node
+/**
+ * Automated build script for Jarvis Windows Electron installer (.exe).
+ *
+ * Usage:
+ *   node scripts/build-electron.mjs [options]
+ *
+ * Options:
+ *   --nsis               Build NSIS installer (.exe) only
+ *   --portable           Build portable executable (.exe) only
+ *   --dir                Build unpacked app directory only (fast smoke test)
+ *   --prepare-only       Build web/server, validate bundle, and stage runtime (no electron-builder)
+ *   --skip-root-install  Skip `npm install` at project root (e.g. after `npm ci` in CI)
+ *   --skip-build         Skip `npm run build` (reuse existing dist/ and dist-server/)
+ *   --skip-install       Skip installing npm dependencies in electron/ and server-runtime/
+ */
+
+import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT_DIR = path.resolve(__dirname, '..');
+const ELECTRON_DIR = path.join(ROOT_DIR, 'electron');
+const RUNTIME_DIR = path.join(ELECTRON_DIR, 'server-runtime');
+const DIST_DIR = path.join(ROOT_DIR, 'dist');
+const DIST_SERVER_DIR = path.join(ROOT_DIR, 'dist-server');
+const INSTALLER_DIR = path.join(ELECTRON_DIR, 'dist-installer');
+const ICON_ICO_PATH = path.join(ELECTRON_DIR, 'assets', 'icon.ico');
+const ICON_PNG_PATH = path.join(ROOT_DIR, 'public', 'pwa-512x512.png');
+
+const RUNTIME_DEPENDENCY_NAMES = ['@google/genai', 'dotenv', 'express', 'qrcode', 'ws'];
+
+const args = new Set(process.argv.slice(2));
+const flags = {
+  nsisOnly: args.has('--nsis'),
+  portableOnly: args.has('--portable'),
+  dirOnly: args.has('--dir'),
+  prepareOnly: args.has('--prepare-only'),
+  skipRootInstall: args.has('--skip-root-install'),
+  skipBuild: args.has('--skip-build'),
+  skipInstall: args.has('--skip-install'),
+  help: args.has('--help') || args.has('-h'),
+};
+
+if (flags.help) {
+  console.log(`
+Jarvis Windows .EXE Build Script
+
+Usage:
+  node scripts/build-electron.mjs [options]
+
+Options:
+  --nsis               Build NSIS installer (.exe) only
+  --portable           Build portable executable (.exe) only
+  --dir                Build unpacked app directory only
+  --prepare-only       Build web + server bundles, validate, and stage server-runtime
+  --skip-root-install  Skip npm install in repo root
+  --skip-build         Reuse existing dist/ and dist-server/
+  --skip-install       Skip npm install in electron/ and server-runtime/
+`);
+  process.exit(0);
+}
+
+const isWin = process.platform === 'win32';
+const npmCmd = isWin ? 'npm.cmd' : 'npm';
+
+function runStep(label, command, commandArgs, cwd = ROOT_DIR) {
+  console.log(`\n==> ${label}`);
+  const result = spawnSync(command, commandArgs, {
+    cwd,
+    stdio: 'inherit',
+    shell: isWin && command.endsWith('.cmd'),
+  });
+  if (result.error) {
+    throw new Error(`${label} failed to spawn: ${result.error.message}`);
+  }
+  if (result.status !== 0) {
+    throw new Error(`${label} exited with code ${result.status}`);
+  }
+}
+
+function createPngInIco(pngPath, icoPath) {
+  const pngBuffer = fs.readFileSync(pngPath);
+  const header = Buffer.alloc(6);
+  header.writeUInt16LE(0, 0); // Reserved
+  header.writeUInt16LE(1, 2); // Type: icon
+  header.writeUInt16LE(1, 4); // Image count: 1
+
+  const entry = Buffer.alloc(16);
+  entry.writeUInt8(0, 0); // 0 = 256px (or PNG native size)
+  entry.writeUInt8(0, 1);
+  entry.writeUInt8(0, 2); // Color palette
+  entry.writeUInt8(0, 3); // Reserved
+  entry.writeUInt16LE(1, 4); // Color planes
+  entry.writeUInt16LE(32, 6); // Bits per pixel
+  entry.writeUInt32LE(pngBuffer.length, 8); // Image size in bytes
+  entry.writeUInt32LE(6 + 16, 12); // Offset to image data
+
+  fs.mkdirSync(path.dirname(icoPath), { recursive: true });
+  fs.writeFileSync(icoPath, Buffer.concat([header, entry, pngBuffer]));
+}
+
+function ensureWindowsIcon() {
+  if (fs.existsSync(ICON_ICO_PATH)) {
+    const size = fs.statSync(ICON_ICO_PATH).size;
+    console.log(`==> Windows icon verified: electron/assets/icon.ico (${(size / 1024).toFixed(1)} KB)`);
+    return;
+  }
+  if (!fs.existsSync(ICON_PNG_PATH)) {
+    throw new Error('Missing source icon public/pwa-512x512.png.');
+  }
+  console.log('==> Generating fallback electron/assets/icon.ico from public/pwa-512x512.png...');
+  createPngInIco(ICON_PNG_PATH, ICON_ICO_PATH);
+}
+
+function assertCleanServerBundle() {
+  const indexHtml = path.join(DIST_DIR, 'index.html');
+  const serverMjs = path.join(DIST_SERVER_DIR, 'server.mjs');
+  if (!fs.existsSync(indexHtml)) {
+    throw new Error(`Missing frontend build output: ${indexHtml}`);
+  }
+  if (!fs.existsSync(serverMjs)) {
+    throw new Error(`Missing server bundle output: ${serverMjs}`);
+  }
+  const serverCode = fs.readFileSync(serverMjs, 'utf-8');
+  if (/^\s*import\s+.*['"]vite['"]/m.test(serverCode)) {
+    throw new Error(
+      'dist-server/server.mjs contains a static top-level "vite" import! ' +
+        'Keep Vite dynamically imported inside `if (!isProduction)` so the desktop .exe can run without Vite.'
+    );
+  }
+  const sizeKb = (fs.statSync(serverMjs).size / 1024).toFixed(1);
+  console.log(`==> Verified dist/index.html and dist-server/server.mjs (${sizeKb} KB, zero static vite imports)`);
+}
+
+function stageServerRuntime(rootPkg, targetVersion) {
+  console.log('\n==> Staging lightweight production server runtime...');
+  fs.mkdirSync(RUNTIME_DIR, { recursive: true });
+  const deps = {};
+  for (const name of RUNTIME_DEPENDENCY_NAMES) {
+    const version = rootPkg.dependencies?.[name];
+    if (!version) {
+      throw new Error(`Required server dependency "${name}" not found in root package.json.`);
+    }
+    deps[name] = version;
+  }
+  const runtimePkg = {
+    name: 'jarvis-server-runtime',
+    private: true,
+    version: targetVersion,
+    type: 'module',
+    dependencies: deps,
+  };
+  fs.writeFileSync(path.join(RUNTIME_DIR, 'package.json'), `${JSON.stringify(runtimePkg, null, 2)}\n`, 'utf-8');
+  if (!flags.skipInstall) {
+    runStep(
+      'Installing server runtime dependencies (--omit=dev)',
+      npmCmd,
+      ['install', '--omit=dev', '--no-audit', '--no-fund'],
+      RUNTIME_DIR
+    );
+  } else {
+    console.log('==> Skipping server-runtime npm install (--skip-install)');
+  }
+}
+
+function syncElectronVersion(rootPkg) {
+  const electronPkgPath = path.join(ELECTRON_DIR, 'package.json');
+  const electronPkg = JSON.parse(fs.readFileSync(electronPkgPath, 'utf-8'));
+  const targetVersion =
+    rootPkg.version && rootPkg.version !== '0.0.0' ? rootPkg.version : electronPkg.version || '1.0.0';
+  if (electronPkg.version !== targetVersion) {
+    electronPkg.version = targetVersion;
+    fs.writeFileSync(electronPkgPath, `${JSON.stringify(electronPkg, null, 2)}\n`, 'utf-8');
+    console.log(`==> Synced electron/package.json version to ${targetVersion}`);
+  }
+  return targetVersion;
+}
+
+function writeChecksumsAndReport() {
+  if (!fs.existsSync(INSTALLER_DIR)) {
+    throw new Error(`Expected installer output directory not found: ${INSTALLER_DIR}`);
+  }
+  const files = fs
+    .readdirSync(INSTALLER_DIR)
+    .filter((file) => file.endsWith('.exe'))
+    .sort();
+
+  if (flags.dirOnly) {
+    console.log(`\n==> Unpacked Windows app ready in: ${path.relative(ROOT_DIR, path.join(INSTALLER_DIR, 'win-unpacked'))}`);
+    return;
+  }
+
+  if (files.length === 0) {
+    throw new Error(`No .exe installers were produced in ${INSTALLER_DIR}`);
+  }
+
+  const checksumLines = [];
+  console.log('\n================================================');
+  console.log('  Jarvis Windows .EXE Artifacts Ready');
+  console.log('================================================');
+  for (const file of files) {
+    const fullPath = path.join(INSTALLER_DIR, file);
+    const buffer = fs.readFileSync(fullPath);
+    const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+    const sizeMb = (buffer.length / (1024 * 1024)).toFixed(2);
+    checksumLines.push(`${sha256}  ${file}`);
+    console.log(`  - electron/dist-installer/${file} (${sizeMb} MB)`);
+    console.log(`    SHA-256: ${sha256}`);
+  }
+
+  const checksumPath = path.join(INSTALLER_DIR, 'SHA256SUMS.txt');
+  fs.writeFileSync(checksumPath, `${checksumLines.join('\n')}\n`, 'utf-8');
+  console.log(`  - electron/dist-installer/SHA256SUMS.txt`);
+  console.log('================================================\n');
+}
+
+function main() {
+  const majorNode = Number(process.versions.node.split('.')[0]);
+  if (Number.isNaN(majorNode) || majorNode < 18) {
+    throw new Error(`Node.js 18+ is required (detected ${process.versions.node}).`);
+  }
+
+  const rootPkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf-8'));
+
+  console.log('================================================');
+  console.log('  Jarvis — Automated Windows .EXE Builder');
+  console.log('================================================');
+
+  if (!flags.skipRootInstall && !flags.skipBuild && !flags.skipInstall) {
+    runStep('Installing root dependencies', npmCmd, ['install', '--no-audit', '--no-fund'], ROOT_DIR);
+  }
+
+  if (!flags.skipBuild) {
+    runStep('Building frontend (Vite) and local server (esbuild)', npmCmd, ['run', 'build'], ROOT_DIR);
+  } else {
+    console.log('\n==> Skipping npm run build (--skip-build)');
+  }
+
+  assertCleanServerBundle();
+  ensureWindowsIcon();
+  const targetVersion = syncElectronVersion(rootPkg);
+  stageServerRuntime(rootPkg, targetVersion);
+
+  if (flags.prepareOnly) {
+    console.log('\n==> Prepare-only complete. Run without --prepare-only to generate the Windows .exe.');
+    return;
+  }
+
+  if (!flags.skipInstall) {
+    runStep('Installing Electron builder dependencies', npmCmd, ['install', '--no-audit', '--no-fund'], ELECTRON_DIR);
+  } else {
+    console.log('\n==> Skipping electron/ npm install (--skip-install)');
+  }
+
+  let distScript = 'dist:win';
+  if (flags.dirOnly) distScript = 'dist:dir';
+  else if (flags.nsisOnly) distScript = 'dist:nsis';
+  else if (flags.portableOnly) distScript = 'dist:portable';
+
+  runStep(`Packaging Windows target (${distScript})`, npmCmd, ['run', distScript], ELECTRON_DIR);
+  writeChecksumsAndReport();
+}
+
+try {
+  main();
+} catch (err) {
+  console.error(`\n[ERROR] ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(1);
+}

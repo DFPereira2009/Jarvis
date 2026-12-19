@@ -1,0 +1,14 @@
+node_modules/
+build/
+dist/
+dist-server/
+coverage/
+electron/node_modules/
+electron/server-runtime/
+electron/dist-installer/
+data/
+.playwright-cli/
+.DS_Store
+*.log
+.env*
+!.env.example
