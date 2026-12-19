@@ -1,0 +1,412 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const vm = require('node:vm');
+const { pathToFileURL } = require('node:url');
+
+const {
+  isAllowedLocalUrl,
+  isAllowedElectronPageUrl,
+  isAllowedExternalUrl,
+  configureSessionSecurity,
+  attachNavigationGuards,
+} = require('./security.cjs');
+const {
+  DEFAULT_WINDOW_STATE,
+  sanitizeWindowState,
+  loadWindowState,
+  saveWindowState,
+} = require('./window-state.cjs');
+const {
+  validateNotifyPayload,
+  validateWindowAction,
+  createIpcHandlers,
+} = require('./ipc-handlers.cjs');
+const {
+  BackendManager,
+  resolveProductionPaths,
+  assertProductionResources,
+} = require('./backend-manager.cjs');
+
+const ELECTRON_DIR = __dirname;
+const ROOT_DIR = path.resolve(__dirname, '..');
+
+test('security: strict origin, electron page, and external protocol checks', () => {
+  const localOrigin = 'http://127.0.0.1:4321';
+
+  assert.equal(isAllowedLocalUrl('http://127.0.0.1:4321/', localOrigin), true);
+  assert.equal(isAllowedLocalUrl('http://127.0.0.1:4321/api/state?view=hud', localOrigin), true);
+
+  // Reject origin/port/scheme spoofing
+  assert.equal(isAllowedLocalUrl('http://127.0.0.1:43210/', localOrigin), false);
+  assert.equal(isAllowedLocalUrl('http://127.0.0.1:4321.evil.com/', localOrigin), false);
+  assert.equal(isAllowedLocalUrl('https://127.0.0.1:4321/', localOrigin), false);
+  assert.equal(isAllowedLocalUrl('http://localhost:4321/', localOrigin), false);
+  assert.equal(isAllowedLocalUrl('file:///etc/passwd', localOrigin), false);
+
+  // Allow only bundled splash and error HTML pages
+  const loadingUrl = pathToFileURL(path.join(ELECTRON_DIR, 'loading.html')).href;
+  const errorUrl = pathToFileURL(path.join(ELECTRON_DIR, 'error.html')).href;
+  const outsideUrl = pathToFileURL(path.join(ROOT_DIR, 'index.html')).href;
+  assert.equal(isAllowedElectronPageUrl(loadingUrl, ELECTRON_DIR), true);
+  assert.equal(isAllowedElectronPageUrl(`${errorUrl}?reason=crash`, ELECTRON_DIR), true);
+  assert.equal(isAllowedElectronPageUrl(outsideUrl, ELECTRON_DIR), false);
+
+  // External links only accept http/https/mailto
+  assert.equal(isAllowedExternalUrl('https://example.com/docs'), true);
+  assert.equal(isAllowedExternalUrl('mailto:support@example.com'), true);
+  assert.equal(isAllowedExternalUrl('javascript:alert(1)'), false);
+  assert.equal(isAllowedExternalUrl('file:///C:/Windows/System32/cmd.exe'), false);
+  assert.equal(isAllowedExternalUrl('data:text/html,<h1>x</h1>'), false);
+});
+
+test('security: session permission handler and navigation guards block unsafe actions', () => {
+  const localOrigin = 'http://127.0.0.1:3456';
+  let requestHandler = null;
+  let checkHandler = null;
+  const fakeSession = {
+    setPermissionRequestHandler(fn) {
+      requestHandler = fn;
+    },
+    setPermissionCheckHandler(fn) {
+      checkHandler = fn;
+    },
+  };
+  configureSessionSecurity(fakeSession, () => localOrigin);
+
+  let granted = false;
+  requestHandler({ getURL: () => localOrigin }, 'media', (res) => {
+    granted = res;
+  }, { requestingUrl: `${localOrigin}/hud` });
+  assert.equal(granted, true);
+
+  let deniedGeo = true;
+  requestHandler({ getURL: () => localOrigin }, 'geolocation', (res) => {
+    deniedGeo = res;
+  }, { requestingUrl: `${localOrigin}/hud` });
+  assert.equal(deniedGeo, false);
+
+  let deniedOrigin = true;
+  requestHandler({ getURL: () => 'https://evil.test' }, 'notifications', (res) => {
+    deniedOrigin = res;
+  }, { requestingUrl: 'https://evil.test' });
+  assert.equal(deniedOrigin, false);
+
+  assert.equal(checkHandler(null, 'notifications', localOrigin), true);
+  assert.equal(checkHandler(null, 'notifications', 'https://evil.test'), false);
+
+  // Navigation & webview blocking
+  let windowOpenHandler = null;
+  const listeners = new Map();
+  const openedExternal = [];
+  const fakeWin = {
+    webContents: {
+      setWindowOpenHandler(fn) {
+        windowOpenHandler = fn;
+      },
+      on(event, fn) {
+        listeners.set(event, fn);
+      },
+    },
+  };
+  attachNavigationGuards(fakeWin, {
+    getLocalOrigin: () => localOrigin,
+    electronDir: ELECTRON_DIR,
+    openExternal: async (url) => {
+      openedExternal.push(url);
+    },
+  });
+
+  assert.deepEqual(windowOpenHandler({ url: 'https://docs.example.com' }), { action: 'deny' });
+  assert.deepEqual(windowOpenHandler({ url: 'file:///C:/secret.txt' }), { action: 'deny' });
+  assert.deepEqual(openedExternal, ['https://docs.example.com']);
+
+  let navPrevented = false;
+  listeners.get('will-navigate')({ preventDefault: () => { navPrevented = true; } }, 'https://evil.com');
+  assert.equal(navPrevented, true);
+
+  let localNavPrevented = false;
+  listeners.get('will-navigate')(
+    { preventDefault: () => { localNavPrevented = true; } },
+    `${localOrigin}/memory`
+  );
+  assert.equal(localNavPrevented, false);
+
+  let webviewPrevented = false;
+  listeners.get('will-attach-webview')({ preventDefault: () => { webviewPrevented = true; } });
+  assert.equal(webviewPrevented, true);
+});
+
+test('preload: sandbox-safe contextBridge validation rejects invalid inputs', async () => {
+  const preloadCode = fs.readFileSync(path.join(ELECTRON_DIR, 'preload.cjs'), 'utf-8');
+  assert.equal(/require\(['"](node:)?(fs|child_process|os|net|http|https)['"]\)/.test(preloadCode), false);
+
+  const exposed = {};
+  const invoked = [];
+  const mockElectron = {
+    contextBridge: {
+      exposeInMainWorld(key, api) {
+        exposed[key] = api;
+      },
+    },
+    ipcRenderer: {
+      invoke(channel, arg) {
+        invoked.push({ channel, arg });
+        return Promise.resolve({ ok: true, shown: true });
+      },
+      on() {},
+      removeListener() {},
+    },
+  };
+
+  const sandbox = {
+    require: (id) => {
+      assert.equal(id, 'electron');
+      return mockElectron;
+    },
+    process: { platform: 'win32' },
+    module: { exports: {} },
+  };
+  vm.runInNewContext(preloadCode, sandbox);
+
+  const api = exposed.jarvisDesktop;
+  assert.ok(api);
+  assert.equal(api.isDesktop, true);
+
+  const badWindow = await api.windowControl('exec-shell');
+  assert.equal(badWindow.ok, false);
+  assert.equal(invoked.length, 0);
+
+  const badNotify = await api.notify('not-an-object');
+  assert.equal(badNotify.ok, false);
+  assert.equal(invoked.length, 0);
+
+  await api.windowControl('minimize');
+  assert.deepEqual(invoked[0], { channel: 'jarvis:window-control', arg: 'minimize' });
+});
+
+test('ipc-handlers: rejects untrusted sender frames and validates notification/window payloads', async () => {
+  assert.equal(validateWindowAction('minimize').valid, true);
+  assert.equal(validateWindowAction('eval').valid, false);
+  assert.equal(validateNotifyPayload({ title: '', body: 'ok' }).valid, false);
+  assert.equal(validateNotifyPayload({ title: 'Alert\u0007', body: 'Ready' }).value.title, 'Alert');
+
+  let maximized = false;
+  let notified = [];
+  const handlers = createIpcHandlers({
+    electronDir: ELECTRON_DIR,
+    getLocalOrigin: () => 'http://127.0.0.1:4100',
+    getMainWindow: () => ({
+      isDestroyed: () => false,
+      isMaximized: () => maximized,
+      isMinimized: () => false,
+      isFocused: () => true,
+      maximize: () => { maximized = true; },
+      unmaximize: () => { maximized = false; },
+      minimize: () => {},
+      restore: () => {},
+      close: () => {},
+    }),
+    getStartupSnapshot: () => ({ status: 'ready', detail: 'ok', error: null, url: 'http://127.0.0.1:4100', port: 4100, logs: [] }),
+    getDataDir: () => path.join(os.tmpdir(), 'jarvis-test-data'),
+    isDevMode: () => false,
+    retryStartup: async () => ({ ok: true }),
+    restartBackend: async () => ({ ok: true }),
+    openPath: async () => '',
+    showNotification: (payload) => {
+      notified.push(payload);
+      return true;
+    },
+    quitApp: async () => {},
+  });
+
+  await assert.rejects(
+    handlers['jarvis:get-app-info']({ senderFrame: { url: 'https://malicious.example/' } }),
+    /Unauthorized IPC sender origin/
+  );
+
+  const trustedEvent = { senderFrame: { url: 'http://127.0.0.1:4100/' } };
+  const appInfo = await handlers['jarvis:get-app-info'](trustedEvent);
+  assert.equal(appInfo.name, 'Jarvis');
+
+  const winRes = await handlers['jarvis:window-control'](trustedEvent, 'maximize');
+  assert.equal(winRes.ok, true);
+  assert.equal(winRes.isMaximized, true);
+
+  const badNote = await handlers['jarvis:notify'](trustedEvent, { title: '', body: '' });
+  assert.equal(badNote.ok, false);
+
+  const goodNote = await handlers['jarvis:notify'](trustedEvent, { title: 'Jarvis', body: 'Print complete' });
+  assert.equal(goodNote.ok, true);
+  assert.equal(goodNote.shown, true);
+  assert.equal(notified.length, 1);
+
+  const splashEvent = { senderFrame: { url: pathToFileURL(path.join(ELECTRON_DIR, 'error.html')).href } };
+  const snap = await handlers['jarvis:get-startup-status'](splashEvent);
+  assert.equal(snap.status, 'ready');
+});
+
+test('window-state: persists geometry and clamps off-screen / corrupt data', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-winstate-'));
+  const filePath = path.join(tmpDir, 'window-state.json');
+
+  try {
+    const displays = [{ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }];
+    saveWindowState(filePath, { x: 120, y: 90, width: 1280, height: 800, isMaximized: true }, displays);
+
+    const loaded = loadWindowState(filePath, displays);
+    assert.deepEqual(loaded, { x: 120, y: 90, width: 1280, height: 800, isMaximized: true });
+
+    // Off-screen monitor reset
+    const offscreen = sanitizeWindowState({ x: 4000, y: 200, width: 500, height: 400 }, displays);
+    assert.equal(offscreen.width, DEFAULT_WINDOW_STATE.minWidth);
+    assert.equal(offscreen.height, DEFAULT_WINDOW_STATE.minHeight);
+    assert.equal(offscreen.x, undefined);
+
+    // Corrupt JSON recovery
+    fs.writeFileSync(filePath, '{corrupt json', 'utf-8');
+    const recovered = loadWindowState(filePath, displays);
+    assert.equal(recovered.width, DEFAULT_WINDOW_STATE.width);
+    assert.equal(recovered.height, DEFAULT_WINDOW_STATE.height);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('backend-manager: detects missing production resources cleanly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-missing-res-'));
+  try {
+    const paths = resolveProductionPaths({ isPackaged: false, rootDir: tmpDir });
+    assert.throws(() => assertProductionResources(paths), /Jarvis backend bundle is missing/);
+
+    fs.mkdirSync(path.dirname(paths.serverEntry), { recursive: true });
+    fs.writeFileSync(paths.serverEntry, '// stub', 'utf-8');
+    assert.throws(() => assertProductionResources(paths), /Jarvis frontend assets are missing/);
+
+    fs.mkdirSync(paths.distDir, { recursive: true });
+    fs.writeFileSync(path.join(paths.distDir, 'index.html'), '<html></html>', 'utf-8');
+    assert.throws(() => assertProductionResources(paths), /Jarvis server runtime dependencies are missing/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('backend-manager: boots compiled production server without Vite, serves frontend, detects crash, and stops cleanly', async () => {
+  const prodPaths = resolveProductionPaths({ isPackaged: false, rootDir: ROOT_DIR });
+  assert.equal(
+    fs.existsSync(prodPaths.serverEntry),
+    true,
+    'dist-server/server.mjs must exist (run npm run build before npm run test:electron)'
+  );
+  assert.equal(
+    fs.existsSync(path.join(prodPaths.distDir, 'index.html')),
+    true,
+    'dist/index.html must exist (run npm run build before npm run test:electron)'
+  );
+
+  const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-prod-runtime-'));
+  const manager = new BackendManager({
+    isPackaged: false,
+    rootDir: ROOT_DIR,
+    dataDir: tmpDataDir,
+    nodeExecutable: process.execPath,
+    preferredPort: 46100,
+    startupTimeoutMs: 15000,
+  });
+
+  try {
+    const started = await manager.start();
+    assert.equal(started.mode, 'production');
+    assert.equal(started.health.ok, true);
+    assert.equal(started.health.status, 'ready');
+    assert.equal(started.health.app, 'Jarvis');
+    assert.equal(started.health.memoryEngine, 'sqlite-fts5');
+
+    // Verify packaged static HTML loads without Vite dev server
+    const html = await new Promise((resolve, reject) => {
+      http.get(started.url, (res) => {
+        assert.equal(res.statusCode, 200);
+        let body = '';
+        res.setEncoding('utf-8');
+        res.on('data', (c) => (body += c));
+        res.on('end', () => resolve(body));
+      }).on('error', reject);
+    });
+    assert.match(html, /Jarvis/i);
+    assert.equal(html.includes('/@vite/client'), false);
+
+    // Verify unexpected crash emission
+    const crashPromise = new Promise((resolve) => {
+      manager.once('crashed', (payload) => resolve(payload));
+    });
+    const spawnedPid = manager.process.pid;
+    assert.ok(spawnedPid > 0);
+    process.kill(spawnedPid, 'SIGKILL');
+    const crashInfo = await crashPromise;
+    assert.equal(crashInfo.signal, 'SIGKILL');
+
+    // Restart cleanly and verify clean stop() leaves no running process
+    const restarted = await manager.start();
+    assert.equal(restarted.health.ok, true);
+    const activePid = manager.process.pid;
+    const stopRes = await manager.stop();
+    assert.equal(stopRes.exited, true);
+    assert.equal(manager.process, null);
+
+    // Verify OS PID is gone
+    let stillAlive = true;
+    try {
+      process.kill(activePid, 0);
+    } catch {
+      stillAlive = false;
+    }
+    assert.equal(stillAlive, false);
+  } finally {
+    await manager.stop().catch(() => {});
+    fs.rmSync(tmpDataDir, { recursive: true, force: true });
+  }
+});
+
+test('packaging: electron-builder.yml, main.cjs, and loading/error HTML enforce required desktop config', () => {
+  const yml = fs.readFileSync(path.join(ELECTRON_DIR, 'electron-builder.yml'), 'utf-8');
+  const mainCode = fs.readFileSync(path.join(ELECTRON_DIR, 'main.cjs'), 'utf-8');
+  const loadingHtml = fs.readFileSync(path.join(ELECTRON_DIR, 'loading.html'), 'utf-8');
+  const errorHtml = fs.readFileSync(path.join(ELECTRON_DIR, 'error.html'), 'utf-8');
+
+  for (const required of [
+    'productName: Jarvis',
+    'appId: com.jarvis.desktop',
+    'createDesktopShortcut: true',
+    'createStartMenuShortcut: true',
+    '- main.cjs',
+    '- preload.cjs',
+    '- backend-manager.cjs',
+    '- ipc-handlers.cjs',
+    '- security.cjs',
+    '- window-state.cjs',
+    '- loading.html',
+    '- error.html',
+    'nsis',
+  ]) {
+    assert.equal(yml.includes(required), true, `electron-builder.yml missing "${required}"`);
+  }
+
+  for (const required of [
+    'contextIsolation: true',
+    'nodeIntegration: false',
+    'sandbox: true',
+    'requestSingleInstanceLock',
+    'setAppUserModelId',
+    'loading.html',
+    'error.html',
+  ]) {
+    assert.equal(mainCode.includes(required), true, `electron/main.cjs missing "${required}"`);
+  }
+
+  assert.match(loadingHtml, /Content-Security-Policy/);
+  assert.match(errorHtml, /Content-Security-Policy/);
+  assert.equal(fs.existsSync(path.join(ELECTRON_DIR, 'assets', 'icon.ico')), true);
+});

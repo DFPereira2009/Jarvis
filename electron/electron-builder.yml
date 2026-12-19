@@ -10,6 +10,15 @@ directories:
 
 files:
   - main.cjs
+  - preload.cjs
+  - backend-manager.cjs
+  - ipc-handlers.cjs
+  - security.cjs
+  - window-state.cjs
+  - loading.html
+  - loading.js
+  - error.html
+  - error.js
   - package.json
 
 extraResources:

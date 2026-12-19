@@ -1,6 +1,7 @@
 {
   "name": "jarvis-desktop",
   "version": "1.0.0",
+  "author": "Jarvis",
   "description": "Jarvis — Local-First Personal AI Operating System (Windows Desktop)",
   "main": "main.cjs",
   "scripts": {

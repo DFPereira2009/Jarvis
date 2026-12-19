@@ -1,30 +1,41 @@
-const { app, BrowserWindow, Tray, Menu, nativeImage, dialog, shell } = require('electron');
-const { spawn } = require('node:child_process');
-const http = require('node:http');
-const net = require('node:net');
+const {
+  app,
+  BrowserWindow,
+  Tray,
+  Menu,
+  Notification,
+  nativeImage,
+  screen,
+  shell,
+  ipcMain,
+} = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
+const { BackendManager } = require('./backend-manager.cjs');
+const { configureSessionSecurity, attachNavigationGuards } = require('./security.cjs');
+const { loadWindowState, saveWindowState } = require('./window-state.cjs');
+const { registerIpcHandlers } = require('./ipc-handlers.cjs');
+
+const ELECTRON_DIR = __dirname;
+const ROOT_DIR = path.resolve(__dirname, '..');
 
 let mainWindow = null;
 let tray = null;
-let serverProcess = null;
-let activePort = 3000;
+let backendManager = null;
 let isQuitting = false;
-const serverLogs = [];
+let cleanupFinished = false;
+let startupLockPromise = null;
+let startupSnapshot = {
+  status: 'idle',
+  detail: 'Initializing Jarvis…',
+  error: null,
+  url: null,
+  port: null,
+  logs: [],
+};
 
-function recordServerLog(prefix, chunk) {
-  const line = `${prefix} ${String(chunk).trim()}`;
-  serverLogs.push(line);
-  if (serverLogs.length > 40) {
-    serverLogs.shift();
-  }
-  return line;
-}
-
-function resolveAssetPath(filename, devRelative) {
-  return app.isPackaged
-    ? path.join(process.resourcesPath, filename)
-    : path.resolve(__dirname, devRelative);
+function isDevMode() {
+  return !app.isPackaged && (process.env.JARVIS_DESKTOP_DEV === '1' || Boolean(process.env.JARVIS_DEV_URL));
 }
 
 function getDataDir() {
@@ -36,225 +47,315 @@ function getDataDir() {
   return newDir;
 }
 
-function findFreePort(startPort) {
-  return new Promise((resolve) => {
-    const tester = net.createServer();
-    tester.once('error', () => resolve(findFreePort(startPort + 1)));
-    tester.once('listening', () => {
-      const addr = tester.address();
-      const port = typeof addr === 'object' && addr ? addr.port : startPort;
-      tester.close(() => resolve(port));
-    });
-    tester.listen(startPort, '127.0.0.1');
-  });
+function getWindowStatePath() {
+  return path.join(app.getPath('userData'), 'window-state.json');
 }
 
-function waitForServer(port, timeoutMs = 20000) {
-  const started = Date.now();
-  return new Promise((resolve, reject) => {
-    const probe = () => {
-      if (serverProcess && serverProcess.exitCode !== null) {
-        const tail = serverLogs.slice(-8).join('\n') || 'Server exited unexpectedly.';
-        reject(new Error(`Jarvis local server stopped during startup (code ${serverProcess.exitCode}).\n\n${tail}`));
-        return;
-      }
-
-      const req = http.get(`http://127.0.0.1:${port}/api/system/metrics`, (res) => {
-        res.resume();
-        if (res.statusCode && res.statusCode < 500) {
-          resolve();
-        } else {
-          retry();
-        }
-      });
-      req.on('error', retry);
-      req.setTimeout(1000, () => {
-        req.destroy();
-        retry();
-      });
-    };
-
-    const retry = () => {
-      if (Date.now() - started > timeoutMs) {
-        const tail = serverLogs.slice(-8).join('\n');
-        reject(new Error(`Jarvis local server did not start in time.${tail ? `\n\n${tail}` : ''}`));
-        return;
-      }
-      setTimeout(probe, 250);
-    };
-
-    probe();
-  });
+function resolveAssetPath(filename, devRelative) {
+  return app.isPackaged
+    ? path.join(process.resourcesPath, filename)
+    : path.resolve(ELECTRON_DIR, devRelative);
 }
 
-function startLocalServer(port) {
-  const isPackaged = app.isPackaged;
-  const serverEntry = isPackaged
-    ? path.join(process.resourcesPath, 'app-server', 'server.mjs')
-    : path.resolve(__dirname, '..', 'dist-server', 'server.mjs');
-  const distDir = isPackaged
-    ? path.join(process.resourcesPath, 'app-dist')
-    : path.resolve(__dirname, '..', 'dist');
-  const serverCwd = path.dirname(serverEntry);
-  const dataDir = getDataDir();
-
-  if (!fs.existsSync(serverEntry)) {
-    throw new Error(`Server bundle not found at ${serverEntry}. Run npm run build first.`);
-  }
-  if (!fs.existsSync(path.join(distDir, 'index.html'))) {
-    throw new Error(`Frontend build not found at ${distDir}. Run npm run build first.`);
-  }
-
-  fs.mkdirSync(dataDir, { recursive: true });
-
-  serverProcess = spawn(process.execPath, [serverEntry], {
-    cwd: serverCwd,
-    env: {
-      ...process.env,
-      ELECTRON_RUN_AS_NODE: '1',
-      NODE_ENV: 'production',
-      PORT: String(port),
-      OPENJARVIS_DIST_DIR: distDir,
-      OPENJARVIS_DATA_DIR: dataDir,
-    },
-    stdio: 'pipe',
-    windowsHide: true,
-  });
-
-  serverProcess.stdout.on('data', (chunk) => {
-    console.log(recordServerLog('[Jarvis Server]', chunk));
-  });
-  serverProcess.stderr.on('data', (chunk) => {
-    console.error(recordServerLog('[Jarvis Server Error]', chunk));
-  });
-  serverProcess.on('exit', (code) => {
-    if (!isQuitting && code !== 0) {
-      console.error(recordServerLog('[Jarvis Server Exit]', `code=${code}`));
-    }
-  });
-}
-
-function stopLocalServer() {
-  if (serverProcess && !serverProcess.killed) {
-    try {
-      serverProcess.kill('SIGTERM');
-    } catch {
-      try {
-        serverProcess.kill();
-      } catch {
-        // Ignore shutdown races
-      }
-    }
-    serverProcess = null;
-  }
-}
-
-function isAllowedExternalUrl(rawUrl) {
-  try {
-    const parsed = new URL(rawUrl);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:' || parsed.protocol === 'mailto:';
-  } catch {
-    return false;
-  }
-}
-
-function createWindow(port) {
-  const localOrigin = `http://127.0.0.1:${port}`;
+function getAppIcons() {
   const iconPng = resolveAssetPath('icon.png', '../public/pwa-512x512.png');
   const iconIco = resolveAssetPath('icon.ico', 'assets/icon.ico');
   const windowIcon = process.platform === 'win32' && fs.existsSync(iconIco) ? iconIco : iconPng;
+  const trayIcon = fs.existsSync(iconPng) ? iconPng : windowIcon;
+  return { iconPng, iconIco, windowIcon, trayIcon };
+}
+
+function publishStartupSnapshot(next) {
+  startupSnapshot = { ...startupSnapshot, ...next };
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('jarvis:startup-status', startupSnapshot);
+  }
+}
+
+function pushWindowState() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send('jarvis:window-state-changed', {
+    isMaximized: mainWindow.isMaximized(),
+    isMinimized: mainWindow.isMinimized(),
+    isFocused: mainWindow.isFocused(),
+  });
+}
+
+function persistCurrentWindowBounds() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const isMaximized = mainWindow.isMaximized();
+  const bounds = isMaximized ? mainWindow.getNormalBounds() : mainWindow.getBounds();
+  saveWindowState(
+    getWindowStatePath(),
+    {
+      x: bounds.x,
+      y: bounds.y,
+      width: bounds.width,
+      height: bounds.height,
+      isMaximized,
+    },
+    screen.getAllDisplays()
+  );
+}
+
+function createMainWindow() {
+  const displays = screen.getAllDisplays();
+  const saved = loadWindowState(getWindowStatePath(), displays);
+  const { windowIcon } = getAppIcons();
 
   mainWindow = new BrowserWindow({
-    width: 1440,
-    height: 900,
+    x: saved.x,
+    y: saved.y,
+    width: saved.width,
+    height: saved.height,
     minWidth: 960,
     minHeight: 680,
+    show: false,
     backgroundColor: '#040812',
     title: 'Jarvis',
     autoHideMenuBar: true,
     icon: fs.existsSync(windowIcon) ? windowIcon : undefined,
     webPreferences: {
+      preload: path.join(ELECTRON_DIR, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      spellcheck: true,
     },
   });
 
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith(localOrigin)) {
-      return { action: 'allow' };
-    }
-    if (isAllowedExternalUrl(url)) {
-      shell.openExternal(url).catch(() => {});
-    }
-    return { action: 'deny' };
-  });
+  if (saved.isMaximized) {
+    mainWindow.maximize();
+  }
 
-  mainWindow.webContents.on('will-navigate', (event, url) => {
-    if (!url.startsWith(localOrigin)) {
-      event.preventDefault();
-      if (isAllowedExternalUrl(url)) {
-        shell.openExternal(url).catch(() => {});
-      }
+  mainWindow.once('ready-to-show', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.show();
     }
   });
 
-  mainWindow.loadURL(localOrigin);
+  configureSessionSecurity(mainWindow.webContents.session, () => backendManager?.activeUrl || null);
+  attachNavigationGuards(mainWindow, {
+    getLocalOrigin: () => backendManager?.activeUrl || null,
+    electronDir: ELECTRON_DIR,
+    openExternal: (url) => shell.openExternal(url),
+  });
 
-  mainWindow.on('close', (event) => {
-    if (!isQuitting && tray) {
-      event.preventDefault();
-      mainWindow.hide();
-    }
+  let saveTimer = null;
+  const scheduleBoundsSave = () => {
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      persistCurrentWindowBounds();
+    }, 250);
+  };
+
+  mainWindow.on('resize', scheduleBoundsSave);
+  mainWindow.on('move', scheduleBoundsSave);
+  mainWindow.on('maximize', () => {
+    scheduleBoundsSave();
+    pushWindowState();
+  });
+  mainWindow.on('unmaximize', () => {
+    scheduleBoundsSave();
+    pushWindowState();
+  });
+  mainWindow.on('minimize', pushWindowState);
+  mainWindow.on('restore', pushWindowState);
+  mainWindow.on('focus', pushWindowState);
+  mainWindow.on('blur', pushWindowState);
+
+  mainWindow.on('close', () => {
+    if (saveTimer) clearTimeout(saveTimer);
+    persistCurrentWindowBounds();
+    isQuitting = true;
   });
 
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
 
-  const trayIconPath = fs.existsSync(iconPng) ? iconPng : windowIcon;
-  if (fs.existsSync(trayIconPath) && !tray) {
-    const img = nativeImage.createFromPath(trayIconPath).resize({ width: 16, height: 16 });
-    tray = new Tray(img);
-    tray.setToolTip('Jarvis');
-    tray.setContextMenu(
-      Menu.buildFromTemplate([
-        {
-          label: 'Open Jarvis',
-          click: () => {
-            if (mainWindow) {
-              mainWindow.show();
-              mainWindow.focus();
-            }
-          },
-        },
-        {
-          label: 'Open Data Folder',
-          click: () => {
-            const dataDir = getDataDir();
-            fs.mkdirSync(dataDir, { recursive: true });
-            shell.openPath(dataDir).catch(() => {});
-          },
-        },
-        { type: 'separator' },
-        {
-          label: 'Quit',
-          click: () => {
-            isQuitting = true;
-            app.quit();
-          },
-        },
-      ])
-    );
-    tray.on('double-click', () => {
-      if (mainWindow) {
-        mainWindow.show();
-        mainWindow.focus();
-      }
-    });
-  }
+  return mainWindow;
 }
 
+function createTray() {
+  if (tray) return tray;
+  const { trayIcon } = getAppIcons();
+  if (!fs.existsSync(trayIcon)) return null;
+
+  const img = nativeImage.createFromPath(trayIcon).resize({ width: 16, height: 16 });
+  tray = new Tray(img);
+  tray.setToolTip('Jarvis');
+  tray.setContextMenu(
+    Menu.buildFromTemplate([
+      {
+        label: 'Show Jarvis',
+        click: () => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            if (mainWindow.isMinimized()) mainWindow.restore();
+            mainWindow.show();
+            mainWindow.focus();
+          }
+        },
+      },
+      {
+        label: 'Minimize to Tray',
+        click: () => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.hide();
+          }
+        },
+      },
+      {
+        label: 'Restart Backend',
+        click: () => {
+          void bootBackend();
+        },
+      },
+      {
+        label: 'Open Data Folder',
+        click: () => {
+          const dataDir = getDataDir();
+          fs.mkdirSync(dataDir, { recursive: true });
+          shell.openPath(dataDir).catch(() => {});
+        },
+      },
+      { type: 'separator' },
+      {
+        label: 'Quit Jarvis',
+        click: () => {
+          isQuitting = true;
+          app.quit();
+        },
+      },
+    ])
+  );
+
+  tray.on('double-click', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+
+  return tray;
+}
+
+function ensureBackendManager() {
+  if (backendManager) return backendManager;
+
+  backendManager = new BackendManager({
+    isPackaged: app.isPackaged,
+    resourcesPath: process.resourcesPath,
+    rootDir: ROOT_DIR,
+    dataDir: getDataDir(),
+    devUrl: process.env.JARVIS_DEV_URL || undefined,
+    devMode: isDevMode(),
+    preferredPort: Number(process.env.JARVIS_DESKTOP_PORT || 3000),
+    startupTimeoutMs: 30000,
+  });
+
+  backendManager.on('status', (info) => {
+    publishStartupSnapshot({
+      status: info.status,
+      detail: info.detail || '',
+      url: info.url || null,
+      port: info.port || null,
+      logs: backendManager.getLogsTail(12),
+    });
+  });
+
+  backendManager.on('crashed', (info) => {
+    if (isQuitting) return;
+    publishStartupSnapshot({
+      status: 'crashed',
+      detail: 'Jarvis backend stopped unexpectedly.',
+      error: info.error,
+      logs: info.logs || backendManager.getLogsTail(12),
+    });
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      void mainWindow.loadFile(path.join(ELECTRON_DIR, 'error.html'));
+    }
+  });
+
+  return backendManager;
+}
+
+async function bootBackend() {
+  if (startupLockPromise) {
+    return startupLockPromise;
+  }
+
+  startupLockPromise = (async () => {
+    const manager = ensureBackendManager();
+    publishStartupSnapshot({
+      status: 'starting',
+      detail: 'Launching Jarvis backend services…',
+      error: null,
+    });
+
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      await mainWindow.loadFile(path.join(ELECTRON_DIR, 'loading.html'));
+    }
+
+    try {
+      const info = await manager.start();
+      publishStartupSnapshot({
+        status: 'ready',
+        detail: 'Jarvis ready.',
+        error: null,
+        url: info.url,
+        port: info.port,
+        logs: manager.getLogsTail(12),
+      });
+
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        await mainWindow.loadURL(info.url);
+      }
+      return { ok: true, url: info.url };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      publishStartupSnapshot({
+        status: 'error',
+        detail: 'Jarvis startup failed.',
+        error: message,
+        logs: manager.getLogsTail(12),
+      });
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        await mainWindow.loadFile(path.join(ELECTRON_DIR, 'error.html'));
+      }
+      return { ok: false, error: message };
+    } finally {
+      startupLockPromise = null;
+    }
+  })();
+
+  return startupLockPromise;
+}
+
+function showDesktopNotification({ title, body, silent }) {
+  if (!Notification.isSupported()) {
+    return false;
+  }
+  const { trayIcon } = getAppIcons();
+  const note = new Notification({
+    title,
+    body,
+    silent: Boolean(silent),
+    icon: fs.existsSync(trayIcon) ? trayIcon : undefined,
+  });
+  note.on('click', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+  note.show();
+  return true;
+}
+
+app.setName('Jarvis');
 if (process.platform === 'win32') {
   app.setAppUserModelId('com.jarvis.desktop');
 }
@@ -264,7 +365,7 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (mainWindow) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.show();
       mainWindow.focus();
@@ -272,28 +373,60 @@ if (!gotLock) {
   });
 
   app.whenReady().then(async () => {
-    try {
-      activePort = await findFreePort(3000);
-      startLocalServer(activePort);
-      await waitForServer(activePort);
-      createWindow(activePort);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      console.error('Failed to launch Jarvis desktop:', err);
-      dialog.showErrorBox('Jarvis Startup Error', message);
-      stopLocalServer();
-      app.quit();
-    }
+    registerIpcHandlers(ipcMain, {
+      appName: 'Jarvis',
+      appVersion: app.getVersion(),
+      electronDir: ELECTRON_DIR,
+      getLocalOrigin: () => backendManager?.activeUrl || null,
+      getMainWindow: () => mainWindow,
+      getStartupSnapshot: () => startupSnapshot,
+      getDataDir,
+      isDevMode,
+      retryStartup: () => bootBackend(),
+      restartBackend: () => bootBackend(),
+      openPath: async (dir) => {
+        fs.mkdirSync(dir, { recursive: true });
+        return shell.openPath(dir);
+      },
+      showNotification: (payload) => showDesktopNotification(payload),
+      quitApp: async () => {
+        isQuitting = true;
+        app.quit();
+      },
+    });
+
+    createMainWindow();
+    createTray();
+    await bootBackend();
   });
 }
 
-app.on('before-quit', () => {
+app.on('before-quit', (event) => {
   isQuitting = true;
-  stopLocalServer();
+  if (cleanupFinished) return;
+
+  if (tray) {
+    tray.destroy();
+    tray = null;
+  }
+
+  if (backendManager) {
+    event.preventDefault();
+    cleanupFinished = true;
+    backendManager
+      .stop()
+      .catch(() => {})
+      .finally(() => {
+        app.exit(0);
+      });
+  } else {
+    cleanupFinished = true;
+  }
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin' && !tray) {
+  isQuitting = true;
+  if (process.platform !== 'darwin') {
     app.quit();
   }
 });

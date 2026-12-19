@@ -6,7 +6,9 @@ export function PWAInstallButton() {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
 
-  if (isInstalled) return null;
+  if (isInstalled || (typeof window !== 'undefined' && window.jarvisDesktop?.isDesktop)) {
+    return null;
+  }
 
   if (isInstallable) {
     return (

@@ -5,8 +5,9 @@ import crypto from 'node:crypto';
 import { createInitialState } from '../src/shared/seed';
 import type { AuditEntry, OpenJarvisState, PermissionLevel, SystemMetrics } from '../src/shared/types';
 
-export const DATA_DIR = process.env.OPENJARVIS_DATA_DIR
-  ? path.resolve(process.env.OPENJARVIS_DATA_DIR)
+const resolvedDataEnv = process.env.JARVIS_DATA_DIR || process.env.OPENJARVIS_DATA_DIR;
+export const DATA_DIR = resolvedDataEnv
+  ? path.resolve(resolvedDataEnv)
   : path.resolve(process.cwd(), 'data');
 const STORE_PATH = path.resolve(DATA_DIR, 'openjarvis-store.json');
 export const BACKUP_DIR = path.resolve(DATA_DIR, 'backups');

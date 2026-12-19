@@ -806,3 +806,56 @@ export interface OpenJarvisState {
   performanceProfile?: PerformanceProfile;
   lastBackupAt?: string;
 }
+
+export interface JarvisDesktopAppInfo {
+  name: string;
+  version: string;
+  platform: string;
+  arch: string;
+  isDev: boolean;
+  dataDir: string;
+  localOrigin: string | null;
+}
+
+export interface JarvisDesktopStartupStatus {
+  status: string;
+  detail: string;
+  error: string | null;
+  url: string | null;
+  port: number | null;
+  logs: string[];
+}
+
+export interface JarvisDesktopWindowState {
+  isMaximized: boolean;
+  isMinimized: boolean;
+  isFocused: boolean;
+}
+
+export interface JarvisDesktopBridge {
+  readonly isDesktop: true;
+  readonly platform: string;
+  getAppInfo: () => Promise<JarvisDesktopAppInfo>;
+  getStartupStatus: () => Promise<JarvisDesktopStartupStatus>;
+  retryStartup: () => Promise<{ ok: boolean; url?: string; error?: string }>;
+  restartBackend: () => Promise<{ ok: boolean; url?: string; error?: string }>;
+  openDataFolder: () => Promise<{ ok: boolean; error?: string }>;
+  notify: (payload: {
+    title: string;
+    body: string;
+    silent?: boolean;
+  }) => Promise<{ ok: boolean; shown: boolean; throttled?: boolean; error?: string }>;
+  windowControl: (
+    action: 'minimize' | 'maximize' | 'restore' | 'close'
+  ) => Promise<{ ok: boolean; isMaximized?: boolean; error?: string }>;
+  getWindowState: () => Promise<JarvisDesktopWindowState>;
+  quitApp: () => Promise<void>;
+  onStartupStatus: (cb: (status: JarvisDesktopStartupStatus) => void) => () => void;
+  onWindowStateChange: (cb: (state: JarvisDesktopWindowState) => void) => () => void;
+}
+
+declare global {
+  interface Window {
+    jarvisDesktop?: JarvisDesktopBridge;
+  }
+}

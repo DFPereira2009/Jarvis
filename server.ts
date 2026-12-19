@@ -8,7 +8,7 @@ import crypto from 'node:crypto';
 import QRCode from 'qrcode';
 import { WebSocketServer, WebSocket } from 'ws';
 import { LocalStore, getRealSystemMetrics, BACKUP_DIR } from './server/store';
-import { MemoryDatabase, deriveProjectKey, hydrateInitialGraphFromState } from './server/memory/db';
+import { CURRENT_SCHEMA_VERSION, MemoryDatabase, deriveProjectKey, hydrateInitialGraphFromState } from './server/memory/db';
 import { KnowledgeGraphStore } from './server/memory/graph';
 import {
   extractAndStoreMemory,
@@ -138,7 +138,19 @@ const knowledgeGraph = new KnowledgeGraphStore(memoryDb);
 const searchProviders = new SearchProviderRegistry(memoryDb);
 const researchAgent = new ResearchAgentService(memoryDb, knowledgeGraph, searchProviders);
 
-// --- Core State & Architecture ---
+// --- Health & Core State ---
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    status: 'ready',
+    app: 'Jarvis',
+    pid: process.pid,
+    uptimeSeconds: Math.round(process.uptime()),
+    memoryEngine: 'sqlite-fts5',
+    schemaVersion: CURRENT_SCHEMA_VERSION,
+  });
+});
+
 app.get('/api/state', (_req, res) => {
   res.json(store.getState());
 });
@@ -2203,62 +2215,120 @@ app.put('/api/media', (req, res) => {
 
 // --- Frontend Serving ---
 async function start(): Promise<void> {
+  let viteServer: { close: () => Promise<void>; middlewares: express.RequestHandler } | null = null;
+
   if (!isProduction) {
-    // Vite 8 injects /@vite/client even with hmr: false and defaults to port 24678
-    // in middlewareMode, which is unreachable behind the preview proxy.
-    process.env.DISABLE_HMR = 'true';
+    const enableDesktopHmr =
+      process.env.JARVIS_DESKTOP_DEV === '1' && process.env.DISABLE_HMR !== 'true';
     const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false, ws: false },
-      appType: 'spa',
-      plugins: [
-        {
-          name: 'disable-vite-client-ws',
-          enforce: 'post',
-          transform(code, id) {
-            const cleanId = id.split('?')[0].replace(/\\/g, '/');
-            if (cleanId.endsWith('/vite/dist/client/client.mjs')) {
-              return code
-                .replace(
-                  'transport.connect(createHMRHandler(handleMessage));',
-                  '/* Vite HMR WebSocket disabled */'
-                )
-                .replace(
-                  'else throw new SendBeforeConnectError("send was called before connect");',
-                  'else return;'
-                )
-                .replace(
-                  'ws.send(JSON.stringify(data));',
-                  'if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(data));'
-                );
-            }
-          },
+
+    if (enableDesktopHmr) {
+      const vite = await createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: { server },
         },
-      ],
-    });
-    app.use(vite.middlewares);
+        appType: 'spa',
+      });
+      viteServer = vite;
+      app.use(vite.middlewares);
+    } else {
+      // Vite 8 injects /@vite/client even with hmr: false and defaults to port 24678
+      // in middlewareMode, which is unreachable behind the preview proxy.
+      process.env.DISABLE_HMR = 'true';
+      const vite = await createViteServer({
+        server: { middlewareMode: true, hmr: false, ws: false },
+        appType: 'spa',
+        plugins: [
+          {
+            name: 'disable-vite-client-ws',
+            enforce: 'post',
+            transform(code, id) {
+              const cleanId = id.split('?')[0].replace(/\\/g, '/');
+              if (cleanId.endsWith('/vite/dist/client/client.mjs')) {
+                return code
+                  .replace(
+                    'transport.connect(createHMRHandler(handleMessage));',
+                    '/* Vite HMR WebSocket disabled */'
+                  )
+                  .replace(
+                    'else throw new SendBeforeConnectError("send was called before connect");',
+                    'else return;'
+                  )
+                  .replace(
+                    'ws.send(JSON.stringify(data));',
+                    'if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(data));'
+                  );
+              }
+            },
+          },
+        ],
+      });
+      viteServer = vite;
+      app.use(vite.middlewares);
+    }
   } else {
-    const distDir = process.env.OPENJARVIS_DIST_DIR
-      ? path.resolve(process.env.OPENJARVIS_DIST_DIR)
-      : path.resolve(process.cwd(), 'dist');
+    const rawDistDir = process.env.JARVIS_DIST_DIR || process.env.OPENJARVIS_DIST_DIR;
+    const distDir = rawDistDir ? path.resolve(rawDistDir) : path.resolve(process.cwd(), 'dist');
     if (fs.existsSync(distDir)) {
       app.use(express.static(distDir));
       app.get('*', (_req, res) => {
         res.sendFile(path.resolve(distDir, 'index.html'));
       });
+    } else {
+      app.get('*', (_req, res) => {
+        res.status(503).json({
+          error: `Frontend distribution assets not found at ${distDir}. Run npm run build first.`,
+        });
+      });
     }
   }
 
+  let shuttingDown = false;
   const handleShutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+
+    const forceTimer = setTimeout(() => {
+      process.exit(0);
+    }, 1500);
+    forceTimer.unref();
+
+    for (const client of wss.clients) {
+      try {
+        client.terminate();
+      } catch {
+        // Ignore socket termination errors
+      }
+    }
+    try {
+      wss.close();
+    } catch {
+      // Ignore WS close errors
+    }
+
     printerManager.shutdown();
     memoryDb.close();
-    process.exit(0);
+
+    const finish = () => {
+      server.close(() => {
+        clearTimeout(forceTimer);
+        process.exit(0);
+      });
+    };
+
+    if (viteServer) {
+      viteServer.close().catch(() => {}).finally(finish);
+    } else {
+      finish();
+    }
   };
   process.once('SIGINT', handleShutdown);
   process.once('SIGTERM', handleShutdown);
 
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log(`Jarvis server listening on http://localhost:${PORT}`);
+  const host = process.env.JARVIS_HOST || '0.0.0.0';
+  server.listen(PORT, host, () => {
+    console.log(`Jarvis server listening on http://127.0.0.1:${PORT}`);
   });
 }
 

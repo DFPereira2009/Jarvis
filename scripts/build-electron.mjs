@@ -137,6 +137,34 @@ function assertCleanServerBundle() {
   console.log(`==> Verified dist/index.html and dist-server/server.mjs (${sizeKb} KB, zero static vite imports)`);
 }
 
+function assertElectronSourceFiles() {
+  const requiredFiles = [
+    'main.cjs',
+    'preload.cjs',
+    'backend-manager.cjs',
+    'ipc-handlers.cjs',
+    'security.cjs',
+    'window-state.cjs',
+    'loading.html',
+    'loading.js',
+    'error.html',
+    'error.js',
+    'electron-builder.yml',
+    'package.json',
+  ];
+  for (const rel of requiredFiles) {
+    const target = path.join(ELECTRON_DIR, rel);
+    if (!fs.existsSync(target)) {
+      throw new Error(`Missing required Electron packaging file: electron/${rel}`);
+    }
+  }
+  const preloadCode = fs.readFileSync(path.join(ELECTRON_DIR, 'preload.cjs'), 'utf-8');
+  if (/require\(['"](node:)?(fs|child_process|os|net|http|https)['"]\)/.test(preloadCode)) {
+    throw new Error('electron/preload.cjs must remain sandbox-safe without direct Node system module requires.');
+  }
+  console.log(`==> Verified ${requiredFiles.length} Electron main, preload, security, and UI files`);
+}
+
 function stageServerRuntime(rootPkg, targetVersion) {
   console.log('\n==> Staging lightweight production server runtime...');
   fs.mkdirSync(RUNTIME_DIR, { recursive: true });
@@ -242,6 +270,7 @@ function main() {
   }
 
   assertCleanServerBundle();
+  assertElectronSourceFiles();
   ensureWindowsIcon();
   const targetVersion = syncElectronVersion(rootPkg);
   stageServerRuntime(rootPkg, targetVersion);

@@ -2,7 +2,18 @@
 
 The repository includes an automated **Electron + electron-builder** packaging pipeline (`scripts/build-electron.mjs`, `electron/electron-builder.yml`, `build-windows.bat`, and `.github/workflows/build-windows.yml`) plus **PWA** install support.
 
-## Option 1 — Build automatically on your Windows PC
+## Launching Jarvis as a Desktop Application
+
+- **Desktop development mode (Backend + Vite HMR + dedicated Electron window):**
+  - `npm run dev:desktop` (or `npm run desktop`)
+- **Desktop production preview (packaged `dist/` + `dist-server/`, no Vite):**
+  - `npm run build && npm run start:desktop`
+- **Optional browser-only debugging mode:**
+  - `npm run dev:browser`
+- **Electron & desktop packaging test suite:**
+  - `npm run test:electron`
+
+## Option 1 — Build the Windows `.exe` Installer automatically on Windows
 
 1. Transfer or clone the repository onto a Windows 10/11 PC.
 2. Install **Node.js LTS** (18+) from <https://nodejs.org>.
@@ -18,7 +29,7 @@ The repository includes an automated **Electron + electron-builder** packaging p
 
 ### What the build script automates
 - Installs dependencies and runs `npm run build` (`vite build` + `esbuild server.ts`).
-- Verifies `dist/index.html` and checks `dist-server/server.mjs` contains **no static `vite` imports**.
+- Verifies `dist/index.html`, validates all modular Electron files + sandbox-safe `preload.cjs`, and checks `dist-server/server.mjs` contains **no static `vite` imports**.
 - Verifies or generates the Windows multi-size icon at `electron/assets/icon.ico`.
 - Stages a minimal production-only `electron/server-runtime/` synced to root `package.json` versions (`@google/genai`, `dotenv`, `express`, `qrcode`, `ws`).
 - Packages the x64 Windows binaries using `electron/electron-builder.yml` and computes `SHA256SUMS.txt`.

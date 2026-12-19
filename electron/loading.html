@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;"
+    />
+    <title>Jarvis — Starting</title>
+    <style>
+      :root {
+        color-scheme: dark;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: radial-gradient(circle at 50% 35%, rgba(56, 189, 248, 0.14), transparent 55%), #040812;
+        color: #e2e8f0;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        overflow: hidden;
+        user-select: none;
+      }
+      .shell {
+        width: min(440px, 90vw);
+        padding: 36px 32px;
+        border-radius: 24px;
+        border: 1px solid rgba(148, 163, 184, 0.16);
+        background: rgba(15, 23, 42, 0.62);
+        backdrop-filter: blur(20px);
+        text-align: center;
+        box-shadow: 0 24px 80px rgba(2, 6, 23, 0.65);
+      }
+      .orb-wrap {
+        position: relative;
+        width: 76px;
+        height: 76px;
+        margin: 0 auto 22px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .orb-ring {
+        position: absolute;
+        inset: 0;
+        border-radius: 999px;
+        border: 2px solid rgba(56, 189, 248, 0.35);
+        border-top-color: #38bdf8;
+        animation: spin 1.3s linear infinite;
+      }
+      .orb-core {
+        width: 34px;
+        height: 34px;
+        border-radius: 999px;
+        background: radial-gradient(circle at 35% 35%, #bae6fd, #0284c7 65%, #082f49);
+        box-shadow: 0 0 28px rgba(56, 189, 248, 0.55);
+      }
+      h1 {
+        margin: 0;
+        font-size: 20px;
+        letter-spacing: 0.24em;
+        font-weight: 600;
+        color: #f8fafc;
+      }
+      .subtitle {
+        margin: 8px 0 20px;
+        font-size: 12px;
+        color: #94a3b8;
+        letter-spacing: 0.04em;
+      }
+      .status {
+        font-size: 13px;
+        color: #bae6fd;
+        min-height: 20px;
+      }
+      .bar {
+        margin-top: 18px;
+        height: 3px;
+        border-radius: 999px;
+        background: rgba(148, 163, 184, 0.16);
+        overflow: hidden;
+      }
+      .bar-fill {
+        width: 45%;
+        height: 100%;
+        border-radius: 999px;
+        background: linear-gradient(90deg, transparent, #38bdf8, transparent);
+        animation: sweep 1.4s ease-in-out infinite;
+      }
+      @keyframes spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+      @keyframes sweep {
+        0% {
+          transform: translateX(-110%);
+        }
+        100% {
+          transform: translateX(240%);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main class="shell">
+      <div class="orb-wrap" aria-hidden="true">
+        <div class="orb-ring"></div>
+        <div class="orb-core"></div>
+      </div>
+      <h1>JARVIS</h1>
+      <p class="subtitle">Local-First AI Workspace</p>
+      <div id="status-text" class="status">Starting local runtime and memory engine…</div>
+      <div class="bar" aria-hidden="true">
+        <div class="bar-fill"></div>
+      </div>
+    </main>
+    <script src="./loading.js"></script>
+  </body>
+</html>

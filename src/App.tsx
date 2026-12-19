@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { useOpenJarvis } from './hooks/useOpenJarvis';
 import { useVoiceEngine } from './hooks/useVoiceEngine';
+import { useDesktopBridge } from './hooks/useDesktopBridge';
 import { JarvisHud } from './components/JarvisHud';
 import { DashboardView } from './components/DashboardView';
 import { AgentsView } from './components/AgentsView';
@@ -65,6 +66,8 @@ export default function App() {
     toggleEmergencyStop,
     refreshState,
   } = useOpenJarvis();
+
+  const { isDesktop, restartBackend } = useDesktopBridge(state);
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('hud');
   const mainRef = useRef<HTMLElement | null>(null);
@@ -158,13 +161,22 @@ export default function App() {
   if (!state) {
     return (
       <div className="spatial-canvas flex min-h-screen items-center justify-center px-6 text-slate-200">
-        <div className="text-center space-y-2">
+        <div className="text-center space-y-3">
           <div className="font-display text-2xl font-semibold tracking-[0.2em] text-sky-100 glass-glow-text">
             JARVIS
           </div>
           <p className="text-xs text-slate-400">
             {error ? `Connection error: ${error}` : 'Initializing local runtime…'}
           </p>
+          {isDesktop && error && (
+            <button
+              type="button"
+              onClick={() => void restartBackend()}
+              className="rounded-xl border border-sky-400/40 bg-sky-500/20 px-4 py-1.5 text-xs font-semibold text-sky-100 hover:bg-sky-500/30"
+            >
+              Restart Local Runtime
+            </button>
+          )}
         </div>
       </div>
     );
