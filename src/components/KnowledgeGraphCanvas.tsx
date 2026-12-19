@@ -14,11 +14,16 @@ interface KnowledgeGraphCanvasProps {
   onSelectNode: (id: string) => void;
   highlightedPathNodeIds?: string[];
   highlightedPathEdgeIds?: string[];
+  highlightedSearchNodeIds?: string[];
+  hiddenNeighborCounts?: Record<string, number>;
+  onToggleCollapseNode?: (id: string) => void;
 }
 
 const ENTITY_COLOR: Record<GraphEntityType, string> = {
   user: '#38bdf8',
+  person: '#7dd3fc',
   device: '#22d3ee',
+  application: '#2dd4bf',
   project: '#818cf8',
   technology: '#34d399',
   agent: '#60a5fa',
@@ -27,23 +32,31 @@ const ENTITY_COLOR: Record<GraphEntityType, string> = {
   procedure: '#2dd4bf',
   event: '#94a3b8',
   task: '#facc15',
+  document: '#a5b4fc',
   concept: '#93c5fd',
   source: '#f59e0b',
+  research_finding: '#fb923c',
+  location: '#4ade80',
   fact: '#cbd5e1',
 };
 
 const ENTITY_RADIUS: Record<GraphEntityType, number> = {
   user: 24,
+  person: 20,
   project: 22,
   agent: 19,
   device: 19,
+  application: 17,
   technology: 17,
   source: 15,
+  research_finding: 15,
+  document: 15,
   preference: 15,
   routine: 16,
   procedure: 16,
   task: 14,
   event: 14,
+  location: 16,
   concept: 15,
   fact: 14,
 };
@@ -240,6 +253,9 @@ export function KnowledgeGraphCanvas({
   onSelectNode,
   highlightedPathNodeIds = [],
   highlightedPathEdgeIds = [],
+  highlightedSearchNodeIds = [],
+  hiddenNeighborCounts = {},
+  onToggleCollapseNode,
 }: KnowledgeGraphCanvasProps) {
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -256,6 +272,7 @@ export function KnowledgeGraphCanvas({
 
   const pathNodeSet = useMemo(() => new Set(highlightedPathNodeIds), [highlightedPathNodeIds]);
   const pathEdgeSet = useMemo(() => new Set(highlightedPathEdgeIds), [highlightedPathEdgeIds]);
+  const searchNodeSet = useMemo(() => new Set(highlightedSearchNodeIds), [highlightedSearchNodeIds]);
 
   const activeFocus = hoveredId ?? selectedNodeId;
   const connectedSet = useMemo(() => {
@@ -458,9 +475,12 @@ export function KnowledgeGraphCanvas({
             const color = ENTITY_COLOR[node.entityType] ?? '#cbd5e1';
             const isSelected = node.id === selectedNodeId;
             const onPath = pathNodeSet.has(node.id);
+            const isSearchMatch = searchNodeSet.has(node.id);
+            const hiddenCount = hiddenNeighborCounts[node.id] ?? 0;
             const faded =
               (pathNodeSet.size > 0 && !onPath) ||
-              (pathNodeSet.size === 0 && activeFocus !== null && !connectedSet.has(node.id));
+              (pathNodeSet.size === 0 && searchNodeSet.size > 0 && !isSearchMatch && !isSelected) ||
+              (pathNodeSet.size === 0 && searchNodeSet.size === 0 && activeFocus !== null && !connectedSet.has(node.id));
             const dash = statusStrokeDash(node.status);
 
             return (
@@ -469,13 +489,14 @@ export function KnowledgeGraphCanvas({
                 data-graph-node="true"
                 transform={`translate(${p.x}, ${p.y})`}
                 onClick={() => onSelectNode(node.id)}
+                onDoubleClick={() => onToggleCollapseNode?.(node.id)}
                 onMouseEnter={() => setHoveredId(node.id)}
                 onMouseLeave={() => setHoveredId(null)}
                 className="cursor-pointer transition-opacity duration-150"
                 style={{ opacity: faded ? 0.24 : node.isCurrent ? 1 : 0.62 }}
                 role="button"
                 tabIndex={0}
-                aria-label={`${node.name}, ${node.entityType}, ${node.status}`}
+                aria-label={`${node.name}, ${node.entityType}, ${node.status}${hiddenCount > 0 ? `, ${hiddenCount} collapsed neighbors` : ''}`}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
@@ -483,13 +504,18 @@ export function KnowledgeGraphCanvas({
                   }
                 }}
               >
-                {(isSelected || onPath) && (
+                <title>
+                  {node.name} ({node.entityType} · {node.status})
+                  {node.aliases && node.aliases.length > 0 ? `\nAliases: ${node.aliases.join(', ')}` : ''}
+                </title>
+                {(isSelected || onPath || isSearchMatch) && (
                   <circle
                     r={r + 7}
                     fill="none"
-                    stroke={onPath ? '#38bdf8' : '#e0f2fe'}
+                    stroke={onPath ? '#38bdf8' : isSearchMatch ? '#34d399' : '#e0f2fe'}
                     strokeWidth={2}
-                    opacity={0.75}
+                    strokeDasharray={isSearchMatch && !isSelected && !onPath ? '4 2' : undefined}
+                    opacity={0.82}
                   />
                 )}
                 <circle
@@ -509,6 +535,21 @@ export function KnowledgeGraphCanvas({
                 >
                   {statusBadge(node.status)}
                 </text>
+                {hiddenCount > 0 && (
+                  <g transform={`translate(${r * 0.78}, ${-r * 0.78})`}>
+                    <circle r={9} fill="#0f172a" stroke="#38bdf8" strokeWidth={1.3} />
+                    <text
+                      textAnchor="middle"
+                      dominantBaseline="central"
+                      fill="#bae6fd"
+                      fontSize="8"
+                      fontFamily="monospace"
+                      fontWeight={700}
+                    >
+                      +{hiddenCount}
+                    </text>
+                  </g>
+                )}
                 <text
                   y={r + 13}
                   textAnchor="middle"

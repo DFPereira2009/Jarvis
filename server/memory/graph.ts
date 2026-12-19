@@ -11,7 +11,7 @@ import type {
   PrivacyClass,
   RelationshipType,
 } from '../../src/shared/types';
-import { MemoryDatabase } from './db';
+import { CURRENT_SCHEMA_VERSION, MemoryDatabase, deriveCanonicalKey, normalizeAlias } from './db';
 
 function parseJson<T>(raw: unknown, fallback: T): T {
   try {
@@ -27,6 +27,8 @@ export function rowToNode(row: Record<string, unknown>): GraphNode {
     entityType: String(row.entity_type) as GraphEntityType,
     memoryKind: String(row.memory_kind) as GraphMemoryKind,
     name: String(row.name),
+    canonicalKey: row.canonical_key ? String(row.canonical_key) : deriveCanonicalKey(String(row.name), String(row.entity_type)),
+    aliases: parseJson(row.aliases_json, []),
     description: String(row.description ?? ''),
     projectKey: row.project_key ? String(row.project_key) : null,
     properties: parseJson(row.properties_json, {}),
@@ -47,6 +49,7 @@ export function rowToNode(row: Record<string, unknown>): GraphNode {
 }
 
 export function rowToEdge(row: Record<string, unknown>): GraphEdge {
+  const createdAt = String(row.created_at);
   return {
     id: String(row.id),
     sourceId: String(row.source_id),
@@ -56,7 +59,9 @@ export function rowToEdge(row: Record<string, unknown>): GraphEdge {
     sourceRef: row.source_ref ? String(row.source_ref) : null,
     validFrom: String(row.valid_from),
     validTo: row.valid_to ? String(row.valid_to) : null,
-    createdAt: String(row.created_at),
+    isCurrent: row.is_current === undefined ? !row.valid_to : Boolean(row.is_current),
+    createdAt,
+    updatedAt: row.updated_at ? String(row.updated_at) : createdAt,
   };
 }
 
@@ -80,6 +85,8 @@ export interface CreateNodeInput {
   entityType: GraphEntityType;
   memoryKind: GraphMemoryKind;
   name: string;
+  canonicalKey?: string;
+  aliases?: string[];
   description?: string;
   projectKey?: string | null;
   properties?: Record<string, string | number | boolean | null>;
@@ -89,12 +96,19 @@ export interface CreateNodeInput {
   sources?: string[];
   tags?: string[];
   validFrom?: string;
+  validTo?: string | null;
+  learnedAt?: string;
+  updatedAt?: string;
+  isCurrent?: boolean;
+  evidenceCount?: number;
   supersedesId?: string | null;
   freshnessDays?: number | null;
 }
 
 export interface UpdateNodeInput {
   name?: string;
+  canonicalKey?: string;
+  aliases?: string[];
   description?: string;
   entityType?: GraphEntityType;
   memoryKind?: GraphMemoryKind;
@@ -107,6 +121,14 @@ export interface UpdateNodeInput {
   isCurrent?: boolean;
   validTo?: string | null;
   freshnessDays?: number | null;
+}
+
+export interface UpdateEdgeInput {
+  type?: RelationshipType;
+  confidence?: number;
+  sourceRef?: string | null;
+  isCurrent?: boolean;
+  validTo?: string | null;
 }
 
 export class KnowledgeGraphStore {
@@ -124,7 +146,20 @@ export class KnowledgeGraphStore {
     this.db.prepare('DELETE FROM memory_nodes_fts WHERE id = ?').run(node.id);
     this.db
       .prepare('INSERT INTO memory_nodes_fts (id, name, description, tags, project_key) VALUES (?, ?, ?, ?, ?)')
-      .run(node.id, node.name, node.description, node.tags.join(' '), node.projectKey ?? '');
+      .run(node.id, node.name, node.description, [...node.tags, ...node.aliases].join(' '), node.projectKey ?? '');
+  }
+
+  private syncNodeAliasesTable(nodeId: string, aliases: string[]): void {
+    const now = new Date().toISOString();
+    this.db.prepare('DELETE FROM memory_aliases WHERE node_id = ?').run(nodeId);
+    const ins = this.db.prepare(
+      'INSERT OR IGNORE INTO memory_aliases (alias_norm, node_id, alias, created_at) VALUES (?, ?, ?, ?)'
+    );
+    for (const raw of aliases) {
+      const cleaned = raw.trim();
+      const norm = normalizeAlias(cleaned);
+      if (norm) ins.run(norm, nodeId, cleaned, now);
+    }
   }
 
   public getNode(id: string): GraphNode | null {
@@ -176,42 +211,113 @@ export class KnowledgeGraphStore {
   }
 
   public findNodeByName(name: string, projectKey?: string | null): GraphNode | null {
-    const norm = name.trim().toLowerCase();
-    if (!norm) return null;
+    const trimmed = name.trim();
+    const normLower = trimmed.toLowerCase();
+    const aliasNorm = normalizeAlias(trimmed);
+    if (!normLower) return null;
+
     if (projectKey) {
       const scoped = this.db
         .prepare('SELECT * FROM memory_nodes WHERE LOWER(name) = ? AND project_key = ? AND is_current = 1 LIMIT 1')
-        .get(norm, projectKey);
+        .get(normLower, projectKey);
       if (scoped) return rowToNode(scoped);
     }
-    const row = this.db
+    const exact = this.db
       .prepare('SELECT * FROM memory_nodes WHERE LOWER(name) = ? AND is_current = 1 LIMIT 1')
-      .get(norm);
-    return row ? rowToNode(row) : null;
+      .get(normLower);
+    if (exact) return rowToNode(exact);
+
+    // Resolve via normalized alias table
+    if (aliasNorm) {
+      const viaAlias = this.db
+        .prepare(
+          `SELECT n.* FROM memory_aliases a
+           JOIN memory_nodes n ON n.id = a.node_id
+           WHERE a.alias_norm = ? AND n.is_current = 1
+           LIMIT 1`
+        )
+        .get(aliasNorm);
+      if (viaAlias) return rowToNode(viaAlias);
+
+      // Resolve via canonical key (ignoring entity_type prefix)
+      const slug = aliasNorm.replace(/\s+/g, '-');
+      const viaCanonical = this.db
+        .prepare(
+          `SELECT * FROM memory_nodes
+           WHERE (canonical_key = ? OR canonical_key LIKE ?) AND is_current = 1
+           LIMIT 1`
+        )
+        .get(slug, `%:${slug}`);
+      if (viaCanonical) return rowToNode(viaCanonical);
+    }
+
+    return null;
+  }
+
+  public listAliases(nodeId: string): string[] {
+    const rows = this.db
+      .prepare('SELECT alias FROM memory_aliases WHERE node_id = ? ORDER BY alias ASC')
+      .all(nodeId) as Array<{ alias?: string }>;
+    return rows.map((r) => String(r.alias ?? '')).filter(Boolean);
+  }
+
+  public addAlias(nodeId: string, alias: string): GraphNode | null {
+    const node = this.getNode(nodeId);
+    const cleaned = alias.trim();
+    const norm = normalizeAlias(cleaned);
+    if (!node || !cleaned || !norm) return null;
+    if (node.aliases.some((a) => normalizeAlias(a) === norm)) return node;
+
+    const nextAliases = [...node.aliases, cleaned];
+    return this.updateNode(nodeId, { aliases: nextAliases });
+  }
+
+  public removeAlias(nodeId: string, alias: string): GraphNode | null {
+    const node = this.getNode(nodeId);
+    const norm = normalizeAlias(alias);
+    if (!node || !norm) return null;
+    const nextAliases = node.aliases.filter((a) => normalizeAlias(a) !== norm);
+    return this.updateNode(nodeId, { aliases: nextAliases });
   }
 
   public createNode(input: CreateNodeInput): GraphNode {
     const now = new Date().toISOString();
+    const cleanName = input.name.trim();
+    const uniqueAliases: string[] = [];
+    const seenNorm = new Set<string>();
+    for (const raw of input.aliases ?? []) {
+      const cleaned = raw.trim();
+      const norm = normalizeAlias(cleaned);
+      if (norm && !seenNorm.has(norm)) {
+        seenNorm.add(norm);
+        uniqueAliases.push(cleaned);
+      }
+    }
+    const status = input.status ?? 'confirmed';
+    const isCurrent = input.isCurrent !== undefined ? input.isCurrent : status !== 'outdated';
+
     const node: GraphNode = {
       id: input.id || `node-${crypto.randomUUID().slice(0, 8)}`,
       entityType: input.entityType,
       memoryKind: input.memoryKind,
-      name: input.name.trim(),
+      name: cleanName,
+      canonicalKey: input.canonicalKey?.trim() || deriveCanonicalKey(cleanName, input.entityType),
+      aliases: uniqueAliases,
       description: (input.description ?? '').trim(),
       projectKey: input.projectKey?.trim() || null,
       properties: input.properties ?? {},
-      status: input.status ?? 'confirmed',
+      status,
       privacy: input.privacy ?? 'personal',
       confidence: Math.max(0, Math.min(1, Number(input.confidence ?? 0.85))),
       sources: input.sources ?? ['user'],
       tags: [...new Set((input.tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean))],
       validFrom: input.validFrom ?? now,
-      validTo: null,
-      learnedAt: now,
-      updatedAt: now,
-      isCurrent: input.status !== 'outdated',
+      validTo: input.validTo ?? null,
+      learnedAt: input.learnedAt ?? now,
+      updatedAt: input.updatedAt ?? now,
+      isCurrent,
       supersedesId: input.supersedesId ?? null,
-      evidenceCount: 1,
+      evidenceCount: Math.max(1, Number(input.evidenceCount ?? 1)),
       freshnessDays: input.freshnessDays ?? null,
     };
 
@@ -219,16 +325,18 @@ export class KnowledgeGraphStore {
       this.db
         .prepare(
           `INSERT INTO memory_nodes (
-            id, entity_type, memory_kind, name, description, project_key, properties_json,
+            id, entity_type, memory_kind, name, canonical_key, aliases_json, description, project_key, properties_json,
             status, privacy, confidence, sources_json, tags_json,
             valid_from, valid_to, learned_at, updated_at, is_current, supersedes_id, evidence_count, freshness_days
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           node.id,
           node.entityType,
           node.memoryKind,
           node.name,
+          node.canonicalKey,
+          JSON.stringify(node.aliases),
           node.description,
           node.projectKey,
           JSON.stringify(node.properties),
@@ -246,6 +354,7 @@ export class KnowledgeGraphStore {
           node.evidenceCount,
           node.freshnessDays
         );
+      this.syncNodeAliasesTable(node.id, node.aliases);
       this.syncNodeFts(node);
     });
 
@@ -263,12 +372,28 @@ export class KnowledgeGraphStore {
         : nextStatus === 'outdated'
           ? false
           : existing.isCurrent;
+    const nextName = patch.name !== undefined ? patch.name.trim() || existing.name : existing.name;
+    const nextEntityType = patch.entityType ?? existing.entityType;
+    const nextAliases =
+      patch.aliases !== undefined
+        ? patch.aliases
+            .map((a) => a.trim())
+            .filter((a, idx, arr) => {
+              const norm = normalizeAlias(a);
+              return Boolean(norm) && arr.findIndex((x) => normalizeAlias(x) === norm) === idx;
+            })
+        : existing.aliases;
 
     const updated: GraphNode = {
       ...existing,
-      name: patch.name !== undefined ? patch.name.trim() || existing.name : existing.name,
+      name: nextName,
+      canonicalKey:
+        patch.canonicalKey !== undefined
+          ? patch.canonicalKey.trim() || deriveCanonicalKey(nextName, nextEntityType)
+          : existing.canonicalKey || deriveCanonicalKey(nextName, nextEntityType),
+      aliases: nextAliases,
       description: patch.description !== undefined ? patch.description.trim() : existing.description,
-      entityType: patch.entityType ?? existing.entityType,
+      entityType: nextEntityType,
       memoryKind: patch.memoryKind ?? existing.memoryKind,
       projectKey: patch.projectKey !== undefined ? patch.projectKey?.trim() || null : existing.projectKey,
       properties: patch.properties !== undefined ? { ...existing.properties, ...patch.properties } : existing.properties,
@@ -286,7 +411,7 @@ export class KnowledgeGraphStore {
       this.db
         .prepare(
           `UPDATE memory_nodes SET
-            entity_type = ?, memory_kind = ?, name = ?, description = ?, project_key = ?,
+            entity_type = ?, memory_kind = ?, name = ?, canonical_key = ?, aliases_json = ?, description = ?, project_key = ?,
             properties_json = ?, status = ?, privacy = ?, confidence = ?, tags_json = ?,
             is_current = ?, valid_to = ?, freshness_days = ?, updated_at = ?
            WHERE id = ?`
@@ -295,6 +420,8 @@ export class KnowledgeGraphStore {
           updated.entityType,
           updated.memoryKind,
           updated.name,
+          updated.canonicalKey,
+          JSON.stringify(updated.aliases),
           updated.description,
           updated.projectKey,
           JSON.stringify(updated.properties),
@@ -308,6 +435,9 @@ export class KnowledgeGraphStore {
           updated.updatedAt,
           id
         );
+      if (patch.aliases !== undefined) {
+        this.syncNodeAliasesTable(id, updated.aliases);
+      }
       this.syncNodeFts(updated);
     });
 
@@ -317,6 +447,10 @@ export class KnowledgeGraphStore {
   public deleteNode(id: string): boolean {
     let deleted = false;
     this.memoryDb.transaction(() => {
+      this.db
+        .prepare('UPDATE research_sources SET saved_to_memory_node_id = NULL WHERE saved_to_memory_node_id = ?')
+        .run(id);
+      this.db.prepare('DELETE FROM memory_aliases WHERE node_id = ?').run(id);
       this.db.prepare('DELETE FROM memory_nodes_fts WHERE id = ?').run(id);
       const res = this.db.prepare('DELETE FROM memory_nodes WHERE id = ?').run(id);
       deleted = Number(res.changes) > 0;
@@ -332,6 +466,10 @@ export class KnowledgeGraphStore {
       const rows = this.db.prepare('SELECT id FROM memory_nodes WHERE project_key = ?').all(key);
       for (const row of rows) {
         const id = String(row.id);
+        this.db
+          .prepare('UPDATE research_sources SET saved_to_memory_node_id = NULL WHERE saved_to_memory_node_id = ?')
+          .run(id);
+        this.db.prepare('DELETE FROM memory_aliases WHERE node_id = ?').run(id);
         this.db.prepare('DELETE FROM memory_nodes_fts WHERE id = ?').run(id);
       }
       const res = this.db.prepare('DELETE FROM memory_nodes WHERE project_key = ?').run(key);
@@ -340,12 +478,23 @@ export class KnowledgeGraphStore {
     return removed;
   }
 
+  public getEdge(id: string): GraphEdge | null {
+    const row = this.db.prepare('SELECT * FROM memory_edges WHERE id = ?').get(id);
+    return row ? rowToEdge(row) : null;
+  }
+
   public createEdge(input: {
+    id?: string;
     sourceId: string;
     targetId: string;
     type: RelationshipType;
     confidence?: number;
     sourceRef?: string | null;
+    validFrom?: string;
+    validTo?: string | null;
+    isCurrent?: boolean;
+    createdAt?: string;
+    updatedAt?: string;
   }): GraphEdge | null {
     if (input.sourceId === input.targetId) return null;
     if (!this.getNode(input.sourceId) || !this.getNode(input.targetId)) return null;
@@ -358,23 +507,26 @@ export class KnowledgeGraphStore {
     if (existing) return rowToEdge(existing);
 
     const now = new Date().toISOString();
+    const isCurrent = input.isCurrent !== undefined ? input.isCurrent : !input.validTo;
     const edge: GraphEdge = {
-      id: `edge-${crypto.randomUUID().slice(0, 8)}`,
+      id: input.id || `edge-${crypto.randomUUID().slice(0, 8)}`,
       sourceId: input.sourceId,
       targetId: input.targetId,
       type: input.type,
       confidence: Math.max(0, Math.min(1, Number(input.confidence ?? 0.85))),
       sourceRef: input.sourceRef ?? null,
-      validFrom: now,
-      validTo: null,
-      createdAt: now,
+      validFrom: input.validFrom ?? now,
+      validTo: input.validTo ?? null,
+      isCurrent,
+      createdAt: input.createdAt ?? now,
+      updatedAt: input.updatedAt ?? now,
     };
 
     this.db
       .prepare(
         `INSERT INTO memory_edges (
-          id, source_id, target_id, rel_type, confidence, source_ref, valid_from, valid_to, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)`
+          id, source_id, target_id, rel_type, confidence, source_ref, valid_from, valid_to, is_current, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         edge.id,
@@ -384,9 +536,50 @@ export class KnowledgeGraphStore {
         edge.confidence,
         edge.sourceRef,
         edge.validFrom,
-        edge.createdAt
+        edge.validTo,
+        edge.isCurrent ? 1 : 0,
+        edge.createdAt,
+        edge.updatedAt
       );
     return edge;
+  }
+
+  public updateEdge(id: string, patch: UpdateEdgeInput): GraphEdge | null {
+    const existing = this.getEdge(id);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    const nextIsCurrent = patch.isCurrent !== undefined ? patch.isCurrent : existing.isCurrent;
+    const nextValidTo =
+      patch.validTo !== undefined
+        ? patch.validTo
+        : !nextIsCurrent && !existing.validTo
+          ? now
+          : existing.validTo;
+    const updated: GraphEdge = {
+      ...existing,
+      type: patch.type ?? existing.type,
+      confidence: patch.confidence !== undefined ? Math.max(0, Math.min(1, Number(patch.confidence))) : existing.confidence,
+      sourceRef: patch.sourceRef !== undefined ? patch.sourceRef : existing.sourceRef,
+      isCurrent: nextIsCurrent,
+      validTo: nextValidTo,
+      updatedAt: now,
+    };
+    this.db
+      .prepare(
+        `UPDATE memory_edges SET
+          rel_type = ?, confidence = ?, source_ref = ?, is_current = ?, valid_to = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        updated.type,
+        updated.confidence,
+        updated.sourceRef,
+        updated.isCurrent ? 1 : 0,
+        updated.validTo,
+        updated.updatedAt,
+        id
+      );
+    return updated;
   }
 
   public deleteEdge(id: string): boolean {
@@ -413,6 +606,11 @@ export class KnowledgeGraphStore {
 
     const mergedTags = [...new Set([...keep.tags, ...victim.tags])];
     const mergedSources = [...new Set([...keep.sources, ...victim.sources])];
+    const candidateAliases = [...keep.aliases, ...victim.aliases, victim.name];
+    const mergedAliases = candidateAliases.filter((a, idx, arr) => {
+      const norm = normalizeAlias(a);
+      return Boolean(norm) && norm !== normalizeAlias(keep.name) && arr.findIndex((x) => normalizeAlias(x) === norm) === idx;
+    });
     const mergedDesc =
       keep.description.includes(victim.description) || !victim.description
         ? keep.description
@@ -430,14 +628,20 @@ export class KnowledgeGraphStore {
             type: edge.type,
             confidence: edge.confidence,
             sourceRef: edge.sourceRef,
+            validFrom: edge.validFrom,
+            validTo: edge.validTo,
+            isCurrent: edge.isCurrent,
           });
         }
       }
+      this.db
+        .prepare('UPDATE research_sources SET saved_to_memory_node_id = ? WHERE saved_to_memory_node_id = ?')
+        .run(keepId, mergeId);
       const now = new Date().toISOString();
       this.db
         .prepare(
           `UPDATE memory_nodes SET
-            description = ?, tags_json = ?, sources_json = ?,
+            description = ?, tags_json = ?, sources_json = ?, aliases_json = ?,
             evidence_count = ?, confidence = ?, updated_at = ?
            WHERE id = ?`
         )
@@ -445,13 +649,16 @@ export class KnowledgeGraphStore {
           mergedDesc,
           JSON.stringify(mergedTags),
           JSON.stringify(mergedSources),
+          JSON.stringify(mergedAliases),
           keep.evidenceCount + victim.evidenceCount,
           Math.min(1, Math.max(keep.confidence, victim.confidence) + 0.04),
           now,
           keepId
         );
+      this.db.prepare('DELETE FROM memory_aliases WHERE node_id = ?').run(mergeId);
       this.db.prepare('DELETE FROM memory_nodes_fts WHERE id = ?').run(mergeId);
       this.db.prepare('DELETE FROM memory_nodes WHERE id = ?').run(mergeId);
+      this.syncNodeAliasesTable(keepId, mergedAliases);
       const updated = this.getNode(keepId);
       if (updated) this.syncNodeFts(updated);
     });
@@ -517,23 +724,60 @@ export class KnowledgeGraphStore {
     };
   }
 
+  public getNodesByIds(ids: string[]): Map<string, GraphNode> {
+    const map = new Map<string, GraphNode>();
+    const unique = [...new Set(ids.filter(Boolean))];
+    if (unique.length === 0) return map;
+    const chunkSize = 200;
+    for (let i = 0; i < unique.length; i += chunkSize) {
+      const chunk = unique.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = this.db
+        .prepare(`SELECT * FROM memory_nodes WHERE id IN (${placeholders})`)
+        .all(...chunk);
+      for (const row of rows) {
+        const node = rowToNode(row);
+        map.set(node.id, node);
+      }
+    }
+    return map;
+  }
+
   public traverseNeighborhood(
     startNodeId: string,
     maxHops = 2,
-    maxNodes = 40
+    maxNodes = 40,
+    options: {
+      includeOutdatedEdges?: boolean;
+      canTraverseNode?: (node: GraphNode) => boolean;
+      asOf?: string;
+    } = {}
   ): Array<{ node: GraphNode; hopDistance: number; viaEdge?: RelationshipType }> {
     const start = this.getNode(startNodeId);
     if (!start) return [];
 
-    const allEdges = this.listAllEdges();
+    const allEdges = this.listAllEdges().filter((edge) => {
+      if (!options.includeOutdatedEdges && !edge.isCurrent) return false;
+      if (options.asOf) {
+        const t = new Date(options.asOf).getTime();
+        if (new Date(edge.validFrom).getTime() > t) return false;
+        if (edge.validTo && new Date(edge.validTo).getTime() < t) return false;
+      }
+      return true;
+    });
+
     const adjacency = new Map<string, Array<{ neighbor: string; type: RelationshipType }>>();
+    const allReferencedIds = new Set<string>([startNodeId]);
     for (const edge of allEdges) {
       if (!adjacency.has(edge.sourceId)) adjacency.set(edge.sourceId, []);
       if (!adjacency.has(edge.targetId)) adjacency.set(edge.targetId, []);
       adjacency.get(edge.sourceId)!.push({ neighbor: edge.targetId, type: edge.type });
       adjacency.get(edge.targetId)!.push({ neighbor: edge.sourceId, type: edge.type });
+      allReferencedIds.add(edge.sourceId);
+      allReferencedIds.add(edge.targetId);
     }
 
+    const nodeCache = this.getNodesByIds([...allReferencedIds]);
     const visited = new Map<string, { hop: number; via?: RelationshipType }>();
     const queue: Array<{ id: string; hop: number }> = [{ id: startNodeId, hop: 0 }];
     visited.set(startNodeId, { hop: 0 });
@@ -542,17 +786,20 @@ export class KnowledgeGraphStore {
       const current = queue.shift()!;
       if (current.hop >= maxHops) continue;
       for (const next of adjacency.get(current.id) ?? []) {
-        if (!visited.has(next.neighbor)) {
-          visited.set(next.neighbor, { hop: current.hop + 1, via: next.type });
-          queue.push({ id: next.neighbor, hop: current.hop + 1 });
-          if (visited.size >= maxNodes) break;
-        }
+        if (visited.has(next.neighbor)) continue;
+        const neighborNode = nodeCache.get(next.neighbor);
+        if (!neighborNode) continue;
+        // Enforce access/privacy checks before traversing through intermediate nodes
+        if (options.canTraverseNode && !options.canTraverseNode(neighborNode)) continue;
+        visited.set(next.neighbor, { hop: current.hop + 1, via: next.type });
+        queue.push({ id: next.neighbor, hop: current.hop + 1 });
+        if (visited.size >= maxNodes) break;
       }
     }
 
     const results: Array<{ node: GraphNode; hopDistance: number; viaEdge?: RelationshipType }> = [];
     for (const [id, info] of visited.entries()) {
-      const node = this.getNode(id);
+      const node = nodeCache.get(id);
       if (node) {
         results.push({ node, hopDistance: info.hop, viaEdge: info.via });
       }
@@ -563,10 +810,11 @@ export class KnowledgeGraphStore {
   public findShortestPath(
     sourceId: string,
     targetId: string,
-    maxDepth = 6
+    maxDepth = 6,
+    options: { includeOutdatedEdges?: boolean } = {}
   ): { nodeIds: string[]; edgeIds: string[] } {
     if (sourceId === targetId) return { nodeIds: [sourceId], edgeIds: [] };
-    const edges = this.listAllEdges();
+    const edges = this.listAllEdges().filter((e) => options.includeOutdatedEdges || e.isCurrent);
     const adj = new Map<string, Array<{ next: string; edgeId: string }>>();
     for (const e of edges) {
       if (!adj.has(e.sourceId)) adj.set(e.sourceId, []);
@@ -654,7 +902,7 @@ export class KnowledgeGraphStore {
 
     return {
       engine: 'sqlite-fts5',
-      schemaVersion: 1,
+      schemaVersion: CURRENT_SCHEMA_VERSION,
       dbPath: this.memoryDb.dbPath,
       totalNodes: nodes.length,
       currentNodes,
@@ -686,7 +934,7 @@ export class KnowledgeGraphStore {
     contradictions: MemoryContradiction[];
   } {
     return {
-      version: 1,
+      version: CURRENT_SCHEMA_VERSION,
       exportedAt: new Date().toISOString(),
       nodes: this.listNodes({ limit: 2000, includeOutdated: true }),
       edges: this.listAllEdges(),
@@ -697,9 +945,11 @@ export class KnowledgeGraphStore {
   public importBundle(bundle: {
     nodes?: Partial<GraphNode>[];
     edges?: Partial<GraphEdge>[];
-  }): { nodesAdded: number; edgesAdded: number } {
+    contradictions?: Partial<MemoryContradiction>[];
+  }): { nodesAdded: number; edgesAdded: number; contradictionsAdded: number } {
     let nodesAdded = 0;
     let edgesAdded = 0;
+    let contradictionsAdded = 0;
     this.memoryDb.transaction(() => {
       for (const n of bundle.nodes ?? []) {
         if (!n || !n.name) continue;
@@ -709,6 +959,8 @@ export class KnowledgeGraphStore {
           entityType: n.entityType ?? 'fact',
           memoryKind: n.memoryKind ?? 'semantic',
           name: n.name,
+          canonicalKey: n.canonicalKey,
+          aliases: Array.isArray(n.aliases) ? n.aliases : [],
           description: n.description ?? '',
           projectKey: n.projectKey ?? null,
           properties: n.properties ?? {},
@@ -717,32 +969,78 @@ export class KnowledgeGraphStore {
           confidence: n.confidence ?? 0.8,
           sources: n.sources ?? ['import'],
           tags: n.tags ?? [],
+          validFrom: n.validFrom,
+          validTo: n.validTo ?? null,
+          learnedAt: n.learnedAt,
+          updatedAt: n.updatedAt,
+          isCurrent: n.isCurrent,
+          evidenceCount: n.evidenceCount,
+          supersedesId: n.supersedesId ?? null,
           freshnessDays: n.freshnessDays ?? null,
         });
         nodesAdded += 1;
       }
       for (const e of bundle.edges ?? []) {
         if (!e || !e.sourceId || !e.targetId || !e.type) continue;
-        if (this.createEdge({
-          sourceId: e.sourceId,
-          targetId: e.targetId,
-          type: e.type,
-          confidence: e.confidence ?? 0.8,
-          sourceRef: e.sourceRef ?? 'import',
-        })) {
+        if (
+          this.createEdge({
+            id: e.id,
+            sourceId: e.sourceId,
+            targetId: e.targetId,
+            type: e.type,
+            confidence: e.confidence ?? 0.8,
+            sourceRef: e.sourceRef ?? 'import',
+            validFrom: e.validFrom,
+            validTo: e.validTo ?? null,
+            isCurrent: e.isCurrent,
+            createdAt: e.createdAt,
+            updatedAt: e.updatedAt,
+          })
+        ) {
           edgesAdded += 1;
         }
       }
+      const insCtr = this.db.prepare(`
+        INSERT OR IGNORE INTO memory_contradictions (
+          id, existing_node_id, existing_value, proposed_node_id, proposed_value,
+          subject_name, reason, status, detected_at, resolved_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const c of bundle.contradictions ?? []) {
+        if (!c || !c.existingNodeId || !this.getNode(c.existingNodeId)) continue;
+        const proposedOk = c.proposedNodeId && this.getNode(c.proposedNodeId) ? c.proposedNodeId : null;
+        const now = new Date().toISOString();
+        const res = insCtr.run(
+          c.id || `ctr-${crypto.randomUUID().slice(0, 8)}`,
+          c.existingNodeId,
+          c.existingValue ?? '',
+          proposedOk,
+          c.proposedValue ?? '',
+          c.subjectName ?? 'Unknown',
+          c.reason ?? 'Imported contradiction record.',
+          c.status ?? 'open',
+          c.detectedAt ?? now,
+          c.resolvedAt ?? null
+        );
+        if (Number(res.changes) > 0) contradictionsAdded += 1;
+      }
     });
-    return { nodesAdded, edgesAdded };
+    return { nodesAdded, edgesAdded, contradictionsAdded };
   }
 
-  public clearAll(): void {
+  public clearAll(options: { includeResearch?: boolean } = {}): void {
     this.memoryDb.transaction(() => {
+      this.db.exec('UPDATE research_sources SET saved_to_memory_node_id = NULL;');
+      this.db.exec('DELETE FROM memory_aliases;');
       this.db.exec('DELETE FROM memory_edges;');
       this.db.exec('DELETE FROM memory_nodes_fts;');
       this.db.exec('DELETE FROM memory_nodes;');
       this.db.exec('DELETE FROM memory_contradictions;');
+      if (options.includeResearch) {
+        this.db.exec('DELETE FROM research_reports;');
+        this.db.exec('DELETE FROM research_sources;');
+        this.db.exec('DELETE FROM search_cache;');
+      }
       this.memoryDb.setMeta('graph_seeded_v1', '1');
     });
   }

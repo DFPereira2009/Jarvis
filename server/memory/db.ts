@@ -2,9 +2,24 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { DATA_DIR } from '../store';
-import type { OpenJarvisState } from '../../src/shared/types';
+import type { MemoryBackupInfo, OpenJarvisState } from '../../src/shared/types';
 
-export const CURRENT_SCHEMA_VERSION = 1;
+export const CURRENT_SCHEMA_VERSION = 2;
+
+export function normalizeAlias(value: string): string {
+  return value
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+export function deriveCanonicalKey(name: string, entityType?: string): string {
+  const norm = normalizeAlias(name).replace(/\s+/g, '-').slice(0, 64);
+  const prefix = entityType ? `${entityType.toLowerCase()}:` : '';
+  return `${prefix}${norm || 'unnamed'}`;
+}
 
 export interface MemoryDatabaseOptions {
   dbPath?: string;
@@ -221,6 +236,205 @@ export class MemoryDatabase {
         );
       });
     }
+
+    if (current < 2) {
+      this.applyMigrationV2();
+    }
+  }
+
+  private hasColumn(table: string, column: string): boolean {
+    const rows = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
+    return rows.some((r) => String(r.name) === column);
+  }
+
+  private addColumnIfMissing(table: string, column: string, definition: string): void {
+    if (!this.hasColumn(table, column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
+    }
+  }
+
+  private applyMigrationV2(): void {
+    const now = new Date().toISOString();
+    // Temporarily disable FK enforcement during contradiction table rebuild
+    this.db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      this.transaction(() => {
+        this.addColumnIfMissing('memory_nodes', 'canonical_key', 'TEXT');
+        this.addColumnIfMissing('memory_nodes', 'aliases_json', "TEXT NOT NULL DEFAULT '[]'");
+        this.db.exec('CREATE INDEX IF NOT EXISTS idx_nodes_canonical_key ON memory_nodes(canonical_key);');
+
+        this.addColumnIfMissing('memory_edges', 'is_current', 'INTEGER NOT NULL DEFAULT 1');
+        this.addColumnIfMissing('memory_edges', 'updated_at', 'TEXT');
+        this.db.exec('UPDATE memory_edges SET updated_at = COALESCE(updated_at, created_at);');
+        this.db.exec('CREATE INDEX IF NOT EXISTS idx_edges_current ON memory_edges(is_current);');
+
+        this.addColumnIfMissing('research_sources', 'project_key', 'TEXT');
+        this.addColumnIfMissing('research_sources', 'freshness_days', 'INTEGER');
+        this.addColumnIfMissing('research_sources', 'expires_at', 'TEXT');
+
+        this.addColumnIfMissing('search_providers', 'cooldown_until', 'TEXT');
+        this.addColumnIfMissing('search_providers', 'last_rate_limit_at', 'TEXT');
+        this.addColumnIfMissing('search_providers', 'retry_after_seconds', 'INTEGER');
+
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS memory_aliases (
+            alias_norm TEXT PRIMARY KEY,
+            node_id TEXT NOT NULL,
+            alias TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (node_id) REFERENCES memory_nodes(id) ON DELETE CASCADE
+          );
+          CREATE INDEX IF NOT EXISTS idx_aliases_node ON memory_aliases(node_id);
+        `);
+
+        // Rebuild memory_contradictions with real foreign keys while preserving valid v1 rows
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS memory_contradictions_v2 (
+            id TEXT PRIMARY KEY,
+            existing_node_id TEXT NOT NULL,
+            existing_value TEXT NOT NULL,
+            proposed_node_id TEXT,
+            proposed_value TEXT NOT NULL,
+            subject_name TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'open',
+            detected_at TEXT NOT NULL,
+            resolved_at TEXT,
+            FOREIGN KEY (existing_node_id) REFERENCES memory_nodes(id) ON DELETE CASCADE,
+            FOREIGN KEY (proposed_node_id) REFERENCES memory_nodes(id) ON DELETE SET NULL
+          );
+          INSERT OR IGNORE INTO memory_contradictions_v2 (
+            id, existing_node_id, existing_value, proposed_node_id, proposed_value,
+            subject_name, reason, status, detected_at, resolved_at
+          )
+          SELECT
+            c.id,
+            c.existing_node_id,
+            c.existing_value,
+            CASE WHEN p.id IS NOT NULL THEN c.proposed_node_id ELSE NULL END,
+            c.proposed_value,
+            c.subject_name,
+            c.reason,
+            c.status,
+            c.detected_at,
+            c.resolved_at
+          FROM memory_contradictions c
+          INNER JOIN memory_nodes e ON e.id = c.existing_node_id
+          LEFT JOIN memory_nodes p ON p.id = c.proposed_node_id;
+          DROP TABLE memory_contradictions;
+          ALTER TABLE memory_contradictions_v2 RENAME TO memory_contradictions;
+          CREATE INDEX IF NOT EXISTS idx_contradictions_status ON memory_contradictions(status);
+        `);
+
+        // Backfill canonical keys for existing nodes
+        const nodes = this.db
+          .prepare('SELECT id, name, entity_type, canonical_key, aliases_json FROM memory_nodes')
+          .all() as Array<{
+            id: string;
+            name: string;
+            entity_type: string;
+            canonical_key: string | null;
+            aliases_json: string;
+          }>;
+        const updateKey = this.db.prepare('UPDATE memory_nodes SET canonical_key = ? WHERE id = ?');
+        const insertAlias = this.db.prepare(
+          'INSERT OR IGNORE INTO memory_aliases (alias_norm, node_id, alias, created_at) VALUES (?, ?, ?, ?)'
+        );
+        for (const n of nodes) {
+          if (!n.canonical_key) {
+            updateKey.run(deriveCanonicalKey(n.name, n.entity_type), n.id);
+          }
+          try {
+            const parsed = JSON.parse(n.aliases_json || '[]') as unknown;
+            if (Array.isArray(parsed)) {
+              for (const rawAlias of parsed) {
+                const a = String(rawAlias || '').trim();
+                const norm = normalizeAlias(a);
+                if (norm) insertAlias.run(norm, n.id, a, now);
+              }
+            }
+          } catch {
+            // Ignore malformed legacy alias json
+          }
+        }
+
+        // Add default helpful aliases for well-known core nodes if present
+        const defaultAliases: Array<[string, string[]]> = [
+          ['node-gpu', ['RTX 3060', 'NVIDIA RTX 3060', '3060 12GB']],
+          ['node-ollama', ['Ollama', 'Ollama LLM']],
+          ['node-project-printer', ['Ender 3 V3 KE', 'Creality Ender', 'Ender KE']],
+          ['node-project-android', ['Android Companion', 'Jarvis Android']],
+          ['node-project-jarvis', ['Jarvis', 'Jarvis Core']],
+        ];
+        const selectNodeAliases = this.db.prepare('SELECT aliases_json FROM memory_nodes WHERE id = ?');
+        const updateNodeAliases = this.db.prepare('UPDATE memory_nodes SET aliases_json = ? WHERE id = ?');
+        for (const [nodeId, seedAliases] of defaultAliases) {
+          const row = selectNodeAliases.get(nodeId) as { aliases_json?: string } | undefined;
+          if (!row) continue;
+          let existing: string[] = [];
+          try {
+            const parsed = JSON.parse(row.aliases_json || '[]') as unknown;
+            if (Array.isArray(parsed)) existing = parsed.map(String);
+          } catch {
+            existing = [];
+          }
+          const merged = [...existing];
+          for (const alias of seedAliases) {
+            const norm = normalizeAlias(alias);
+            if (!norm) continue;
+            insertAlias.run(norm, nodeId, alias, now);
+            if (!merged.some((e) => normalizeAlias(e) === norm)) merged.push(alias);
+          }
+          updateNodeAliases.run(JSON.stringify(merged), nodeId);
+        }
+
+        this.rebuildFtsIndex();
+        this.db
+          .prepare('INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?, ?)')
+          .run(2, now);
+      });
+    } finally {
+      this.db.exec('PRAGMA foreign_keys = ON;');
+    }
+  }
+
+  public rebuildFtsIndex(): number {
+    let count = 0;
+    this.transaction(() => {
+      this.db.exec('DELETE FROM memory_nodes_fts;');
+      const rows = this.db
+        .prepare('SELECT id, name, description, tags_json, aliases_json, project_key FROM memory_nodes')
+        .all() as Array<{
+          id: string;
+          name: string;
+          description: string;
+          tags_json: string;
+          aliases_json: string;
+          project_key: string | null;
+        }>;
+      const ins = this.db.prepare(
+        'INSERT INTO memory_nodes_fts (id, name, description, tags, project_key) VALUES (?, ?, ?, ?, ?)'
+      );
+      for (const r of rows) {
+        let tags: string[] = [];
+        let aliases: string[] = [];
+        try {
+          const parsedTags = JSON.parse(r.tags_json || '[]');
+          if (Array.isArray(parsedTags)) tags = parsedTags.map(String);
+        } catch {
+          tags = [];
+        }
+        try {
+          const parsedAliases = JSON.parse(r.aliases_json || '[]');
+          if (Array.isArray(parsedAliases)) aliases = parsedAliases.map(String);
+        } catch {
+          aliases = [];
+        }
+        ins.run(r.id, r.name, r.description, [...tags, ...aliases].join(' '), r.project_key ?? '');
+        count += 1;
+      }
+    });
+    return count;
   }
 
   public transaction<T>(fn: () => T): T {
@@ -321,6 +535,253 @@ export class MemoryDatabase {
     return resolvedTarget;
   }
 
+  public verifyBackupFile(filePath: string): { valid: boolean; detail: string } {
+    const resolved = path.resolve(filePath);
+    if (!fs.existsSync(resolved)) {
+      return { valid: false, detail: 'Backup file does not exist.' };
+    }
+    let testDb: DatabaseSync | null = null;
+    try {
+      testDb = new DatabaseSync(resolved, { readOnly: true });
+      const check = testDb.prepare('PRAGMA integrity_check;').get() as Record<string, unknown> | undefined;
+      const status = check ? String(Object.values(check)[0] ?? '') : 'unknown';
+      const tables = testDb
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'memory_nodes'")
+        .get() as { name?: string } | undefined;
+      if (status !== 'ok') {
+        return { valid: false, detail: `SQLite integrity check returned "${status}".` };
+      }
+      if (!tables?.name) {
+        return { valid: false, detail: 'Missing required memory_nodes table.' };
+      }
+      const cnt = testDb.prepare('SELECT COUNT(*) AS cnt FROM memory_nodes').get() as { cnt?: number } | undefined;
+      return { valid: true, detail: `Valid snapshot · ${Number(cnt?.cnt ?? 0)} node(s)` };
+    } catch (err) {
+      return {
+        valid: false,
+        detail: err instanceof Error ? err.message : 'Unable to read SQLite backup.',
+      };
+    } finally {
+      try {
+        testDb?.close();
+      } catch {
+        // Ignore close error
+      }
+    }
+  }
+
+  public listBackups(backupDir: string): MemoryBackupInfo[] {
+    const resolvedDir = path.resolve(backupDir);
+    if (!fs.existsSync(resolvedDir)) return [];
+    const entries = fs
+      .readdirSync(resolvedDir)
+      .filter((name) => name.endsWith('-memory.sqlite'))
+      .sort()
+      .reverse();
+    return entries.map((filename) => {
+      const fullPath = path.join(resolvedDir, filename);
+      const stat = fs.statSync(fullPath);
+      const verify = this.verifyBackupFile(fullPath);
+      return {
+        filename,
+        sizeBytes: stat.size,
+        createdAt: stat.mtime.toISOString(),
+        valid: verify.valid,
+        detail: verify.detail,
+      };
+    });
+  }
+
+  public pruneBackups(backupDir: string, keepCount = 10): string[] {
+    const resolvedDir = path.resolve(backupDir);
+    if (!fs.existsSync(resolvedDir)) return [];
+    const safeKeep = Math.max(2, keepCount);
+    const files = fs
+      .readdirSync(resolvedDir)
+      .filter((name) => name.endsWith('-memory.sqlite'))
+      .sort()
+      .reverse();
+    const removed: string[] = [];
+    for (const filename of files.slice(safeKeep)) {
+      const fullPath = path.join(resolvedDir, filename);
+      try {
+        fs.unlinkSync(fullPath);
+        removed.push(filename);
+      } catch {
+        // Skip locked/unremovable files gracefully
+      }
+    }
+    return removed;
+  }
+
+  /**
+   * Restores tables atomically into the live connection after verifying the backup file
+   * and taking a pre-restore safety snapshot (when file-backed).
+   */
+  public restoreFromBackup(
+    filename: string,
+    backupDir: string
+  ): { ok: boolean; safetyBackup: string | null; nodesRestored: number; edgesRestored: number } {
+    if (!filename || path.basename(filename) !== filename || !filename.endsWith('-memory.sqlite')) {
+      throw new Error('Invalid backup filename.');
+    }
+    const resolvedDir = path.resolve(backupDir);
+    const sourcePath = path.resolve(resolvedDir, filename);
+    if (!sourcePath.startsWith(resolvedDir + path.sep)) {
+      throw new Error('Backup path escapes backup directory.');
+    }
+    const verify = this.verifyBackupFile(sourcePath);
+    if (!verify.valid) {
+      throw new Error(`Backup verification failed: ${verify.detail}`);
+    }
+
+    let safetyBackup: string | null = null;
+    if (this.dbPath !== ':memory:') {
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      safetyBackup = `pre-restore-${stamp}-memory.sqlite`;
+      this.backupTo(path.join(resolvedDir, safetyBackup));
+    }
+
+    const srcDb = new DatabaseSync(sourcePath, { readOnly: true });
+    let nodesRestored = 0;
+    let edgesRestored = 0;
+    try {
+      const srcNodes = srcDb.prepare('SELECT * FROM memory_nodes').all() as Array<Record<string, unknown>>;
+      const srcEdges = srcDb.prepare('SELECT * FROM memory_edges').all() as Array<Record<string, unknown>>;
+      const hasAliases = Boolean(
+        srcDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'memory_aliases'").get()
+      );
+      const srcAliases = hasAliases
+        ? (srcDb.prepare('SELECT * FROM memory_aliases').all() as Array<Record<string, unknown>>)
+        : [];
+      const hasCtr = Boolean(
+        srcDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'memory_contradictions'").get()
+      );
+      const srcCtr = hasCtr
+        ? (srcDb.prepare('SELECT * FROM memory_contradictions').all() as Array<Record<string, unknown>>)
+        : [];
+
+      const now = new Date().toISOString();
+      this.db.exec('PRAGMA foreign_keys = OFF;');
+      try {
+        this.transaction(() => {
+          this.db.exec('DELETE FROM memory_aliases;');
+          this.db.exec('DELETE FROM memory_contradictions;');
+          this.db.exec('DELETE FROM memory_edges;');
+          this.db.exec('DELETE FROM memory_nodes_fts;');
+          this.db.exec('DELETE FROM memory_nodes;');
+
+          const insNode = this.db.prepare(`
+            INSERT INTO memory_nodes (
+              id, entity_type, memory_kind, name, canonical_key, aliases_json, description, project_key,
+              properties_json, status, privacy, confidence, sources_json, tags_json,
+              valid_from, valid_to, learned_at, updated_at, is_current, supersedes_id, evidence_count, freshness_days
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `);
+          const validNodeIds = new Set<string>();
+          for (const n of srcNodes) {
+            const id = String(n.id);
+            const name = String(n.name);
+            const entityType = String(n.entity_type);
+            insNode.run(
+              id,
+              entityType,
+              String(n.memory_kind),
+              name,
+              n.canonical_key ? String(n.canonical_key) : deriveCanonicalKey(name, entityType),
+              typeof n.aliases_json === 'string' ? n.aliases_json : '[]',
+              String(n.description ?? ''),
+              n.project_key ? String(n.project_key) : null,
+              typeof n.properties_json === 'string' ? n.properties_json : '{}',
+              String(n.status ?? 'confirmed'),
+              String(n.privacy ?? 'personal'),
+              Number(n.confidence ?? 0.85),
+              typeof n.sources_json === 'string' ? n.sources_json : '[]',
+              typeof n.tags_json === 'string' ? n.tags_json : '[]',
+              String(n.valid_from ?? now),
+              n.valid_to ? String(n.valid_to) : null,
+              String(n.learned_at ?? now),
+              String(n.updated_at ?? now),
+              n.is_current ? 1 : 0,
+              n.supersedes_id ? String(n.supersedes_id) : null,
+              Number(n.evidence_count ?? 1),
+              n.freshness_days === null || n.freshness_days === undefined ? null : Number(n.freshness_days)
+            );
+            validNodeIds.add(id);
+            nodesRestored += 1;
+          }
+
+          const insEdge = this.db.prepare(`
+            INSERT INTO memory_edges (
+              id, source_id, target_id, rel_type, confidence, source_ref, valid_from, valid_to, is_current, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `);
+          for (const e of srcEdges) {
+            const sId = String(e.source_id);
+            const tId = String(e.target_id);
+            if (!validNodeIds.has(sId) || !validNodeIds.has(tId)) continue;
+            insEdge.run(
+              String(e.id),
+              sId,
+              tId,
+              String(e.rel_type),
+              Number(e.confidence ?? 0.85),
+              e.source_ref ? String(e.source_ref) : null,
+              String(e.valid_from ?? now),
+              e.valid_to ? String(e.valid_to) : null,
+              e.is_current === undefined ? (e.valid_to ? 0 : 1) : e.is_current ? 1 : 0,
+              String(e.created_at ?? now),
+              String(e.updated_at ?? e.created_at ?? now)
+            );
+            edgesRestored += 1;
+          }
+
+          const insAlias = this.db.prepare(
+            'INSERT OR IGNORE INTO memory_aliases (alias_norm, node_id, alias, created_at) VALUES (?, ?, ?, ?)'
+          );
+          for (const a of srcAliases) {
+            const nodeId = String(a.node_id);
+            if (!validNodeIds.has(nodeId)) continue;
+            insAlias.run(String(a.alias_norm), nodeId, String(a.alias), String(a.created_at ?? now));
+          }
+
+          const insCtr = this.db.prepare(`
+            INSERT OR IGNORE INTO memory_contradictions (
+              id, existing_node_id, existing_value, proposed_node_id, proposed_value,
+              subject_name, reason, status, detected_at, resolved_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `);
+          for (const c of srcCtr) {
+            const existingId = String(c.existing_node_id);
+            if (!validNodeIds.has(existingId)) continue;
+            const proposedId = c.proposed_node_id ? String(c.proposed_node_id) : null;
+            insCtr.run(
+              String(c.id),
+              existingId,
+              String(c.existing_value ?? ''),
+              proposedId && validNodeIds.has(proposedId) ? proposedId : null,
+              String(c.proposed_value ?? ''),
+              String(c.subject_name ?? ''),
+              String(c.reason ?? ''),
+              String(c.status ?? 'open'),
+              String(c.detected_at ?? now),
+              c.resolved_at ? String(c.resolved_at) : null
+            );
+          }
+
+          this.rebuildFtsIndex();
+        });
+      } finally {
+        this.db.exec('PRAGMA foreign_keys = ON;');
+      }
+
+      this.setMeta('last_restore_at', now);
+      return { ok: true, safetyBackup, nodesRestored, edgesRestored };
+    } finally {
+      srcDb.close();
+    }
+  }
+
   public close(): void {
     this.db.close();
   }
@@ -360,18 +821,21 @@ export function hydrateInitialGraphFromState(
 
   const insertNode = memoryDb.db.prepare(`
     INSERT OR IGNORE INTO memory_nodes (
-      id, entity_type, memory_kind, name, description, project_key, properties_json,
+      id, entity_type, memory_kind, name, canonical_key, aliases_json, description, project_key, properties_json,
       status, privacy, confidence, sources_json, tags_json,
       valid_from, valid_to, learned_at, updated_at, is_current, supersedes_id, evidence_count, freshness_days
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 1, NULL, 1, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 1, NULL, 1, ?)
   `);
+  const insertAlias = memoryDb.db.prepare(
+    'INSERT OR IGNORE INTO memory_aliases (alias_norm, node_id, alias, created_at) VALUES (?, ?, ?, ?)'
+  );
   const insertFts = memoryDb.db.prepare(
     'INSERT INTO memory_nodes_fts (id, name, description, tags, project_key) VALUES (?, ?, ?, ?, ?)'
   );
   const insertEdge = memoryDb.db.prepare(`
     INSERT OR IGNORE INTO memory_edges (
-      id, source_id, target_id, rel_type, confidence, source_ref, valid_from, valid_to, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+      id, source_id, target_id, rel_type, confidence, source_ref, valid_from, valid_to, is_current, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?)
   `);
 
   const addSeedNode = (node: {
@@ -379,6 +843,7 @@ export function hydrateInitialGraphFromState(
     entityType: string;
     memoryKind: string;
     name: string;
+    aliases?: string[];
     description: string;
     projectKey: string | null;
     props?: Record<string, string | number | boolean | null>;
@@ -390,11 +855,14 @@ export function hydrateInitialGraphFromState(
     freshnessDays?: number | null;
   }) => {
     const tags = node.tags ?? [];
+    const aliases = node.aliases ?? [];
     insertNode.run(
       node.id,
       node.entityType,
       node.memoryKind,
       node.name,
+      deriveCanonicalKey(node.name, node.entityType),
+      JSON.stringify(aliases),
       node.description,
       node.projectKey,
       JSON.stringify(node.props ?? {}),
@@ -408,11 +876,15 @@ export function hydrateInitialGraphFromState(
       now,
       node.freshnessDays ?? null
     );
-    insertFts.run(node.id, node.name, node.description, tags.join(' '), node.projectKey ?? '');
+    for (const alias of aliases) {
+      const norm = normalizeAlias(alias);
+      if (norm) insertAlias.run(norm, node.id, alias, now);
+    }
+    insertFts.run(node.id, node.name, node.description, [...tags, ...aliases].join(' '), node.projectKey ?? '');
   };
 
   const addSeedEdge = (id: string, source: string, target: string, relType: string, ref = 'jarvis-state-seed') => {
-    insertEdge.run(id, source, target, relType, 0.95, ref, now, now);
+    insertEdge.run(id, source, target, relType, 0.95, ref, now, now, now);
   };
 
   memoryDb.transaction(() => {
@@ -430,6 +902,7 @@ export function hydrateInitialGraphFromState(
       entityType: 'device',
       memoryKind: 'semantic',
       name: `${hw.os} Workstation`,
+      aliases: ['My PC', 'Main Workstation'],
       description: `${hw.os}, ${hw.cpu}, ${hw.ramGb} GB RAM, ${hw.gpu} (${hw.vramGb} GB VRAM).`,
       projectKey: 'jarvis-core',
       props: { os: hw.os, cpu: hw.cpu, ramGb: hw.ramGb, gpu: hw.gpu, vramGb: hw.vramGb },
@@ -440,6 +913,7 @@ export function hydrateInitialGraphFromState(
       entityType: 'device',
       memoryKind: 'semantic',
       name: hw.gpu,
+      aliases: ['RTX 3060', 'NVIDIA RTX 3060', '3060 12GB'],
       description: `Primary GPU with ${hw.vramGb} GB VRAM budget for local Q4 LLM inference.`,
       projectKey: 'jarvis-core',
       props: { vramGb: hw.vramGb },
@@ -450,6 +924,7 @@ export function hydrateInitialGraphFromState(
       entityType: 'technology',
       memoryKind: 'semantic',
       name: 'Ollama Local Inference',
+      aliases: ['Ollama', 'Ollama LLM'],
       description: `Local-first LLM engine at ${state.routingConfig.ollamaUrl}. Active model: ${state.routingConfig.activeLocalModelId}.`,
       projectKey: 'jarvis-core',
       props: { endpoint: state.routingConfig.ollamaUrl, activeModel: state.routingConfig.activeLocalModelId },
@@ -460,6 +935,7 @@ export function hydrateInitialGraphFromState(
       entityType: 'project',
       memoryKind: 'project',
       name: 'Jarvis Platform',
+      aliases: ['Jarvis', 'Jarvis Core'],
       description: 'Local-first Windows personal AI OS with hybrid L0–L3 autonomy, multi-agent workspace, networked memory, and intelligent web research.',
       projectKey: 'jarvis-core',
       tags: ['jarvis', 'local-first', 'windows'],
@@ -469,6 +945,7 @@ export function hydrateInitialGraphFromState(
       entityType: 'project',
       memoryKind: 'project',
       name: 'Jarvis Android Companion',
+      aliases: ['Android Companion', 'Jarvis Android'],
       description: 'Direct local Wi-Fi / WireGuard / Tailscale companion paired via QR code for remote approvals and alerts.',
       projectKey: 'jarvis-android',
       tags: ['android', 'qr', 'tailscale', 'lan'],
@@ -478,6 +955,7 @@ export function hydrateInitialGraphFromState(
       entityType: 'project',
       memoryKind: 'project',
       name: 'Creality Ender 3 V3 KE Integration',
+      aliases: ['Ender 3 V3 KE', 'Creality Ender', 'Ender KE'],
       description: 'Stock-firmware, no-root LAN adapter (HTTP :80, WS :9999, optional Nebula camera :8080). Phase 1 read-only telemetry live; Phase 2 print controls queued behind L2 confirmation.',
       projectKey: 'ender-3-v3-ke',
       tags: ['creality', 'ender-3-v3-ke', '3d-printer', 'orcaslicer'],

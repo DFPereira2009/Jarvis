@@ -8,11 +8,13 @@ import crypto from 'node:crypto';
 import QRCode from 'qrcode';
 import { WebSocketServer, WebSocket } from 'ws';
 import { LocalStore, getRealSystemMetrics, BACKUP_DIR } from './server/store';
-import { MemoryDatabase, hydrateInitialGraphFromState } from './server/memory/db';
+import { MemoryDatabase, deriveProjectKey, hydrateInitialGraphFromState } from './server/memory/db';
 import { KnowledgeGraphStore } from './server/memory/graph';
 import {
   extractAndStoreMemory,
+  forgetMatchingMemory,
   isExplicitRememberRequest,
+  isForgetRequest,
   resolveContradiction,
   runMemoryConsolidation,
 } from './server/memory/intelligence';
@@ -244,14 +246,50 @@ app.post('/api/backup', (_req, res) => {
   try {
     const info = store.createBackup();
     const graphBackupName = info.filename.replace(/\.json$/, '-memory.sqlite');
+    let pruned: string[] = [];
     if (memoryDb.dbPath !== ':memory:') {
       memoryDb.backupTo(path.resolve(BACKUP_DIR, graphBackupName));
+      pruned = memoryDb.pruneBackups(BACKUP_DIR, 12);
     }
-    store.addAudit('System', 'local_backup', 1, 'allowed', `Created local backup ${info.filename} + SQLite memory snapshot (${info.sizeBytes} bytes).`);
+    store.addAudit('System', 'local_backup', 1, 'allowed', `Created local backup ${info.filename} + SQLite memory snapshot (${info.sizeBytes} bytes).${pruned.length ? ` Pruned ${pruned.length} old snapshot(s).` : ''}`);
     syncClients();
-    res.json({ ...info, memoryBackup: graphBackupName });
+    res.json({ ...info, memoryBackup: graphBackupName, pruned });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Backup failed.' });
+  }
+});
+
+app.get('/api/backup/list', (_req, res) => {
+  try {
+    res.json({ backups: memoryDb.listBackups(BACKUP_DIR) });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to list backups.' });
+  }
+});
+
+app.post('/api/backup/restore', (req, res) => {
+  const { filename, confirmation } = (req.body ?? {}) as { filename?: string; confirmation?: string };
+  if (confirmation !== 'RESTORE_MEMORY_BACKUP') {
+    res.status(400).json({ error: 'Explicit confirmation token RESTORE_MEMORY_BACKUP is required.' });
+    return;
+  }
+  if (!filename || typeof filename !== 'string') {
+    res.status(400).json({ error: 'Backup filename is required.' });
+    return;
+  }
+  try {
+    const result = memoryDb.restoreFromBackup(filename, BACKUP_DIR);
+    store.addAudit(
+      'Memory Graph',
+      'memory_backup_restore',
+      2,
+      'approved',
+      `Restored ${result.nodesRestored} node(s) and ${result.edgesRestored} edge(s) from ${filename}.${result.safetyBackup ? ` Safety snapshot: ${result.safetyBackup}.` : ''}`
+    );
+    syncClients();
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Restore failed.' });
   }
 });
 
@@ -519,7 +557,18 @@ app.post('/api/chat', async (req, res) => {
     }
   }
 
-  if (isExplicitRememberRequest(trimmed)) {
+  if (isForgetRequest(trimmed)) {
+    const forgotten = forgetMatchingMemory(knowledgeGraph, trimmed);
+    toolActions.push({
+      name: 'memory_forget',
+      level: 1,
+      status: forgotten.forgottenNodes.length > 0 ? 'executed' : 'blocked',
+      summary:
+        forgotten.forgottenNodes.length > 0
+          ? `Marked ${forgotten.forgottenNodes.length} memory node(s) outdated: ${forgotten.forgottenNodes.map((n) => n.name).join(', ')}.`
+          : forgotten.skippedReason || 'No matching memory node found.',
+    });
+  } else if (isExplicitRememberRequest(trimmed)) {
     const extracted = extractAndStoreMemory(knowledgeGraph, {
       text: trimmed,
       sourceRef: `chat:${userMsg.id}`,
@@ -1024,22 +1073,68 @@ app.post('/api/memory/import', (req, res) => {
     return;
   }
   let added = 0;
+  const importedItems: MemoryItem[] = [];
   store.update((draft) => {
     for (const item of items) {
       if (item && typeof item.title === 'string' && typeof item.content === 'string') {
         if (!draft.memories.some((m) => m.id === item.id)) {
-          draft.memories.unshift({
+          const normalized: MemoryItem = {
             ...item,
             id: item.id || `mem-${crypto.randomUUID().slice(0, 8)}`,
+            tags: Array.isArray(item.tags) ? item.tags : [],
             updatedAt: new Date().toISOString(),
-          });
+          };
+          draft.memories.unshift(normalized);
+          importedItems.push(normalized);
           added++;
         }
       }
     }
   });
+  for (const item of importedItems) {
+    const nodeId = `node-mem-${item.id}`;
+    if (knowledgeGraph.getNode(nodeId)) continue;
+    const projectKey = deriveProjectKey(`${item.title} ${item.content} ${item.tags.join(' ')}`);
+    const kind =
+      item.category === 'preference'
+        ? 'preference'
+        : item.category === 'project'
+          ? 'project'
+          : item.category === 'short-term'
+            ? 'working'
+            : 'semantic';
+    const created = knowledgeGraph.createNode({
+      id: nodeId,
+      entityType: kind === 'preference' ? 'preference' : kind === 'project' ? 'project' : 'fact',
+      memoryKind: kind,
+      name: item.title,
+      description: item.content,
+      projectKey,
+      status: 'confirmed',
+      privacy: item.localOnly ? 'personal' : 'project',
+      confidence: 0.9,
+      sources: [`legacy-import:${item.id}`],
+      tags: item.tags,
+    });
+    const anchorId =
+      projectKey === 'ender-3-v3-ke'
+        ? 'node-project-printer'
+        : projectKey === 'jarvis-android'
+          ? 'node-project-android'
+          : projectKey === 'jarvis-core'
+            ? 'node-project-jarvis'
+            : 'node-user';
+    if (knowledgeGraph.getNode(anchorId)) {
+      knowledgeGraph.createEdge({
+        sourceId: created.id,
+        targetId: anchorId,
+        type: kind === 'preference' ? 'PREFERS' : 'BELONGS_TO',
+        sourceRef: `legacy-import:${item.id}`,
+      });
+    }
+  }
   syncClients();
-  res.json({ added });
+  res.json({ added, syncedToGraph: importedItems.length });
 });
 
 // --- Networked Memory Knowledge Graph API (SQLite + FTS5) ---
@@ -1079,6 +1174,8 @@ app.get('/api/memory/retrieve', (req, res) => {
     query: q,
     agentId: req.query.agentId ? String(req.query.agentId) : 'agent-main',
     projectKey: req.query.projectKey ? String(req.query.projectKey) : null,
+    strictProjectScope: req.query.strictProjectScope === 'true',
+    asOf: req.query.asOf ? String(req.query.asOf) : undefined,
     limit: req.query.limit ? Number(req.query.limit) : 12,
     maxHops: req.query.hops ? Number(req.query.hops) : 2,
     includeOutdated: req.query.includeOutdated === 'true',
@@ -1102,6 +1199,7 @@ app.post('/api/memory/nodes', (req, res) => {
     status: (body.status as Parameters<KnowledgeGraphStore['createNode']>[0]['status']) ?? 'confirmed',
     privacy: (body.privacy as Parameters<KnowledgeGraphStore['createNode']>[0]['privacy']) ?? 'personal',
     confidence: typeof body.confidence === 'number' ? body.confidence : 0.85,
+    aliases: Array.isArray(body.aliases) ? body.aliases.map(String) : [],
     tags: Array.isArray(body.tags) ? body.tags.map(String) : [],
     sources: Array.isArray(body.sources) ? body.sources.map(String) : ['user'],
     freshnessDays: typeof body.freshnessDays === 'number' ? body.freshnessDays : null,
@@ -1116,6 +1214,34 @@ app.post('/api/memory/nodes', (req, res) => {
   }
   store.addAudit('Memory Graph', 'node_create', 1, 'allowed', `Created node "${node.name}" (${node.memoryKind}).`);
   res.status(201).json(node);
+});
+
+app.post('/api/memory/nodes/:id/aliases', (req, res) => {
+  const { alias } = (req.body ?? {}) as { alias?: string };
+  if (!alias?.trim()) {
+    res.status(400).json({ error: 'alias is required.' });
+    return;
+  }
+  const updated = knowledgeGraph.addAlias(req.params.id, alias.trim());
+  if (!updated) {
+    res.status(404).json({ error: 'Memory node not found or invalid alias.' });
+    return;
+  }
+  res.json(updated);
+});
+
+app.delete('/api/memory/nodes/:id/aliases', (req, res) => {
+  const { alias } = (req.body ?? {}) as { alias?: string };
+  if (!alias?.trim()) {
+    res.status(400).json({ error: 'alias is required.' });
+    return;
+  }
+  const updated = knowledgeGraph.removeAlias(req.params.id, alias.trim());
+  if (!updated) {
+    res.status(404).json({ error: 'Memory node not found.' });
+    return;
+  }
+  res.json(updated);
 });
 
 app.put('/api/memory/nodes/:id', (req, res) => {
@@ -1178,6 +1304,22 @@ app.post('/api/memory/edges', (req, res) => {
   res.status(201).json(edge);
 });
 
+app.put('/api/memory/edges/:id', (req, res) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const updated = knowledgeGraph.updateEdge(req.params.id, {
+    type: body.type as Parameters<KnowledgeGraphStore['updateEdge']>[1]['type'],
+    confidence: typeof body.confidence === 'number' ? body.confidence : undefined,
+    sourceRef: typeof body.sourceRef === 'string' ? body.sourceRef : undefined,
+    isCurrent: typeof body.isCurrent === 'boolean' ? body.isCurrent : undefined,
+    validTo: body.validTo === null || typeof body.validTo === 'string' ? body.validTo : undefined,
+  });
+  if (!updated) {
+    res.status(404).json({ error: 'Relationship not found.' });
+    return;
+  }
+  res.json(updated);
+});
+
 app.delete('/api/memory/edges/:id', (req, res) => {
   const ok = knowledgeGraph.deleteEdge(req.params.id);
   if (!ok) {
@@ -1185,6 +1327,12 @@ app.delete('/api/memory/edges/:id', (req, res) => {
     return;
   }
   res.json({ ok: true });
+});
+
+app.post('/api/memory/rebuild-fts', (_req, res) => {
+  const indexed = memoryDb.rebuildFtsIndex();
+  store.addAudit('Memory Graph', 'memory_rebuild_fts', 1, 'allowed', `Rebuilt FTS5 index across ${indexed} node(s).`);
+  res.json({ ok: true, indexed });
 });
 
 app.post('/api/memory/extract', (req, res) => {
@@ -1250,13 +1398,22 @@ app.post('/api/memory/import/graph', (req, res) => {
 });
 
 app.post('/api/memory/clear', (req, res) => {
-  const { confirmation } = (req.body ?? {}) as { confirmation?: string };
+  const { confirmation, includeResearch = false } = (req.body ?? {}) as {
+    confirmation?: string;
+    includeResearch?: boolean;
+  };
   if (confirmation !== 'DELETE_ALL_MEMORY') {
     res.status(400).json({ error: 'Explicit confirmation token DELETE_ALL_MEMORY is required.' });
     return;
   }
-  knowledgeGraph.clearAll();
-  store.addAudit('Memory Graph', 'memory_clear_all', 3, 'approved', 'Cleared all knowledge graph nodes and relationships by explicit user confirmation.');
+  knowledgeGraph.clearAll({ includeResearch: Boolean(includeResearch) });
+  store.addAudit(
+    'Memory Graph',
+    'memory_clear_all',
+    3,
+    'approved',
+    `Cleared all knowledge graph nodes and relationships${includeResearch ? ' + research records' : ''} by explicit user confirmation.`
+  );
   res.json({ ok: true });
 });
 
@@ -1271,7 +1428,30 @@ app.get('/api/research/providers', (_req, res) => {
 
 app.put('/api/research/providers/:id', (req, res) => {
   const id = req.params.id as 'searxng' | 'wikipedia' | 'brave' | 'tavily';
-  const result = searchProviders.updateProvider(id, req.body ?? {});
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const patch: { enabled?: boolean; priority?: number; endpoint?: string } = {};
+  if (body.enabled !== undefined) {
+    if (typeof body.enabled !== 'boolean') {
+      res.status(400).json({ error: 'enabled must be a boolean.' });
+      return;
+    }
+    patch.enabled = body.enabled;
+  }
+  if (body.priority !== undefined) {
+    if (typeof body.priority !== 'number' || !Number.isFinite(body.priority)) {
+      res.status(400).json({ error: 'priority must be a finite number.' });
+      return;
+    }
+    patch.priority = body.priority;
+  }
+  if (body.endpoint !== undefined) {
+    if (typeof body.endpoint !== 'string') {
+      res.status(400).json({ error: 'endpoint must be a string.' });
+      return;
+    }
+    patch.endpoint = body.endpoint;
+  }
+  const result = searchProviders.updateProvider(id, patch);
   if (!result.ok) {
     res.status(400).json({ error: result.error });
     return;
@@ -1287,6 +1467,11 @@ app.post('/api/research/providers/:id/check', async (req, res) => {
     return;
   }
   res.json(updated);
+});
+
+app.post('/api/research/cache/prune', (_req, res) => {
+  const pruned = searchProviders.pruneExpiredCache();
+  res.json({ ok: true, pruned });
 });
 
 app.post('/api/research/classify', (req, res) => {
@@ -1316,14 +1501,21 @@ app.post('/api/research/fetch', async (req, res) => {
 });
 
 app.post('/api/research/run', async (req, res) => {
-  const { query, fetchPages = true, maxSources = 4, projectKey = null, forceWeb = false } =
-    (req.body ?? {}) as {
-      query?: string;
-      fetchPages?: boolean;
-      maxSources?: number;
-      projectKey?: string | null;
-      forceWeb?: boolean;
-    };
+  const {
+    query,
+    fetchPages = true,
+    maxSources = 4,
+    projectKey = null,
+    forceWeb = false,
+    autoSaveFindings = false,
+  } = (req.body ?? {}) as {
+    query?: string;
+    fetchPages?: boolean;
+    maxSources?: number;
+    projectKey?: string | null;
+    forceWeb?: boolean;
+    autoSaveFindings?: boolean;
+  };
   if (!query?.trim()) {
     res.status(400).json({ error: 'query is required.' });
     return;
@@ -1337,6 +1529,7 @@ app.post('/api/research/run', async (req, res) => {
     maxSources,
     projectKey,
     forceWeb: Boolean(forceWeb),
+    autoSaveFindings: Boolean(autoSaveFindings),
   });
   store.addAudit(
     'J.O.C.A.S.T.A.',
@@ -1356,15 +1549,50 @@ app.get('/api/research/sources', (_req, res) => {
   res.json(researchAgent.listSources(50));
 });
 
+app.post('/api/research/sources/prune', (_req, res) => {
+  const pruned = researchAgent.pruneExpiredSources();
+  res.json({ ok: true, pruned });
+});
+
 app.post('/api/research/sources/:id/save-memory', (req, res) => {
-  const { projectKey = null } = (req.body ?? {}) as { projectKey?: string | null };
-  const result = researchAgent.saveSourceToMemory(req.params.id, projectKey);
+  const { projectKey = null, createFinding = false, freshnessDays } = (req.body ?? {}) as {
+    projectKey?: string | null;
+    createFinding?: boolean;
+    freshnessDays?: number;
+  };
+  const result = researchAgent.saveSourceToMemory(req.params.id, projectKey, {
+    createFinding: Boolean(createFinding),
+    freshnessDays: typeof freshnessDays === 'number' ? freshnessDays : undefined,
+  });
   if (!result.ok) {
     res.status(404).json({ error: result.error });
     return;
   }
-  store.addAudit('Research -> Memory', 'save_source_memory', 1, 'allowed', `Saved external source "${result.node.name}" to knowledge graph.`);
+  store.addAudit(
+    'Research -> Memory',
+    'save_source_memory',
+    1,
+    'allowed',
+    `Saved external source "${result.node.name}" to knowledge graph.`
+  );
   res.json(result.node);
+});
+
+app.post('/api/research/sources/:id/unlink-memory', (req, res) => {
+  const { deleteNode = false } = (req.body ?? {}) as { deleteNode?: boolean };
+  const result = researchAgent.unlinkSourceFromMemory(req.params.id, Boolean(deleteNode));
+  if (!result.ok) {
+    res.status(404).json({ error: result.error });
+    return;
+  }
+  store.addAudit(
+    'Research -> Memory',
+    'unlink_source_memory',
+    1,
+    'allowed',
+    `Unlinked research source ${req.params.id} from memory (deletedNode=${result.deletedNode}).`
+  );
+  res.json(result);
 });
 
 app.delete('/api/research/sources/:id', (req, res) => {
@@ -1678,6 +1906,32 @@ app.post('/api/printers', async (req, res) => {
     res.status(400).json({ error: result.error });
     return;
   }
+  const p = result.snapshot.profile;
+  const pNodeId = `node-printer-${p.id}`;
+  if (!knowledgeGraph.getNode(pNodeId)) {
+    knowledgeGraph.createNode({
+      id: pNodeId,
+      entityType: 'device',
+      memoryKind: 'project',
+      name: p.name,
+      aliases: [p.name, p.host],
+      description: `Configured ${p.provider} printer at ${p.host}:${p.wsPort} (HTTP :${p.httpPort}). Camera ${p.cameraEnabled ? 'enabled' : 'disabled'}.`,
+      projectKey: 'ender-3-v3-ke',
+      properties: { host: p.host, wsPort: p.wsPort, httpPort: p.httpPort, provider: p.provider },
+      status: 'confirmed',
+      privacy: 'project',
+      sources: [`printer:${p.id}`],
+      tags: ['printer', 'lan', p.provider],
+    });
+    if (knowledgeGraph.getNode('node-project-printer')) {
+      knowledgeGraph.createEdge({
+        sourceId: 'node-project-printer',
+        targetId: pNodeId,
+        type: 'INTEGRATES',
+        sourceRef: `printer:${p.id}`,
+      });
+    }
+  }
   syncClients();
   res.status(201).json({ printer: result.snapshot, printers: printerManager.getSnapshots() });
 });
@@ -1693,6 +1947,12 @@ app.put('/api/printers/:id', (req, res) => {
     res.status(result.notFound ? 404 : 400).json({ error: result.error });
     return;
   }
+  const p = result.snapshot.profile;
+  knowledgeGraph.updateNode(`node-printer-${p.id}`, {
+    name: p.name,
+    description: `Configured ${p.provider} printer at ${p.host}:${p.wsPort} (HTTP :${p.httpPort}). Camera ${p.cameraEnabled ? 'enabled' : 'disabled'}.`,
+    properties: { host: p.host, wsPort: p.wsPort, httpPort: p.httpPort, provider: p.provider, cameraEnabled: p.cameraEnabled },
+  });
   syncClients();
   res.json({ printer: result.snapshot, printers: printerManager.getSnapshots() });
 });
@@ -1703,6 +1963,7 @@ app.delete('/api/printers/:id', (req, res) => {
     res.status(404).json({ error: 'Printer not found.' });
     return;
   }
+  knowledgeGraph.deleteNode(`node-printer-${req.params.id}`);
   syncClients();
   res.json({ ok: true, printers: printerManager.getSnapshots() });
 });

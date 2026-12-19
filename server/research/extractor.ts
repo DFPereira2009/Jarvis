@@ -4,6 +4,7 @@ import {
   classifySourceQuality,
   detectPromptInjection,
   validatePublicHttpUrl,
+  verifyHostnameResolvesPublic,
   type UrlValidationOptions,
 } from './security';
 
@@ -43,6 +44,73 @@ function extractMetaDate(html: string, names: string[]): string | null {
   return null;
 }
 
+function extractJsonLdMetadata(html: string): {
+  title: string | null;
+  publishedAt: string | null;
+  updatedAt: string | null;
+} {
+  const result: { title: string | null; publishedAt: string | null; updatedAt: string | null } = {
+    title: null,
+    publishedAt: null,
+    updatedAt: null,
+  };
+  const blocks = html.match(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi) ?? [];
+  for (const block of blocks.slice(0, 5)) {
+    const inner = block.replace(/^<script[^>]*>/i, '').replace(/<\/script>$/i, '').trim();
+    if (!inner || inner.length > 50_000) continue;
+    try {
+      const parsed = JSON.parse(inner) as Record<string, unknown> | Array<Record<string, unknown>>;
+      const items = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed['@graph'])
+          ? (parsed['@graph'] as Array<Record<string, unknown>>)
+          : [parsed];
+      for (const item of items) {
+        if (!item || typeof item !== 'object') continue;
+        if (!result.title && typeof item.headline === 'string') result.title = item.headline.trim();
+        if (!result.publishedAt && typeof item.datePublished === 'string') result.publishedAt = item.datePublished.trim();
+        if (!result.updatedAt && typeof item.dateModified === 'string') result.updatedAt = item.dateModified.trim();
+      }
+    } catch {
+      // Ignore invalid JSON-LD blocks
+    }
+  }
+  return result;
+}
+
+async function readResponseBodyCapped(resp: Response, maxBytes: number): Promise<string> {
+  if (!resp.body) {
+    return (await resp.text()).slice(0, maxBytes);
+  }
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { value, done } = await reader.read();
+      if (done || !value) break;
+      const remaining = maxBytes - total;
+      if (value.byteLength > remaining) {
+        chunks.push(value.subarray(0, remaining));
+        total += remaining;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder('utf-8', { fatal: false }).decode(merged);
+}
+
 export function extractStructuredContent(html: string, url: string): {
   title: string;
   publishedAt: string | null;
@@ -68,21 +136,27 @@ export function extractStructuredContent(html: string, url: string): {
     inaccessibleReason = 'Page appears to require login or subscription.';
   }
 
+  const jsonLd = extractJsonLdMetadata(html);
   const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-  const title = titleMatch ? stripTags(titleMatch[1]).slice(0, 180) : url;
+  const title = (titleMatch ? stripTags(titleMatch[1]).slice(0, 180) : jsonLd.title) || url;
 
-  const publishedAt = extractMetaDate(html, [
-    'article:published_time',
-    'datePublished',
-    'publish-date',
-    'pubdate',
-    'date',
-  ]);
-  const updatedAt = extractMetaDate(html, [
-    'article:modified_time',
-    'dateModified',
-    'last-modified',
-  ]);
+  const timeFallback = html.match(/<time[^>]+datetime=["']([^"']+)["'][^>]*>/i)?.[1]?.trim() ?? null;
+  const publishedAt =
+    extractMetaDate(html, [
+      'article:published_time',
+      'datePublished',
+      'publish-date',
+      'pubdate',
+      'date',
+    ]) ??
+    jsonLd.publishedAt ??
+    timeFallback;
+  const updatedAt =
+    extractMetaDate(html, [
+      'article:modified_time',
+      'dateModified',
+      'last-modified',
+    ]) ?? jsonLd.updatedAt;
 
   // Remove non-content & hidden sections safely
   const cleaned = html
@@ -181,6 +255,11 @@ export async function safeFetchPublicSource(
       lastError = hopCheck.error;
       break;
     }
+    const dnsCheck = await verifyHostnameResolvesPublic(hopCheck.url, options);
+    if (!dnsCheck.ok) {
+      lastError = dnsCheck.error;
+      break;
+    }
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -234,7 +313,7 @@ export async function safeFetchPublicSource(
         };
       }
 
-      const rawText = (await resp.text()).slice(0, MAX_RESPONSE_BYTES);
+      const rawText = await readResponseBodyCapped(resp, MAX_RESPONSE_BYTES);
       const quality = classifySourceQuality(currentUrl.toString());
 
       if (contentType.includes('application/json') || contentType.includes('text/plain')) {

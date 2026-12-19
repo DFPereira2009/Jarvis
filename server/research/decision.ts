@@ -7,7 +7,7 @@ const MEMORY_PERSONAL_MARKERS =
 const CONTINUE_PROJECT_MARKERS =
   /\b(continue the|continuar o|continuar a|retomar o|retomar a|yesterday|ontem|last session|sessão anterior|onde ficámos|onde ficamos|printer integration|integração da impressora)\b/i;
 const LOCAL_FILES_MARKERS =
-  /\b(local file|ficheiro local|in my docs|no meu disco|backup|openjarvis-store|config file|log file|logs locais)\b/i;
+  /\b(local file|ficheiro local|in my docs|no meu disco|backup|jarvis-store|jarvis-memory\.sqlite|config file|log file|logs locais)\b/i;
 const COMPARE_MARKERS =
   /\b(alternative|alternativas?|compare|comparar|vs\.?|versus|difference between|diferença entre|pros and cons|melhor que|better than)\b/i;
 const OFFICIAL_DOCS_MARKERS =

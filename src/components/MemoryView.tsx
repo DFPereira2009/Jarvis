@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArchiveRestore,
   Database,
   Download,
   GitFork,
   Layers,
   Link2,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
@@ -15,11 +17,14 @@ import {
   Upload,
 } from 'lucide-react';
 import type {
+  EpistemicStatus,
+  GraphEdge,
   GraphEntityType,
   GraphMemoryKind,
   GraphNode,
   GraphViewPayload,
   HybridRetrievalHit,
+  MemoryBackupInfo,
   MemoryCategory,
   MemoryContradiction,
   MemoryItem,
@@ -52,13 +57,18 @@ const ENTITY_TYPES: GraphEntityType[] = [
   'project',
   'technology',
   'device',
+  'application',
   'preference',
   'routine',
   'procedure',
   'task',
   'event',
+  'document',
   'concept',
   'source',
+  'research_finding',
+  'person',
+  'location',
   'agent',
   'user',
 ];
@@ -68,7 +78,10 @@ const REL_TYPES: RelationshipType[] = [
   'USES',
   'BELONGS_TO',
   'DEVELOPS',
+  'WORKS_ON',
+  'CREATED',
   'INTEGRATES',
+  'CONFIGURED_WITH',
   'DEPENDS_ON',
   'SUPPORTS',
   'PREFERS',
@@ -76,6 +89,8 @@ const REL_TYPES: RelationshipType[] = [
   'OWNS',
   'CONTAINS',
   'DESCRIBES',
+  'SUPERSEDES',
+  'REPLACED_BY',
   'LEARNED_FROM',
 ];
 
@@ -96,6 +111,8 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
   const [feedback, setFeedback] = useState<{ text: string; tone: 'ok' | 'amber' | 'rose' } | null>(null);
 
   // Graph controls
+  const [graphSearch, setGraphSearch] = useState('');
+  const [timeRange, setTimeRange] = useState<'all' | '7d' | '30d' | 'outdated'>('all');
   const [projectFilter, setProjectFilter] = useState('');
   const [kindFilter, setKindFilter] = useState('');
   const [entityFilter, setEntityFilter] = useState('');
@@ -103,6 +120,23 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
   const [nodeLimit, setNodeLimit] = useState(80);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [focusNodeId, setFocusNodeId] = useState<string | null>(null);
+  const [collapsedNodeIds, setCollapsedNodeIds] = useState<string[]>([]);
+
+  // Node editor state
+  const [editingNode, setEditingNode] = useState(false);
+  const [editNodeName, setEditNodeName] = useState('');
+  const [editNodeDesc, setEditNodeDesc] = useState('');
+  const [editNodeAliases, setEditNodeAliases] = useState('');
+  const [editNodeTags, setEditNodeTags] = useState('');
+  const [editNodeStatus, setEditNodeStatus] = useState<EpistemicStatus>('confirmed');
+  const [editNodePrivacy, setEditNodePrivacy] = useState<PrivacyClass>('personal');
+  const [editNodeProject, setEditNodeProject] = useState('');
+  const [editNodeFreshness, setEditNodeFreshness] = useState('');
+
+  // Edge editor state
+  const [editingEdgeId, setEditingEdgeId] = useState<string | null>(null);
+  const [editEdgeType, setEditEdgeType] = useState<RelationshipType>('RELATED_TO');
+  const [editEdgeCurrent, setEditEdgeCurrent] = useState(true);
 
   // Path finder
   const [pathStartId, setPathStartId] = useState('');
@@ -136,12 +170,17 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
   const [retentionDays, setRetentionDays] = useState(365);
   const [editingId, setEditingId] = useState<string | null>(null);
 
-  // Maintenance
+  // Maintenance & backups
   const [mergeKeepId, setMergeKeepId] = useState('');
   const [mergeDropId, setMergeDropId] = useState('');
   const [deleteProjectKey, setDeleteProjectKey] = useState('');
   const [clearModalOpen, setClearModalOpen] = useState(false);
   const [clearConfirmText, setClearConfirmText] = useState('');
+  const [clearIncludeResearch, setClearIncludeResearch] = useState(false);
+  const [backups, setBackups] = useState<MemoryBackupInfo[]>([]);
+  const [restoreTarget, setRestoreTarget] = useState<string | null>(null);
+  const [restoreConfirmText, setRestoreConfirmText] = useState('');
+  const [creatingBackup, setCreatingBackup] = useState(false);
   const importRef = useRef<HTMLInputElement | null>(null);
 
   const loadGraphAndOverview = async () => {
@@ -153,7 +192,7 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
       params.set('focusNodeId', focusNodeId);
       params.set('hops', '2');
     }
-    if (includeOutdated) params.set('includeOutdated', 'true');
+    if (includeOutdated || timeRange === 'outdated') params.set('includeOutdated', 'true');
 
     try {
       const [ovRes, gRes, ctrRes] = await Promise.all([
@@ -169,10 +208,28 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
     }
   };
 
+  const loadBackups = async () => {
+    try {
+      const resp = await fetch('/api/backup/list');
+      if (resp.ok) {
+        const data = (await resp.json()) as { backups: MemoryBackupInfo[] };
+        setBackups(data.backups ?? []);
+      }
+    } catch {
+      // Non-fatal
+    }
+  };
+
   useEffect(() => {
     void loadGraphAndOverview();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectFilter, kindFilter, entityFilter, focusNodeId, includeOutdated, nodeLimit]);
+  }, [projectFilter, kindFilter, entityFilter, focusNodeId, includeOutdated, timeRange, nodeLimit]);
+
+  useEffect(() => {
+    if (tab === 'maintenance') {
+      void loadBackups();
+    }
+  }, [tab]);
 
   const runRetrieval = async (searchText: string) => {
     setSearching(true);
@@ -204,10 +261,89 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, query, agentScope, projectFilter, includeOutdated]);
 
+  // Apply client-side time-range filter and collapsible hub neighborhoods cleanly
+  const { visibleNodes, visibleEdges, hiddenNeighborCounts } = useMemo(() => {
+    const rawNodes = graph?.nodes ?? [];
+    const rawEdges = graph?.edges ?? [];
+    const now = Date.now();
+
+    const timeFiltered = rawNodes.filter((n) => {
+      if (timeRange === 'all') return true;
+      if (timeRange === 'outdated') return !n.isCurrent || n.status === 'outdated';
+      const ts = Date.parse(n.updatedAt || n.learnedAt);
+      if (!Number.isFinite(ts)) return true;
+      const days = timeRange === '7d' ? 7 : 30;
+      return now - ts <= days * 86_400_000;
+    });
+
+    const keepIds = new Set(timeFiltered.map((n) => n.id));
+    const activeEdges = rawEdges.filter((e) => keepIds.has(e.sourceId) && keepIds.has(e.targetId));
+
+    const collapsedSet = new Set(collapsedNodeIds.filter((id) => keepIds.has(id)));
+    const hiddenCounts: Record<string, number> = {};
+    const hiddenIds = new Set<string>();
+
+    if (collapsedSet.size > 0) {
+      const adj = new Map<string, Set<string>>();
+      for (const n of timeFiltered) adj.set(n.id, new Set());
+      for (const e of activeEdges) {
+        adj.get(e.sourceId)?.add(e.targetId);
+        adj.get(e.targetId)?.add(e.sourceId);
+      }
+      for (const hubId of collapsedSet) {
+        let count = 0;
+        for (const neighbor of adj.get(hubId) ?? []) {
+          if (neighbor === hubId || collapsedSet.has(neighbor) || neighbor === selectedNodeId) continue;
+          const neighborLinks = [...(adj.get(neighbor) ?? [])];
+          // Hide neighbors exclusively attached to collapsed hub(s)
+          const hasVisibleAnchor = neighborLinks.some((id) => !collapsedSet.has(id) && id !== neighbor);
+          if (!hasVisibleAnchor) {
+            hiddenIds.add(neighbor);
+            count += 1;
+          }
+        }
+        if (count > 0) hiddenCounts[hubId] = count;
+      }
+    }
+
+    const finalNodes = timeFiltered.filter((n) => !hiddenIds.has(n.id));
+    const finalNodeSet = new Set(finalNodes.map((n) => n.id));
+    const finalEdges = activeEdges.filter((e) => finalNodeSet.has(e.sourceId) && finalNodeSet.has(e.targetId));
+    return { visibleNodes: finalNodes, visibleEdges: finalEdges, hiddenNeighborCounts: hiddenCounts };
+  }, [graph, timeRange, collapsedNodeIds, selectedNodeId]);
+
+  const searchMatches = useMemo(() => {
+    const q = graphSearch.trim().toLowerCase();
+    if (!q) return [];
+    return visibleNodes.filter(
+      (n) =>
+        n.name.toLowerCase().includes(q) ||
+        n.description.toLowerCase().includes(q) ||
+        (n.aliases ?? []).some((a) => a.toLowerCase().includes(q)) ||
+        n.tags.some((t) => t.toLowerCase().includes(q)) ||
+        (n.projectKey ?? '').toLowerCase().includes(q)
+    );
+  }, [visibleNodes, graphSearch]);
+
   const selectedNode = useMemo(
     () => graph?.nodes.find((n) => n.id === selectedNodeId) ?? null,
     [graph, selectedNodeId]
   );
+
+  useEffect(() => {
+    setEditingNode(false);
+    setEditingEdgeId(null);
+    if (selectedNode) {
+      setEditNodeName(selectedNode.name);
+      setEditNodeDesc(selectedNode.description);
+      setEditNodeAliases((selectedNode.aliases ?? []).join(', '));
+      setEditNodeTags(selectedNode.tags.join(', '));
+      setEditNodeStatus(selectedNode.status);
+      setEditNodePrivacy(selectedNode.privacy);
+      setEditNodeProject(selectedNode.projectKey ?? '');
+      setEditNodeFreshness(selectedNode.freshnessDays ? String(selectedNode.freshnessDays) : '');
+    }
+  }, [selectedNode]);
 
   const selectedEdges = useMemo(() => {
     if (!graph || !selectedNodeId) return [];
@@ -292,6 +428,79 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
     }
   };
 
+  const handleSaveNodeEdits = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedNode || !editNodeName.trim()) return;
+    const parsedFreshness = editNodeFreshness.trim() ? Number(editNodeFreshness.trim()) : null;
+    const resp = await fetch(`/api/memory/nodes/${encodeURIComponent(selectedNode.id)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: editNodeName.trim(),
+        description: editNodeDesc.trim(),
+        aliases: editNodeAliases
+          .split(',')
+          .map((a) => a.trim())
+          .filter(Boolean),
+        tags: editNodeTags
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean),
+        status: editNodeStatus,
+        isCurrent: editNodeStatus !== 'outdated',
+        privacy: editNodePrivacy,
+        projectKey: editNodeProject.trim() || null,
+        freshnessDays:
+          parsedFreshness !== null && Number.isFinite(parsedFreshness) && parsedFreshness > 0
+            ? Math.round(parsedFreshness)
+            : null,
+      }),
+    });
+    if (resp.ok) {
+      setEditingNode(false);
+      setFeedback({ text: `Updated "${editNodeName.trim()}".`, tone: 'ok' });
+      await loadGraphAndOverview();
+    } else {
+      setFeedback({ text: 'Failed to save node changes.', tone: 'rose' });
+    }
+  };
+
+  const handleToggleCollapseNode = (nodeId: string) => {
+    setCollapsedNodeIds((prev) =>
+      prev.includes(nodeId) ? prev.filter((id) => id !== nodeId) : [...prev, nodeId]
+    );
+  };
+
+  const handleStartEditEdge = (edge: GraphEdge) => {
+    setEditingEdgeId(edge.id);
+    setEditEdgeType(edge.type);
+    setEditEdgeCurrent(edge.isCurrent !== false);
+  };
+
+  const handleSaveEdge = async (edgeId: string) => {
+    const resp = await fetch(`/api/memory/edges/${encodeURIComponent(edgeId)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: editEdgeType, isCurrent: editEdgeCurrent }),
+    });
+    if (resp.ok) {
+      setEditingEdgeId(null);
+      setFeedback({ text: `Updated relationship to ${editEdgeType}.`, tone: 'ok' });
+      await loadGraphAndOverview();
+    }
+  };
+
+  const handleDeleteEdge = async (edgeId: string) => {
+    const resp = await fetch(`/api/memory/edges/${encodeURIComponent(edgeId)}`, {
+      method: 'DELETE',
+    });
+    if (resp.ok) {
+      if (editingEdgeId === edgeId) setEditingEdgeId(null);
+      setFeedback({ text: 'Removed relationship from graph.', tone: 'ok' });
+      await loadGraphAndOverview();
+    }
+  };
+
   const handleDeleteNode = async (nodeId: string) => {
     const resp = await fetch(`/api/memory/nodes/${encodeURIComponent(nodeId)}`, {
       method: 'DELETE',
@@ -299,6 +508,7 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
     if (resp.ok) {
       if (selectedNodeId === nodeId) setSelectedNodeId(null);
       if (focusNodeId === nodeId) setFocusNodeId(null);
+      setCollapsedNodeIds((prev) => prev.filter((id) => id !== nodeId));
       setFeedback({ text: 'Memory node deleted from knowledge graph.', tone: 'ok' });
       await loadGraphAndOverview();
     }
@@ -505,17 +715,81 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
     }
   };
 
+  const handleRebuildFts = async () => {
+    const resp = await fetch('/api/memory/rebuild-fts', { method: 'POST' });
+    if (resp.ok) {
+      const data = (await resp.json()) as { indexed: number };
+      setFeedback({ text: `Rebuilt search index across ${data.indexed} node(s).`, tone: 'ok' });
+      await loadGraphAndOverview();
+    }
+  };
+
+  const handleCreateBackup = async () => {
+    setCreatingBackup(true);
+    try {
+      const resp = await fetch('/api/backup', { method: 'POST' });
+      const data = await resp.json();
+      if (resp.ok) {
+        setFeedback({
+          text: `Created backup snapshot ${data.memoryBackup || data.filename}.`,
+          tone: 'ok',
+        });
+        await loadBackups();
+        await onRefresh();
+      } else {
+        setFeedback({ text: String(data?.error || 'Backup failed.'), tone: 'rose' });
+      }
+    } finally {
+      setCreatingBackup(false);
+    }
+  };
+
+  const handleRestoreBackup = async () => {
+    if (!restoreTarget) return;
+    const resp = await fetch('/api/backup/restore', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        filename: restoreTarget,
+        confirmation: restoreConfirmText.trim(),
+      }),
+    });
+    const data = await resp.json();
+    if (resp.ok) {
+      setRestoreTarget(null);
+      setRestoreConfirmText('');
+      setSelectedNodeId(null);
+      setFeedback({
+        text: `Restored ${data.nodesRestored} node(s) and ${data.edgesRestored} edge(s).`,
+        tone: 'ok',
+      });
+      await loadGraphAndOverview();
+      await loadBackups();
+    } else {
+      setFeedback({ text: String(data?.error || 'Restore failed.'), tone: 'rose' });
+    }
+  };
+
   const handleClearAll = async () => {
     const resp = await fetch('/api/memory/clear', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ confirmation: clearConfirmText.trim() }),
+      body: JSON.stringify({
+        confirmation: clearConfirmText.trim(),
+        includeResearch: clearIncludeResearch,
+      }),
     });
     if (resp.ok) {
       setClearModalOpen(false);
       setClearConfirmText('');
+      setClearIncludeResearch(false);
       setSelectedNodeId(null);
-      setFeedback({ text: 'Cleared all knowledge graph memory.', tone: 'amber' });
+      setFeedback({
+        text: clearIncludeResearch
+          ? 'Cleared all knowledge graph memory and stored research records.'
+          : 'Cleared all knowledge graph memory.',
+        tone: 'amber',
+      });
       await loadGraphAndOverview();
     } else {
       setFeedback({ text: 'Type DELETE_ALL_MEMORY to confirm.', tone: 'rose' });
@@ -657,6 +931,28 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
         <div className="space-y-4">
           <GlassSurface className="space-y-3 p-4">
             <div className="flex flex-wrap items-center gap-2.5">
+              <div className="relative min-w-[200px] flex-1">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+                <input
+                  type="search"
+                  value={graphSearch}
+                  onChange={(e) => setGraphSearch(e.target.value)}
+                  placeholder="Search graph (name, alias, tag, project)…"
+                  aria-label="Search knowledge graph"
+                  className="w-full rounded-xl border border-sky-200/15 bg-slate-950/70 py-1.5 pl-8 pr-2.5 text-xs text-slate-100 placeholder:text-slate-500"
+                />
+              </div>
+              <select
+                value={timeRange}
+                onChange={(e) => setTimeRange(e.target.value as 'all' | '7d' | '30d' | 'outdated')}
+                aria-label="Time range filter"
+                className="rounded-xl border border-sky-200/15 bg-slate-950/70 px-3 py-1.5 text-xs text-slate-200"
+              >
+                <option value="all">All time</option>
+                <option value="7d">Last 7d</option>
+                <option value="30d">Last 30d</option>
+                <option value="outdated">Outdated only</option>
+              </select>
               <select
                 value={projectFilter}
                 onChange={(e) => setProjectFilter(e.target.value)}
@@ -702,9 +998,11 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
                 aria-label="Node display limit"
                 className="rounded-xl border border-sky-200/15 bg-slate-950/70 px-3 py-1.5 font-mono text-xs text-slate-200"
               >
+                <option value={25}>Cap 25</option>
                 <option value={40}>Cap 40</option>
                 <option value={80}>Cap 80</option>
                 <option value={150}>Cap 150</option>
+                <option value={300}>Cap 300</option>
               </select>
               <label className="flex items-center gap-1.5 text-xs text-slate-300">
                 <input
@@ -715,6 +1013,15 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
                 />
                 Show outdated
               </label>
+              {collapsedNodeIds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setCollapsedNodeIds([])}
+                  className="rounded-xl border border-sky-400/30 bg-sky-500/10 px-2.5 py-1 text-xs text-sky-200"
+                >
+                  Expand all ({collapsedNodeIds.length})
+                </button>
+              )}
               {focusNodeId && (
                 <button
                   type="button"
@@ -737,11 +1044,37 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
                 Refresh
               </button>
             </div>
+            {graphSearch.trim() && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="text-slate-400">
+                  {searchMatches.length} match(es):
+                </span>
+                {searchMatches.slice(0, 8).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setSelectedNodeId(m.id)}
+                    className="rounded-lg border border-emerald-400/30 bg-emerald-500/10 px-2 py-0.5 text-emerald-200 hover:bg-emerald-500/20"
+                  >
+                    {m.name}
+                  </button>
+                ))}
+              </div>
+            )}
             {graph && (
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-slate-400">
                 <span>
-                  Showing {graph.nodes.length}/{graph.totalNodes} nodes · {graph.edges.length} edges
+                  Showing {visibleNodes.length}/{graph.totalNodes} nodes · {visibleEdges.length} edges
                 </span>
+                {graph.totalNodes > nodeLimit && (
+                  <button
+                    type="button"
+                    onClick={() => setNodeLimit((l) => Math.min(300, l + 40))}
+                    className="text-sky-300 hover:underline"
+                  >
+                    Load more (+40)
+                  </button>
+                )}
                 {graph.clusters.slice(0, 6).map((c) => (
                   <span key={c.entityType}>
                     {c.entityType}:{c.count}
@@ -754,12 +1087,15 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
             <div className="space-y-4 lg:col-span-8">
               <KnowledgeGraphCanvas
-                nodes={graph?.nodes ?? []}
-                edges={graph?.edges ?? []}
+                nodes={visibleNodes}
+                edges={visibleEdges}
                 selectedNodeId={selectedNodeId}
                 onSelectNode={(id) => setSelectedNodeId(id)}
                 highlightedPathNodeIds={pathNodeIds}
                 highlightedPathEdgeIds={pathEdgeIds}
+                highlightedSearchNodeIds={searchMatches.map((m) => m.id)}
+                hiddenNeighborCounts={hiddenNeighborCounts}
+                onToggleCollapseNode={handleToggleCollapseNode}
               />
 
               {/* Multi-hop Path Finder */}
@@ -816,9 +1152,110 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
                   <p className="text-xs text-slate-400">
                     Click any node in the graph to inspect its epistemic status, confidence, provenance, temporal validity, and connected relationships.
                   </p>
+                ) : editingNode ? (
+                  <form onSubmit={handleSaveNodeEdits} className="space-y-2 text-xs">
+                    <input
+                      type="text"
+                      value={editNodeName}
+                      onChange={(e) => setEditNodeName(e.target.value)}
+                      placeholder="Node name"
+                      aria-label="Edit node name"
+                      required
+                      className="w-full rounded-lg border border-sky-200/15 bg-slate-950/75 px-2.5 py-1.5 text-slate-100"
+                    />
+                    <textarea
+                      rows={3}
+                      value={editNodeDesc}
+                      onChange={(e) => setEditNodeDesc(e.target.value)}
+                      placeholder="Description…"
+                      aria-label="Edit node description"
+                      className="w-full rounded-lg border border-sky-200/15 bg-slate-950/75 px-2.5 py-1.5 text-slate-100"
+                    />
+                    <input
+                      type="text"
+                      value={editNodeAliases}
+                      onChange={(e) => setEditNodeAliases(e.target.value)}
+                      placeholder="Aliases (comma-separated)"
+                      aria-label="Edit node aliases"
+                      className="w-full rounded-lg border border-sky-200/15 bg-slate-950/75 px-2.5 py-1.5 text-slate-100"
+                    />
+                    <input
+                      type="text"
+                      value={editNodeTags}
+                      onChange={(e) => setEditNodeTags(e.target.value)}
+                      placeholder="Tags (comma-separated)"
+                      aria-label="Edit node tags"
+                      className="w-full rounded-lg border border-sky-200/15 bg-slate-950/75 px-2.5 py-1.5 text-slate-100"
+                    />
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <select
+                        value={editNodeStatus}
+                        onChange={(e) => setEditNodeStatus(e.target.value as EpistemicStatus)}
+                        aria-label="Edit node status"
+                        className="rounded-lg border border-slate-700 bg-slate-950/80 px-2 py-1 text-[11px] text-slate-200"
+                      >
+                        <option value="confirmed">confirmed</option>
+                        <option value="inferred">inferred</option>
+                        <option value="external_research">external_research</option>
+                        <option value="temporary">temporary</option>
+                        <option value="uncertain">uncertain</option>
+                        <option value="outdated">outdated</option>
+                      </select>
+                      <select
+                        value={editNodePrivacy}
+                        onChange={(e) => setEditNodePrivacy(e.target.value as PrivacyClass)}
+                        aria-label="Edit node privacy"
+                        className="rounded-lg border border-slate-700 bg-slate-950/80 px-2 py-1 text-[11px] text-slate-200"
+                      >
+                        <option value="personal">personal</option>
+                        <option value="project">project</option>
+                        <option value="external">external</option>
+                        <option value="sensitive">sensitive</option>
+                      </select>
+                      <input
+                        type="text"
+                        value={editNodeProject}
+                        onChange={(e) => setEditNodeProject(e.target.value)}
+                        placeholder="project key"
+                        aria-label="Edit node project key"
+                        className="rounded-lg border border-slate-700 bg-slate-950/80 px-2 py-1 text-[11px] text-slate-200"
+                      />
+                      <input
+                        type="number"
+                        min={1}
+                        max={3650}
+                        value={editNodeFreshness}
+                        onChange={(e) => setEditNodeFreshness(e.target.value)}
+                        placeholder="freshness days"
+                        aria-label="Edit freshness days"
+                        className="rounded-lg border border-slate-700 bg-slate-950/80 px-2 py-1 font-mono text-[11px] text-slate-200"
+                      />
+                    </div>
+                    <div className="flex gap-2 pt-1">
+                      <button
+                        type="submit"
+                        className="flex-1 rounded-lg bg-sky-500 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400"
+                      >
+                        Save Changes
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingNode(false)}
+                        className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </form>
                 ) : (
                   <div className="space-y-3 text-xs">
                     <p className="leading-relaxed text-slate-200">{selectedNode.description || 'No description.'}</p>
+                    {selectedNode.aliases && selectedNode.aliases.length > 0 && (
+                      <div className="text-[11px] text-slate-400">
+                        <span className="font-semibold text-slate-300">Aliases: </span>
+                        {selectedNode.aliases.join(', ')}
+                      </div>
+                    )}
                     <div className="grid grid-cols-2 gap-2 rounded-xl border border-sky-200/10 bg-slate-950/50 p-2.5 font-mono text-[11px]">
                       <div>
                         <span className="text-slate-500">Status: </span>
@@ -857,23 +1294,83 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
                       <div className="font-semibold text-slate-300">
                         Relationships ({selectedEdges.length})
                       </div>
-                      <div className="max-h-36 space-y-1 overflow-y-auto pr-1">
+                      <div className="max-h-44 space-y-1 overflow-y-auto pr-1">
                         {selectedEdges.map((e) => {
                           const isOut = e.sourceId === selectedNode.id;
                           const otherId = isOut ? e.targetId : e.sourceId;
+                          const isEditingThisEdge = editingEdgeId === e.id;
                           return (
                             <div
                               key={e.id}
-                              className="flex items-center justify-between gap-2 rounded-lg border border-sky-200/8 bg-slate-950/40 px-2 py-1 text-[11px]"
+                              className="space-y-1 rounded-lg border border-sky-200/8 bg-slate-950/40 px-2 py-1 text-[11px]"
                             >
-                              <button
-                                type="button"
-                                onClick={() => setSelectedNodeId(otherId)}
-                                className="truncate text-left text-sky-200 hover:underline"
-                              >
-                                {isOut ? '→' : '←'} {e.type}{' '}
-                                <span className="text-slate-200">{nodeNameById.get(otherId) ?? otherId}</span>
-                              </button>
+                              <div className="flex items-center justify-between gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedNodeId(otherId)}
+                                  className="min-w-0 truncate text-left text-sky-200 hover:underline"
+                                >
+                                  {isOut ? '→' : '←'} {e.type}{' '}
+                                  <span className="text-slate-200">{nodeNameById.get(otherId) ?? otherId}</span>
+                                </button>
+                                <div className="flex shrink-0 items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleStartEditEdge(e)}
+                                    aria-label={`Edit relationship ${e.type}`}
+                                    className="rounded p-0.5 text-slate-400 hover:text-sky-200"
+                                  >
+                                    <Pencil className="h-3 w-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleDeleteEdge(e.id)}
+                                    aria-label={`Delete relationship ${e.type}`}
+                                    className="rounded p-0.5 text-slate-500 hover:text-rose-400"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                  </button>
+                                </div>
+                              </div>
+                              {isEditingThisEdge && (
+                                <div className="flex flex-wrap items-center gap-1.5 border-t border-sky-200/10 pt-1">
+                                  <select
+                                    value={editEdgeType}
+                                    onChange={(ev) => setEditEdgeType(ev.target.value as RelationshipType)}
+                                    aria-label="Edit relationship type"
+                                    className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono text-[10px] text-slate-200"
+                                  >
+                                    {REL_TYPES.map((rt) => (
+                                      <option key={rt} value={rt}>
+                                        {rt}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <label className="flex items-center gap-1 text-[10px] text-slate-300">
+                                    <input
+                                      type="checkbox"
+                                      checked={editEdgeCurrent}
+                                      onChange={(ev) => setEditEdgeCurrent(ev.target.checked)}
+                                      className="accent-sky-400"
+                                    />
+                                    Current
+                                  </label>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleSaveEdge(e.id)}
+                                    className="rounded bg-sky-500 px-2 py-0.5 text-[10px] font-semibold text-slate-950"
+                                  >
+                                    Save
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingEdgeId(null)}
+                                    className="text-[10px] text-slate-400 hover:text-slate-200"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              )}
                             </div>
                           );
                         })}
@@ -919,13 +1416,28 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
                       </button>
                     </div>
 
-                    <div className="flex flex-wrap gap-2 pt-1">
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setEditingNode(true)}
+                        className="flex items-center gap-1 rounded-lg border border-sky-400/35 px-2.5 py-1 text-[11px] text-sky-200 hover:bg-sky-500/15"
+                      >
+                        <Pencil className="h-3 w-3" />
+                        Edit
+                      </button>
                       <button
                         type="button"
                         onClick={() => setFocusNodeId(selectedNode.id)}
                         className="rounded-lg border border-sky-200/15 px-2.5 py-1 text-[11px] text-slate-200 hover:border-sky-300/40"
                       >
                         Focus 2-hop
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleCollapseNode(selectedNode.id)}
+                        className="rounded-lg border border-sky-200/15 px-2.5 py-1 text-[11px] text-slate-200 hover:border-sky-300/40"
+                      >
+                        {collapsedNodeIds.includes(selectedNode.id) ? 'Expand' : 'Collapse'}
                       </button>
                       {selectedNode.isCurrent && (
                         <button
@@ -1319,7 +1831,7 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
       {/* TAB 4: Maintenance */}
       {tab === 'maintenance' && (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-          <GlassSurface className="space-y-3 p-5">
+          <GlassSurface className="space-y-3 p-5 md:col-span-2">
             <SectionHeader title="Consolidation & Integrity" meta="Local SQLite" />
             <p className="text-xs leading-relaxed text-slate-400">
               Merges duplicate nodes, links orphan facts to projects, promotes inferred preferences only after repeated evidence, and flags expired temporary memories.
@@ -1341,11 +1853,109 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
                 <ShieldCheck className="h-3.5 w-3.5" />
                 Integrity Check
               </button>
+              <button
+                type="button"
+                onClick={() => void handleRebuildFts()}
+                className="flex items-center gap-1.5 rounded-xl border border-sky-200/15 bg-slate-900/60 px-4 py-2 text-xs text-slate-200 hover:border-sky-300/40"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Rebuild Search Index
+              </button>
             </div>
             {overview?.lastConsolidationAt && (
               <p className="font-mono text-[11px] text-slate-400">
                 Last consolidation: {new Date(overview.lastConsolidationAt).toLocaleString('pt-PT')}
               </p>
+            )}
+          </GlassSurface>
+
+          <GlassSurface className="space-y-3 p-5 md:col-span-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <SectionHeader title="SQLite Backups & Restore" meta={`${backups.length} snapshot(s)`} />
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void loadBackups()}
+                  className="rounded-xl border border-sky-200/15 px-3 py-1.5 text-xs text-slate-300 hover:border-sky-300/40"
+                >
+                  Refresh List
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleCreateBackup()}
+                  disabled={creatingBackup}
+                  className="flex items-center gap-1.5 rounded-xl bg-sky-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+                >
+                  <ArchiveRestore className="h-3.5 w-3.5" />
+                  {creatingBackup ? 'Creating…' : 'Create Backup Snapshot'}
+                </button>
+              </div>
+            </div>
+            {backups.length === 0 ? (
+              <p className="text-xs text-slate-400">
+                No SQLite memory snapshots found yet. Create one to enable point-in-time recovery.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 gap-2 lg:grid-cols-2">
+                {backups.map((b) => (
+                  <div
+                    key={b.filename}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-200/10 bg-slate-950/45 px-3 py-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate font-mono text-[11px] text-slate-100">{b.filename}</div>
+                      <div className="mt-0.5 font-mono text-[10px] text-slate-400">
+                        {new Date(b.createdAt).toLocaleString('pt-PT')} · {(b.sizeBytes / 1024).toFixed(1)} KB
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRestoreTarget(b.filename);
+                        setRestoreConfirmText('');
+                      }}
+                      className="rounded-lg border border-amber-400/35 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-200 hover:bg-amber-500/20"
+                    >
+                      Restore…
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+            {restoreTarget && (
+              <div className="space-y-2 rounded-xl border border-amber-400/35 bg-amber-950/20 p-3.5 text-xs">
+                <p className="text-amber-100">
+                  Restore memory database from <span className="font-mono">{restoreTarget}</span>? A safety snapshot will be created automatically before restoring.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    type="text"
+                    value={restoreConfirmText}
+                    onChange={(e) => setRestoreConfirmText(e.target.value)}
+                    placeholder="Type RESTORE_MEMORY_BACKUP"
+                    aria-label="Backup restore confirmation phrase"
+                    className="min-w-[220px] flex-1 rounded-lg border border-amber-400/40 bg-slate-950/80 px-3 py-1.5 font-mono text-xs text-slate-100"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleRestoreBackup()}
+                    disabled={restoreConfirmText.trim() !== 'RESTORE_MEMORY_BACKUP'}
+                    className="rounded-lg bg-amber-400 px-3.5 py-1.5 text-xs font-semibold text-slate-950 disabled:opacity-45"
+                  >
+                    Confirm Restore
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRestoreTarget(null);
+                      setRestoreConfirmText('');
+                    }}
+                    className="rounded-lg border border-slate-600 px-3 py-1.5 text-xs text-slate-200"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
             )}
           </GlassSurface>
 
@@ -1434,6 +2044,15 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
               </button>
             ) : (
               <div className="space-y-2">
+                <label className="flex items-center gap-2 text-xs text-rose-200">
+                  <input
+                    type="checkbox"
+                    checked={clearIncludeResearch}
+                    onChange={(e) => setClearIncludeResearch(e.target.checked)}
+                    className="accent-rose-400"
+                  />
+                  Also delete stored research sources and reports
+                </label>
                 <input
                   type="text"
                   value={clearConfirmText}
@@ -1456,6 +2075,7 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
                     onClick={() => {
                       setClearModalOpen(false);
                       setClearConfirmText('');
+                      setClearIncludeResearch(false);
                     }}
                     className="rounded-xl border border-slate-600 px-3 py-2 text-xs text-slate-200"
                   >

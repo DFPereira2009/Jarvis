@@ -100,18 +100,20 @@ export interface RetrieveOptions {
   query: string;
   agentId?: string;
   projectKey?: string | null;
+  strictProjectScope?: boolean;
   includeOutdated?: boolean;
+  asOf?: string;
   limit?: number;
   maxHops?: number;
 }
 
 /**
  * Hybrid retrieval engine:
- * 1) SQLite FTS5 exact/prefix matching
- * 2) Local TF cosine vector similarity
- * 3) Multi-hop BFS graph traversal from matched seeds
- * 4) Temporal freshness & epistemic confidence weighting
- * 5) Per-agent permission boundary filtering
+ * 1) SQLite FTS5 exact/prefix matching ranked with bm25()
+ * 2) Local TF cosine vector similarity + alias/entity-type matching
+ * 3) Access-scoped multi-hop BFS graph traversal from matched seeds
+ * 4) Temporal freshness, point-in-time (asOf), & epistemic confidence weighting
+ * 5) Per-agent permission boundary filtering (including intermediate hops)
  */
 export function retrieveHybridMemories(
   graph: KnowledgeGraphStore,
@@ -121,51 +123,81 @@ export function retrieveHybridMemories(
   const maxHops = Math.max(0, Math.min(3, Number(options.maxHops ?? 2)));
   const policy = getAgentMemoryPolicy(options.agentId);
   const queryTokens = tokenize(options.query);
+  const normalizedQuery = options.query
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+  const asOfMs = options.asOf ? new Date(options.asOf).getTime() : null;
 
   const scoreMap = new Map<string, { score: number; reasons: Set<string>; hop: number; via?: string }>();
 
-  const allowNode = (memoryKind: string, privacy: string, isCurrent: boolean, projectKey: string | null) => {
-    if (!options.includeOutdated && !isCurrent) return false;
+  const allowNode = (
+    memoryKind: string,
+    privacy: string,
+    isCurrent: boolean,
+    projectKey: string | null,
+    validFrom?: string,
+    validTo?: string | null
+  ) => {
+    if (asOfMs !== null && Number.isFinite(asOfMs)) {
+      if (validFrom && new Date(validFrom).getTime() > asOfMs) return false;
+      if (validTo && new Date(validTo).getTime() < asOfMs) return false;
+    } else if (!options.includeOutdated && !isCurrent) {
+      return false;
+    }
     if (!policy.allowedKinds.includes(memoryKind as GraphMemoryKind)) return false;
     if (!policy.allowedPrivacy.includes(privacy as PrivacyClass)) return false;
-    if (options.projectKey && projectKey && projectKey !== options.projectKey) return false;
+    if (options.projectKey) {
+      if (options.strictProjectScope && projectKey !== options.projectKey) return false;
+      if (projectKey && projectKey !== options.projectKey) return false;
+    }
     return true;
   };
 
-  // Stage 1: FTS5 lexical match
+  // Stage 1: FTS5 lexical match ordered by bm25() relevance
   const ftsExpr = escapeFtsQuery(options.query);
   if (ftsExpr) {
     try {
       const ftsRows = graph.memoryDb.db
         .prepare(
-          `SELECT n.* FROM memory_nodes_fts f
-           JOIN memory_nodes n ON n.id = f.id
+          `SELECT n.*, bm25(memory_nodes_fts, 0.0, 4.0, 1.5, 2.0, 1.0) AS rank
+           FROM memory_nodes_fts
+           JOIN memory_nodes n ON n.id = memory_nodes_fts.id
            WHERE memory_nodes_fts MATCH ?
-           LIMIT 24`
+           ORDER BY rank ASC
+           LIMIT 32`
         )
-        .all(ftsExpr);
+        .all(ftsExpr) as Array<Record<string, unknown>>;
       for (const row of ftsRows) {
         const node = rowToNode(row);
-        if (!allowNode(node.memoryKind, node.privacy, node.isCurrent, node.projectKey)) continue;
+        if (!allowNode(node.memoryKind, node.privacy, node.isCurrent, node.projectKey, node.validFrom, node.validTo)) {
+          continue;
+        }
+        const rawRank = Number(row.rank ?? 0);
+        // SQLite bm25() returns negative scores where more-negative = stronger match
+        const bm25Norm = Math.min(1, 1 / (1 + Math.max(0, 1 + rawRank * 0.15)));
         scoreMap.set(node.id, {
-          score: 0.52 * node.confidence,
-          reasons: new Set(['fts-match']),
+          score: (0.34 + bm25Norm * 0.28) * node.confidence,
+          reasons: new Set(['fts-bm25']),
           hop: 0,
         });
       }
     } catch {
-      // Fallback smoothly to vector + substring scoring if FTS query syntax fails
+      // Fallback smoothly to vector + alias scoring if FTS query syntax fails
     }
   }
 
-  // Stage 2: Local vector cosine similarity + temporal freshness weighting
+  // Stage 2: Local vector cosine similarity + alias/entity-type matching + temporal freshness weighting
   const candidates = graph.listNodes({
-    includeOutdated: Boolean(options.includeOutdated),
-    limit: 500,
+    includeOutdated: Boolean(options.includeOutdated || asOfMs !== null),
+    limit: 1000,
   });
 
   for (const node of candidates) {
-    if (!allowNode(node.memoryKind, node.privacy, node.isCurrent, node.projectKey)) continue;
+    if (!allowNode(node.memoryKind, node.privacy, node.isCurrent, node.projectKey, node.validFrom, node.validTo)) {
+      continue;
+    }
     if (queryTokens.length === 0) {
       scoreMap.set(node.id, {
         score: Number(node.confidence.toFixed(3)),
@@ -174,9 +206,14 @@ export function retrieveHybridMemories(
       });
       continue;
     }
-    const docTokens = tokenize(`${node.name} ${node.description} ${node.tags.join(' ')} ${node.projectKey ?? ''}`);
+    const aliasText = node.aliases.join(' ');
+    const docTokens = tokenize(`${node.name} ${aliasText} ${node.description} ${node.tags.join(' ')} ${node.entityType} ${node.projectKey ?? ''}`);
     const sim = cosineSimilarity(queryTokens, docTokens);
-    if (sim <= 0.05 && !scoreMap.has(node.id)) continue;
+    const aliasHit =
+      Boolean(normalizedQuery) &&
+      (node.name.toLowerCase().includes(normalizedQuery) ||
+        node.aliases.some((a) => normalizedQuery.includes(a.toLowerCase()) || a.toLowerCase().includes(normalizedQuery)));
+    if (sim <= 0.05 && !aliasHit && !scoreMap.has(node.id)) continue;
 
     const ageDays = Math.max(0, (Date.now() - new Date(node.updatedAt).getTime()) / (1000 * 60 * 60 * 24));
     const freshnessBoost = Math.max(0.75, 1 - ageDays / 365);
@@ -193,8 +230,12 @@ export function retrieveHybridMemories(
 
     const entry = scoreMap.get(node.id) ?? { score: 0, reasons: new Set<string>(), hop: 0 };
     if (sim > 0.05) {
-      entry.score += sim * 0.65 * statusWeight * freshnessBoost * node.confidence;
+      entry.score += sim * 0.62 * statusWeight * freshnessBoost * node.confidence;
       entry.reasons.add('semantic-similarity');
+    }
+    if (aliasHit) {
+      entry.score += 0.24 * node.confidence;
+      entry.reasons.add('alias-match');
     }
     if (options.projectKey && node.projectKey === options.projectKey) {
       entry.score += 0.18;
@@ -203,7 +244,8 @@ export function retrieveHybridMemories(
     scoreMap.set(node.id, entry);
   }
 
-  // Stage 3: Multi-hop graph traversal from top 4 matched seeds
+  // Stage 3: Access-scoped multi-hop graph traversal from top 4 matched seeds
+  // Restricted intermediate nodes can NEVER act as bridges to restricted subgraphs.
   if (maxHops > 0) {
     const seeds = [...scoreMap.entries()]
       .sort((a, b) => b[1].score - a[1].score)
@@ -211,11 +253,15 @@ export function retrieveHybridMemories(
       .map(([id, info]) => ({ id, score: info.score }));
 
     for (const seed of seeds) {
-      const neighborhood = graph.traverseNeighborhood(seed.id, maxHops, 16);
+      const neighborhood = graph.traverseNeighborhood(seed.id, maxHops, 18, {
+        includeOutdatedEdges: Boolean(options.includeOutdated),
+        asOf: options.asOf,
+        canTraverseNode: (n) =>
+          allowNode(n.memoryKind, n.privacy, n.isCurrent, n.projectKey, n.validFrom, n.validTo),
+      });
       for (const item of neighborhood) {
         if (item.hopDistance === 0) continue;
-        if (!allowNode(item.node.memoryKind, item.node.privacy, item.node.isCurrent, item.node.projectKey)) continue;
-        const hopBonus = (seed.score * (item.hopDistance === 1 ? 0.42 : 0.22)) * item.node.confidence;
+        const hopBonus = seed.score * (item.hopDistance === 1 ? 0.42 : 0.22) * item.node.confidence;
         const existing = scoreMap.get(item.node.id);
         if (!existing) {
           scoreMap.set(item.node.id, {
@@ -232,9 +278,10 @@ export function retrieveHybridMemories(
     }
   }
 
+  const nodeMap = graph.getNodesByIds([...scoreMap.keys()]);
   const hits: HybridRetrievalHit[] = [];
   for (const [id, info] of scoreMap.entries()) {
-    const node = graph.getNode(id);
+    const node = nodeMap.get(id);
     if (!node || info.score <= 0.04) continue;
     hits.push({
       node,
@@ -254,7 +301,8 @@ export function formatRetrievedMemoryForPrompt(hits: HybridRetrievalHit[]): stri
     const n = h.node;
     const hopTag = h.hopDistance > 0 ? `, ${h.hopDistance}-hop via ${h.connectedVia ?? 'LINK'}` : '';
     const src = n.sources[0] ?? 'local';
-    return `- [${n.memoryKind}/${n.status}${hopTag} | conf ${Math.round(n.confidence * 100)}% | src: ${src}] ${n.name}: ${n.description}`;
+    const scope = n.projectKey ? `, proj: ${n.projectKey}` : '';
+    return `- [${n.entityType}/${n.memoryKind}/${n.status}${hopTag}${scope} | conf ${Math.round(n.confidence * 100)}% | src: ${src}] ${n.name}: ${n.description}`;
   });
   return `Networked Memory Context (compact, permission-scoped):\n${lines.join('\n')}`;
 }

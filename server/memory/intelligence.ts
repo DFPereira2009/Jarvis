@@ -176,14 +176,14 @@ export function extractAndStoreMemory(
     limit: 120,
   });
 
-  // Check explicit "model/gpu/computer changed" temporal contradiction pattern
+  // Check structured temporal contradiction patterns (GPU, RAM, LLM model, language, printer IP)
   const gpuMatch = raw.match(/\b(rtx\s*\d{4}|rx\s*\d{4}|gtx\s*\d{4})\b/i);
   if (gpuMatch) {
     const mentionedGpu = gpuMatch[1].toUpperCase().replace(/\s+/g, ' ');
     const gpuNode = graph.listNodes({ entityType: 'device', includeOutdated: false }).find((n) =>
       /\b(rtx|rx|gtx)\b/i.test(n.name)
     );
-    if (gpuNode && !gpuNode.name.toUpperCase().includes(mentionedGpu)) {
+    if (gpuNode && !`${gpuNode.name} ${gpuNode.aliases.join(' ')}`.toUpperCase().includes(mentionedGpu)) {
       const candidate = graph.createNode({
         entityType: 'device',
         memoryKind: 'semantic',
@@ -213,8 +213,163 @@ export function extractAndStoreMemory(
     }
   }
 
+  const ramMatch = raw.match(/\b(\d{1,3})\s*gb\s*(?:de\s*)?ram\b/i);
+  if (ramMatch) {
+    const mentionedRam = Number(ramMatch[1]);
+    const pcNode = graph.getNode('node-pc') ?? graph.listNodes({ entityType: 'device', includeOutdated: false }).find((n) => /ram/i.test(n.description));
+    if (pcNode && mentionedRam >= 4 && mentionedRam <= 512) {
+      const existingRam = pcNode.properties.ramGb
+        ? Number(pcNode.properties.ramGb)
+        : Number((pcNode.description.match(/\b(\d{1,3})\s*gb\s*ram\b/i) ?? [])[1] ?? 0);
+      if (existingRam > 0 && existingRam !== mentionedRam) {
+        const candidate = graph.createNode({
+          entityType: 'fact',
+          memoryKind: 'semantic',
+          name: `RAM Update (${mentionedRam} GB)`,
+          description: raw,
+          projectKey: 'jarvis-core',
+          properties: { ramGb: mentionedRam },
+          status: explicit ? 'confirmed' : 'uncertain',
+          privacy: 'personal',
+          confidence,
+          sources: [input.sourceRef],
+          tags: ['ram', 'hardware', 'change'],
+          supersedesId: pcNode.id,
+        });
+        savedNodes.push(candidate);
+        const ctr = recordContradiction(
+          graph,
+          pcNode,
+          raw,
+          candidate.id,
+          `Detected differing workstation RAM (${existingRam} GB vs ${mentionedRam} GB).`
+        );
+        contradictions.push(ctr);
+        if (graph.createEdge({ sourceId: candidate.id, targetId: pcNode.id, type: 'CONTRADICTS', sourceRef: input.sourceRef })) {
+          linkedEdges += 1;
+        }
+        return { savedNodes, linkedEdges, contradictions, skippedReason: null };
+      }
+    }
+  }
+
+  const llmMatch = raw.match(/\b((?:qwen|llama|deepseek|mistral|gemma|phi)[a-z0-9._:-]*)\b/i);
+  if (llmMatch && (isDecision || explicit) && /\b(model|modelo|ollama|usar|use|escolhi|chose)\b/i.test(raw)) {
+    const mentionedModel = llmMatch[1].toLowerCase();
+    const ollamaNode = graph.findNodeByName('Ollama') ?? graph.getNode('node-ollama');
+    const existingModel = String(ollamaNode?.properties.activeModel ?? '').toLowerCase();
+    if (ollamaNode && existingModel && !existingModel.includes(mentionedModel) && !mentionedModel.includes(existingModel.split(':')[0])) {
+      const candidate = graph.createNode({
+        entityType: 'technology',
+        memoryKind: 'project',
+        name: `Model Choice (${llmMatch[1]})`,
+        description: raw,
+        projectKey: projectKey ?? 'jarvis-core',
+        properties: { activeModel: llmMatch[1] },
+        status: explicit ? 'confirmed' : 'uncertain',
+        privacy: 'project',
+        confidence,
+        sources: [input.sourceRef],
+        tags: ['ollama', 'model', 'change'],
+        supersedesId: ollamaNode.id,
+      });
+      savedNodes.push(candidate);
+      const ctr = recordContradiction(
+        graph,
+        ollamaNode,
+        raw,
+        candidate.id,
+        `Detected differing local LLM model preference (${existingModel} vs ${llmMatch[1]}).`
+      );
+      contradictions.push(ctr);
+      if (graph.createEdge({ sourceId: candidate.id, targetId: ollamaNode.id, type: 'CONTRADICTS', sourceRef: input.sourceRef })) {
+        linkedEdges += 1;
+      }
+      return { savedNodes, linkedEdges, contradictions, skippedReason: null };
+    }
+  }
+
+  const langMatch = raw.match(/\b(pt-pt|pt-br|en-gb|en-us|portugu[eê]s de portugal|portugu[eê]s do brasil|ingl[eê]s|english)\b/i);
+  if (langMatch && (isPref || explicit)) {
+    const normLang = /pt-br|brasil/i.test(langMatch[1])
+      ? 'pt-BR'
+      : /pt-pt|portugal/i.test(langMatch[1])
+        ? 'pt-PT'
+        : /en-us/i.test(langMatch[1])
+          ? 'en-US'
+          : 'en-GB';
+    const prefNode = graph.getNode('node-pref-voice');
+    const existingLang = String(prefNode?.properties.language ?? '');
+    if (prefNode && existingLang && existingLang.toLowerCase() !== normLang.toLowerCase()) {
+      const candidate = graph.createNode({
+        entityType: 'preference',
+        memoryKind: 'preference',
+        name: `Language Preference (${normLang})`,
+        description: raw,
+        projectKey: null,
+        properties: { language: normLang },
+        status: explicit ? 'confirmed' : 'uncertain',
+        privacy: 'personal',
+        confidence,
+        sources: [input.sourceRef],
+        tags: ['language', 'preference', 'change'],
+        supersedesId: prefNode.id,
+      });
+      savedNodes.push(candidate);
+      const ctr = recordContradiction(
+        graph,
+        prefNode,
+        raw,
+        candidate.id,
+        `Detected differing language preference (${existingLang} vs ${normLang}).`
+      );
+      contradictions.push(ctr);
+      if (graph.createEdge({ sourceId: candidate.id, targetId: prefNode.id, type: 'CONTRADICTS', sourceRef: input.sourceRef })) {
+        linkedEdges += 1;
+      }
+      return { savedNodes, linkedEdges, contradictions, skippedReason: null };
+    }
+  }
+
+  const ipMatch = raw.match(/\b((?:192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1]))\.\d{1,3}\.\d{1,3})\b/);
+  if (ipMatch && /(ender|creality|printer|impressora)/i.test(raw)) {
+    const mentionedIp = ipMatch[1];
+    const printerNode = graph.listNodes({ entityType: 'device', projectKey: 'ender-3-v3-ke', includeOutdated: false }).find((n) =>
+      Boolean(n.properties.host)
+    );
+    if (printerNode && String(printerNode.properties.host) !== mentionedIp) {
+      const candidate = graph.createNode({
+        entityType: 'device',
+        memoryKind: 'project',
+        name: `${printerNode.name} (${mentionedIp})`,
+        description: raw,
+        projectKey: 'ender-3-v3-ke',
+        properties: { host: mentionedIp },
+        status: explicit ? 'confirmed' : 'uncertain',
+        privacy: 'project',
+        confidence,
+        sources: [input.sourceRef],
+        tags: ['printer', 'ip', 'change'],
+        supersedesId: printerNode.id,
+      });
+      savedNodes.push(candidate);
+      const ctr = recordContradiction(
+        graph,
+        printerNode,
+        raw,
+        candidate.id,
+        `Detected differing printer LAN address (${String(printerNode.properties.host)} vs ${mentionedIp}).`
+      );
+      contradictions.push(ctr);
+      if (graph.createEdge({ sourceId: candidate.id, targetId: printerNode.id, type: 'CONTRADICTS', sourceRef: input.sourceRef })) {
+        linkedEdges += 1;
+      }
+      return { savedNodes, linkedEdges, contradictions, skippedReason: null };
+    }
+  }
+
   for (const existing of existingCandidates) {
-    const sim = computeTokenSimilarity(cleanTitle, `${existing.name} ${existing.description}`);
+    const sim = computeTokenSimilarity(cleanTitle, `${existing.name} ${existing.aliases.join(' ')} ${existing.description}`);
     if (sim >= 0.85 && existing.memoryKind === kind) {
       // Reinforce existing evidence instead of creating duplicate noise
       const now = new Date().toISOString();
@@ -309,6 +464,12 @@ export function resolveContradiction(
         isCurrent: false,
         validTo: now,
       });
+      // Close temporal validity on prior active CONTRADICTS edges
+      for (const edge of graph.listEdgesForNode(ctr.existingNodeId)) {
+        if (edge.type === 'CONTRADICTS' && edge.isCurrent && (edge.sourceId === ctr.proposedNodeId || edge.targetId === ctr.proposedNodeId)) {
+          graph.updateEdge(edge.id, { isCurrent: false, validTo: now });
+        }
+      }
       graph.updateNode(ctr.proposedNodeId, {
         status: 'confirmed',
         isCurrent: true,
@@ -327,6 +488,24 @@ export function resolveContradiction(
         isCurrent: false,
         validTo: now,
       });
+      for (const edge of graph.listEdgesForNode(ctr.proposedNodeId)) {
+        if (edge.type === 'CONTRADICTS' && edge.isCurrent) {
+          graph.updateEdge(edge.id, { isCurrent: false, validTo: now });
+        }
+      }
+    } else if (resolution === 'preserved-both' && ctr.proposedNodeId) {
+      for (const edge of graph.listEdgesForNode(ctr.proposedNodeId)) {
+        if (edge.type === 'CONTRADICTS' && edge.isCurrent) {
+          graph.updateEdge(edge.id, { isCurrent: false, validTo: now });
+        }
+      }
+      graph.createEdge({
+        sourceId: ctr.proposedNodeId,
+        targetId: ctr.existingNodeId,
+        type: 'RELATED_TO',
+        confidence: 0.72,
+        sourceRef: `contradiction:${ctr.id}:preserved-both`,
+      });
     }
     graph.memoryDb.db
       .prepare('UPDATE memory_contradictions SET status = ?, resolved_at = ? WHERE id = ?')
@@ -337,6 +516,60 @@ export function resolveContradiction(
     .prepare('SELECT * FROM memory_contradictions WHERE id = ?')
     .get(contradictionId);
   return updated ? rowToContradiction(updated) : null;
+}
+
+const PROTECTED_CORE_NODES = new Set([
+  'node-user',
+  'node-project-jarvis',
+  'node-project-android',
+  'node-project-printer',
+]);
+
+/**
+ * Handles natural-language "forget X" requests safely by matching non-core nodes
+ * and marking them outdated (preserving auditability) instead of wiping anchors.
+ */
+export function forgetMatchingMemory(
+  graph: KnowledgeGraphStore,
+  text: string
+): { forgottenNodes: GraphNode[]; skippedReason: string | null } {
+  const cleaned = text
+    .replace(/^(esquece|esquecer|apaga essa mem[oó]ria|forget this|forget about)\s*/i, '')
+    .replace(/[?!.]+$/g, '')
+    .trim();
+  if (cleaned.length < 3) {
+    return { forgottenNodes: [], skippedReason: 'Please specify which memory topic or node to forget.' };
+  }
+
+  const direct = graph.findNodeByName(cleaned);
+  if (direct && !PROTECTED_CORE_NODES.has(direct.id)) {
+    const now = new Date().toISOString();
+    const updated = graph.updateNode(direct.id, { status: 'outdated', isCurrent: false, validTo: now });
+    return { forgottenNodes: updated ? [updated] : [], skippedReason: null };
+  }
+
+  const candidates = graph.listNodes({ includeOutdated: false, limit: 250 });
+  const ranked = candidates
+    .filter((n) => !PROTECTED_CORE_NODES.has(n.id))
+    .map((node) => ({
+      node,
+      sim: computeTokenSimilarity(cleaned, `${node.name} ${node.aliases.join(' ')} ${node.description}`),
+    }))
+    .filter((r) => r.sim >= 0.65)
+    .sort((a, b) => b.sim - a.sim)
+    .slice(0, 3);
+
+  if (ranked.length === 0) {
+    return { forgottenNodes: [], skippedReason: `No matching active memory found for "${cleaned}".` };
+  }
+
+  const now = new Date().toISOString();
+  const forgottenNodes: GraphNode[] = [];
+  for (const r of ranked) {
+    const updated = graph.updateNode(r.node.id, { status: 'outdated', isCurrent: false, validTo: now });
+    if (updated) forgottenNodes.push(updated);
+  }
+  return { forgottenNodes, skippedReason: null };
 }
 
 /**

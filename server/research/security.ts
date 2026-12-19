@@ -1,3 +1,4 @@
+import dns from 'node:dns/promises';
 import net from 'node:net';
 import type { SourceQualityTier } from '../../src/shared/types';
 
@@ -20,10 +21,32 @@ function isPrivateOrReservedIPv4(ip: string): boolean {
   if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
   const [a, b] = parts;
   if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // Carrier-grade NAT
   if (a === 169 && b === 254) return true; // Link-local & cloud metadata
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
   if (a >= 224) return true; // Multicast / reserved
+  return false;
+}
+
+export function isPrivateOrReservedIp(ip: string): boolean {
+  const clean = ip.toLowerCase().replace(/^\[|\]$/g, '');
+  if (net.isIPv4(clean)) return isPrivateOrReservedIPv4(clean);
+  if (net.isIPv6(clean)) {
+    if (clean === '::' || clean === '::1') return true;
+    if (clean.startsWith('::ffff:')) {
+      const mapped = clean.slice('::ffff:'.length);
+      if (net.isIPv4(mapped)) return isPrivateOrReservedIPv4(mapped);
+      const hexParts = mapped.split(':');
+      if (hexParts.length === 2 && hexParts.every((p) => /^[0-9a-f]{1,4}$/.test(p))) {
+        const hi = parseInt(hexParts[0], 16);
+        const lo = parseInt(hexParts[1], 16);
+        const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+        return isPrivateOrReservedIPv4(ipv4);
+      }
+    }
+    if (clean.startsWith('fc') || clean.startsWith('fd') || clean.startsWith('fe80')) return true;
+  }
   return false;
 }
 
@@ -67,16 +90,46 @@ export function validatePublicHttpUrl(
     return { ok: false, error: 'Local, private, and metadata hosts are blocked for web research requests.' };
   }
 
-  if (net.isIPv4(host) && isPrivateOrReservedIPv4(host)) {
-    return { ok: false, error: 'Private and reserved IPv4 addresses are blocked for web research requests.' };
-  }
-  if (net.isIPv6(host)) {
-    if (host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80') || host === '::1') {
-      return { ok: false, error: 'Private IPv6 addresses are blocked for web research requests.' };
-    }
+  if ((net.isIPv4(host) || net.isIPv6(host)) && isPrivateOrReservedIp(host)) {
+    return { ok: false, error: 'Private and reserved IP addresses are blocked for web research requests.' };
   }
 
   return { ok: true, url: parsed };
+}
+
+/**
+ * Resolves a hostname and rejects addresses that point to private, loopback, or metadata ranges.
+ */
+export async function verifyHostnameResolvesPublic(
+  url: URL,
+  options: UrlValidationOptions = {}
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (options.allowLoopbackForTests && (host === '127.0.0.1' || host === 'localhost')) {
+    return { ok: true };
+  }
+  if (net.isIPv4(host) || net.isIPv6(host)) {
+    return isPrivateOrReservedIp(host)
+      ? { ok: false, error: 'Private and reserved IP addresses are blocked.' }
+      : { ok: true };
+  }
+  try {
+    const records = await dns.lookup(host, { all: true, verbatim: true });
+    if (records.length === 0) {
+      return { ok: false, error: 'Hostname did not resolve to any IP address.' };
+    }
+    for (const rec of records) {
+      if (isPrivateOrReservedIp(rec.address)) {
+        return {
+          ok: false,
+          error: `Blocked hostname "${host}" because it resolved to a private or reserved address.`,
+        };
+      }
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, error: `Unable to resolve hostname "${host}".` };
+  }
 }
 
 export function validateSearxngEndpoint(

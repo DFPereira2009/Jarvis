@@ -11,6 +11,7 @@ import {
   Search,
   ShieldCheck,
   Trash2,
+  Unlink,
 } from 'lucide-react';
 import type {
   ResearchDecision,
@@ -59,6 +60,8 @@ export function ResearchView() {
   const [query, setQuery] = useState('');
   const [projectKey, setProjectKey] = useState('');
   const [forceWeb, setForceWeb] = useState(false);
+  const [autoSaveFindings, setAutoSaveFindings] = useState(false);
+  const [unlinkMenuSourceId, setUnlinkMenuSourceId] = useState<string | null>(null);
   const [decision, setDecision] = useState<ResearchDecision | null>(null);
   const [running, setRunning] = useState(false);
   const [activeReport, setActiveReport] = useState<ResearchReport | null>(null);
@@ -145,6 +148,7 @@ export function ResearchView() {
           query: query.trim(),
           projectKey: projectKey.trim() || null,
           forceWeb,
+          autoSaveFindings,
           fetchPages: true,
           maxSources: 4,
         }),
@@ -230,6 +234,58 @@ export function ResearchView() {
     }
     if (fetchedSource?.id === sourceId) {
       setFetchedSource({ ...fetchedSource, savedToMemoryNodeId: String(data.id) });
+    }
+  };
+
+  const handleUnlinkSource = async (sourceId: string, deleteNode: boolean) => {
+    const resp = await fetch(`/api/research/sources/${encodeURIComponent(sourceId)}/unlink-memory`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deleteNode }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      setFeedback({ text: String(data?.error || 'Could not unlink source.'), tone: 'rose' });
+      return;
+    }
+    setUnlinkMenuSourceId(null);
+    setSources((prev) =>
+      prev.map((s) => (s.id === sourceId ? { ...s, savedToMemoryNodeId: null } : s))
+    );
+    if (activeReport) {
+      setActiveReport({
+        ...activeReport,
+        sources: activeReport.sources.map((s) =>
+          s.id === sourceId ? { ...s, savedToMemoryNodeId: null } : s
+        ),
+      });
+    }
+    if (fetchedSource?.id === sourceId) {
+      setFetchedSource({ ...fetchedSource, savedToMemoryNodeId: null });
+    }
+    setFeedback({
+      text: deleteNode
+        ? `Unlinked source and removed external node${data.deletedFindings ? ` (+${data.deletedFindings} finding(s))` : ''}.`
+        : 'Detached source from memory while keeping the graph node.',
+      tone: 'ok',
+    });
+  };
+
+  const handlePruneExpiredSources = async () => {
+    const resp = await fetch('/api/research/sources/prune', { method: 'POST' });
+    if (resp.ok) {
+      const data = (await resp.json()) as { pruned: number };
+      const srcRes = await fetch('/api/research/sources');
+      if (srcRes.ok) setSources((await srcRes.json()) as ResearchSourceRecord[]);
+      setFeedback({ text: `Pruned ${data.pruned} expired unsaved source(s).`, tone: 'ok' });
+    }
+  };
+
+  const handlePruneCache = async () => {
+    const resp = await fetch('/api/research/cache/prune', { method: 'POST' });
+    if (resp.ok) {
+      const data = (await resp.json()) as { pruned: number };
+      setFeedback({ text: `Cleared ${data.pruned} stale search cache entry/entries.`, tone: 'ok' });
     }
   };
 
@@ -356,15 +412,26 @@ export function ResearchView() {
             </button>
           </div>
           <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
-            <label className="flex items-center gap-2 text-slate-300">
-              <input
-                type="checkbox"
-                checked={forceWeb}
-                onChange={(e) => setForceWeb(e.target.checked)}
-                className="accent-sky-400"
-              />
-              Force external web search even if local knowledge may suffice
-            </label>
+            <div className="flex flex-wrap items-center gap-4">
+              <label className="flex items-center gap-2 text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={forceWeb}
+                  onChange={(e) => setForceWeb(e.target.checked)}
+                  className="accent-sky-400"
+                />
+                Force web search
+              </label>
+              <label className="flex items-center gap-2 text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={autoSaveFindings}
+                  onChange={(e) => setAutoSaveFindings(e.target.checked)}
+                  className="accent-emerald-400"
+                />
+                Auto-save verified findings
+              </label>
+            </div>
             {decision && (
               <div className="flex flex-wrap items-center gap-2 text-slate-300">
                 <span className="rounded-lg border border-sky-400/30 bg-sky-500/12 px-2 py-0.5 font-mono text-[11px] text-sky-200">
@@ -501,19 +568,55 @@ export function ResearchView() {
                     {activeReport.memoryContextUsed.map((m) => m.name).join(' · ')}
                   </div>
                 )}
+
+                {((activeReport.savedFindings?.length ?? 0) > 0 || (activeReport.linkedEntities?.length ?? 0) > 0) && (
+                  <div className="flex flex-wrap gap-x-4 gap-y-1 border-t border-sky-200/10 pt-3 text-xs text-emerald-200/90">
+                    {(activeReport.savedFindings?.length ?? 0) > 0 && (
+                      <span>
+                        <span className="font-semibold text-emerald-300">Saved findings: </span>
+                        {activeReport.savedFindings?.map((f) => f.name).join(' · ')}
+                      </span>
+                    )}
+                    {(activeReport.linkedEntities?.length ?? 0) > 0 && (
+                      <span>
+                        <span className="font-semibold text-sky-300">Linked entities: </span>
+                        {activeReport.linkedEntities?.join(' · ')}
+                      </span>
+                    )}
+                  </div>
+                )}
               </div>
             )}
           </GlassSurface>
 
           {/* Retrieved Source Cards */}
           <GlassSurface className="space-y-3 p-5">
-            <SectionHeader title="Retrieved Sources" meta={`${sources.length} stored locally`} />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <SectionHeader title="Retrieved Sources" meta={`${sources.length} stored locally`} />
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handlePruneExpiredSources()}
+                  className="rounded-lg border border-sky-200/15 px-2.5 py-1 text-[11px] text-slate-300 hover:border-sky-300/40"
+                >
+                  Prune expired
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handlePruneCache()}
+                  className="rounded-lg border border-sky-200/15 px-2.5 py-1 text-[11px] text-slate-300 hover:border-sky-300/40"
+                >
+                  Clear stale cache
+                </button>
+              </div>
+            </div>
             {sources.length === 0 ? (
               <p className="text-xs text-slate-400">No sources retrieved yet.</p>
             ) : (
               <div className="space-y-3">
                 {sources.slice(0, 12).map((src) => {
                   const safe = safeExternalUrl(src.url);
+                  const isExpired = Boolean(src.expiresAt && Date.parse(src.expiresAt) < Date.now());
                   return (
                     <article
                       key={src.id}
@@ -542,6 +645,11 @@ export function ResearchView() {
                             >
                               {src.qualityTier}
                             </span>
+                            {src.projectKey && (
+                              <span className="font-mono text-[10px] text-sky-300">
+                                #{src.projectKey}
+                              </span>
+                            )}
                           </div>
                           <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-slate-400">
                             <span>{src.domain}</span>
@@ -561,18 +669,60 @@ export function ResearchView() {
                             )}
                             <span>·</span>
                             <span>ret {src.retrievedAt.slice(0, 10)}</span>
+                            {src.expiresAt && (
+                              <>
+                                <span>·</span>
+                                <span className={isExpired ? 'text-amber-300' : 'text-slate-400'}>
+                                  {isExpired ? 'expired' : 'exp'} {src.expiresAt.slice(0, 10)}
+                                </span>
+                              </>
+                            )}
                           </div>
                         </div>
                         <div className="flex shrink-0 items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => void handleSaveSourceToMemory(src.id)}
-                            disabled={Boolean(src.savedToMemoryNodeId)}
-                            className="flex items-center gap-1 rounded-lg border border-sky-400/30 bg-sky-500/12 px-2.5 py-1 text-[11px] text-sky-200 transition-colors hover:bg-sky-500/20 disabled:opacity-60"
-                          >
-                            <BookmarkPlus className="h-3 w-3" />
-                            {src.savedToMemoryNodeId ? 'Saved' : 'Save to Memory'}
-                          </button>
+                          {!src.savedToMemoryNodeId ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleSaveSourceToMemory(src.id)}
+                              className="flex items-center gap-1 rounded-lg border border-sky-400/30 bg-sky-500/12 px-2.5 py-1 text-[11px] text-sky-200 transition-colors hover:bg-sky-500/20"
+                            >
+                              <BookmarkPlus className="h-3 w-3" />
+                              Save to Memory
+                            </button>
+                          ) : unlinkMenuSourceId === src.id ? (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => void handleUnlinkSource(src.id, false)}
+                                className="rounded-lg border border-amber-400/35 bg-amber-500/12 px-2 py-1 text-[10px] text-amber-200 hover:bg-amber-500/20"
+                              >
+                                Detach
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleUnlinkSource(src.id, true)}
+                                className="rounded-lg border border-rose-400/35 bg-rose-500/15 px-2 py-1 text-[10px] text-rose-200 hover:bg-rose-500/25"
+                              >
+                                + Delete Node
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setUnlinkMenuSourceId(null)}
+                                className="rounded-lg px-1.5 py-1 text-[10px] text-slate-400 hover:text-slate-200"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setUnlinkMenuSourceId(src.id)}
+                              className="flex items-center gap-1 rounded-lg border border-emerald-400/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] text-emerald-200 transition-colors hover:border-amber-400/40 hover:text-amber-200"
+                            >
+                              <Unlink className="h-3 w-3" />
+                              Unlink
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => void handleDeleteSource(src.id)}
@@ -743,6 +893,11 @@ export function ResearchView() {
                       {checkingProvider === p.id ? 'Checking…' : 'Check health'}
                     </button>
                   </div>
+                  {p.cooldownUntil && Date.parse(p.cooldownUntil) > Date.now() && (
+                    <p className="text-[10px] font-mono text-amber-300">
+                      Cooldown active until {new Date(p.cooldownUntil).toLocaleTimeString('pt-PT')}
+                    </p>
+                  )}
                   {p.lastError && <p className="text-[10px] text-amber-300">{p.lastError}</p>}
                 </div>
               ))}

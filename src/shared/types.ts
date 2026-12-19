@@ -540,7 +540,9 @@ export interface FilamentSpool {
 
 export type GraphEntityType =
   | 'user'
+  | 'person'
   | 'device'
+  | 'application'
   | 'project'
   | 'technology'
   | 'agent'
@@ -549,8 +551,11 @@ export type GraphEntityType =
   | 'procedure'
   | 'event'
   | 'task'
+  | 'document'
   | 'concept'
   | 'source'
+  | 'research_finding'
+  | 'location'
   | 'fact';
 
 export type GraphMemoryKind =
@@ -577,7 +582,10 @@ export type RelationshipType =
   | 'USES'
   | 'RUNS'
   | 'DEVELOPS'
+  | 'WORKS_ON'
+  | 'CREATED'
   | 'INTEGRATES'
+  | 'CONFIGURED_WITH'
   | 'PREFERS'
   | 'BELONGS_TO'
   | 'CAUSED'
@@ -587,6 +595,7 @@ export type RelationshipType =
   | 'SUPPORTS'
   | 'CONTRADICTS'
   | 'SUPERSEDES'
+  | 'REPLACED_BY'
   | 'RELATED_TO'
   | 'LEARNED_FROM';
 
@@ -595,6 +604,8 @@ export interface GraphNode {
   entityType: GraphEntityType;
   memoryKind: GraphMemoryKind;
   name: string;
+  canonicalKey?: string;
+  aliases: string[];
   description: string;
   projectKey: string | null;
   properties: Record<string, string | number | boolean | null>;
@@ -622,7 +633,17 @@ export interface GraphEdge {
   sourceRef: string | null;
   validFrom: string;
   validTo: string | null;
+  isCurrent: boolean;
   createdAt: string;
+  updatedAt: string;
+}
+
+export interface MemoryBackupInfo {
+  filename: string;
+  sizeBytes: number;
+  createdAt: string;
+  valid: boolean;
+  detail: string;
 }
 
 export interface MemoryContradiction {
@@ -707,6 +728,8 @@ export interface SearchProviderConfig {
   lastStatus: 'unknown' | 'healthy' | 'degraded' | 'unavailable';
   lastCheckAt: string | null;
   lastError: string | null;
+  cooldownUntil?: string | null;
+  lastRateLimitAt?: string | null;
 }
 
 export type SourceQualityTier = 'official' | 'academic' | 'reputable' | 'community' | 'unknown';
@@ -729,6 +752,9 @@ export interface ResearchSourceRecord {
   injectionFlags: string[];
   inaccessibleReason: string | null;
   savedToMemoryNodeId: string | null;
+  projectKey?: string | null;
+  freshnessDays?: number | null;
+  expiresAt?: string | null;
 }
 
 export interface ResearchReport {
@@ -745,6 +771,9 @@ export interface ResearchReport {
   contradictions: string[];
   sources: ResearchSourceRecord[];
   memoryContextUsed: Array<{ nodeId: string; name: string; reason: string }>;
+  savedFindings?: Array<{ nodeId: string; name: string; projectKey: string | null }>;
+  memoryContradictions?: string[];
+  linkedEntities?: string[];
   generatedBy: string;
   createdAt: string;
 }

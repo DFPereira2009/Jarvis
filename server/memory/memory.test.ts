@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
-import { MemoryDatabase } from './db';
+import { CURRENT_SCHEMA_VERSION, MemoryDatabase } from './db';
 import { KnowledgeGraphStore } from './graph';
 import {
   extractAndStoreMemory,
+  forgetMatchingMemory,
   resolveContradiction,
   runMemoryConsolidation,
 } from './intelligence';
@@ -263,5 +267,264 @@ test('findShortestPath, exportBundle, and importBundle preserve connected graph'
   } finally {
     memoryDb.close();
     db2.close();
+  }
+});
+
+test('Phase 2: entity alias resolution, merge alias preservation, and edge updates', () => {
+  const { memoryDb, graph } = createTestGraph();
+  try {
+    assert.equal(graph.getOverview().schemaVersion, CURRENT_SCHEMA_VERSION);
+    graph.addAlias('node-gpu', 'NVIDIA RTX 3060');
+    assert.equal(graph.findNodeByName('nvidia rtx 3060')?.id, 'node-gpu');
+
+    const dup = graph.createNode({
+      entityType: 'device',
+      memoryKind: 'semantic',
+      name: '3060 12GB Card',
+      description: 'Extra note about cooling',
+      projectKey: 'jarvis-core',
+      aliases: ['Ampere GPU'],
+    });
+    const merged = graph.mergeNodes('node-gpu', dup.id);
+    assert.ok(merged);
+    assert.equal(graph.findNodeByName('3060 12GB Card')?.id, 'node-gpu');
+    assert.equal(graph.findNodeByName('Ampere GPU')?.id, 'node-gpu');
+
+    const edge = graph.createEdge({
+      sourceId: 'node-project-jarvis',
+      targetId: 'node-gpu',
+      type: 'USES',
+      confidence: 0.7,
+    });
+    assert.ok(edge);
+    const updatedEdge = graph.updateEdge(edge.id, { type: 'CONFIGURED_WITH', confidence: 0.94, isCurrent: false });
+    assert.equal(updatedEdge?.type, 'CONFIGURED_WITH');
+    assert.equal(updatedEdge?.confidence, 0.94);
+    assert.equal(updatedEdge?.isCurrent, false);
+    assert.ok(updatedEdge?.validTo);
+  } finally {
+    memoryDb.close();
+  }
+});
+
+test('Phase 2: generalized RAM/LLM/language contradictions, forget helper, and lossless export/import', () => {
+  const { memoryDb, graph } = createTestGraph();
+  const { memoryDb: db2, graph: graph2 } = createTestGraph();
+  try {
+    graph.createNode({
+      id: 'node-pc',
+      entityType: 'device',
+      memoryKind: 'semantic',
+      name: 'Windows 11 Workstation',
+      description: '32 GB RAM workstation',
+      projectKey: 'jarvis-core',
+      properties: { ramGb: 32 },
+    });
+    graph.createNode({
+      id: 'node-ollama',
+      entityType: 'technology',
+      memoryKind: 'semantic',
+      name: 'Ollama Local Inference',
+      aliases: ['Ollama'],
+      description: 'Local LLM runtime',
+      projectKey: 'jarvis-core',
+      properties: { activeModel: 'qwen2.5:7b-instruct-q4_K_M' },
+    });
+    graph.createNode({
+      id: 'node-pref-voice',
+      entityType: 'preference',
+      memoryKind: 'preference',
+      name: 'Language & Voice (pt-PT)',
+      description: 'Prefers pt-PT',
+      properties: { language: 'pt-PT' },
+    });
+
+    const ramCtr = extractAndStoreMemory(graph, {
+      text: 'Remember I upgraded my PC to 64 GB RAM today',
+      sourceRef: 'chat:ram',
+      explicitUserRequest: true,
+    });
+    assert.equal(ramCtr.contradictions.length, 1);
+
+    const llmCtr = extractAndStoreMemory(graph, {
+      text: 'I chose deepseek-r1:8b as my Ollama model for this project',
+      sourceRef: 'chat:llm',
+      explicitUserRequest: true,
+    });
+    assert.equal(llmCtr.contradictions.length, 1);
+    const preserved = resolveContradiction(graph, llmCtr.contradictions[0].id, 'preserved-both');
+    assert.equal(preserved?.status, 'preserved-both');
+
+    const langCtr = extractAndStoreMemory(graph, {
+      text: 'Remember I prefer responses in en-GB now',
+      sourceRef: 'chat:lang',
+      explicitUserRequest: true,
+    });
+    assert.equal(langCtr.contradictions.length, 1);
+
+    const tempNote = graph.createNode({
+      entityType: 'fact',
+      memoryKind: 'working',
+      name: 'Temporary Wi-Fi Note',
+      description: 'Guest password changed for weekend',
+      aliases: ['wifi note'],
+    });
+    const forgot = forgetMatchingMemory(graph, 'forget wifi note');
+    assert.equal(forgot.forgottenNodes.length, 1);
+    assert.equal(graph.getNode(tempNote.id)?.isCurrent, false);
+
+    // Core project anchor must be protected from natural-language forget
+    const protectedForgot = forgetMatchingMemory(graph, 'forget Jarvis Core');
+    assert.equal(protectedForgot.forgottenNodes.some((n) => n.id === 'node-project-jarvis'), false);
+
+    const bundle = graph.exportBundle();
+    assert.equal(bundle.version, CURRENT_SCHEMA_VERSION);
+    const imported = graph2.importBundle(bundle);
+    assert.ok(imported.contradictionsAdded >= 1);
+    const importedTemp = graph2.getNode(tempNote.id);
+    assert.equal(importedTemp?.isCurrent, false);
+    assert.ok(importedTemp?.aliases.includes('wifi note'));
+  } finally {
+    memoryDb.close();
+    db2.close();
+  }
+});
+
+test('Phase 2: SQLite persistence across restart, backup verification, restore, and path-traversal guard', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-mem-test-'));
+  const dbFile = path.join(tmpDir, 'jarvis-memory.sqlite');
+  const backupDir = path.join(tmpDir, 'backups');
+  const backupName = 'snap-1-memory.sqlite';
+  const backupPath = path.join(backupDir, backupName);
+
+  try {
+    const db1 = new MemoryDatabase({ dbPath: dbFile });
+    const g1 = new KnowledgeGraphStore(db1);
+    const persisted = g1.createNode({
+      entityType: 'project',
+      memoryKind: 'project',
+      name: 'Nebula Camera Adapter',
+      aliases: ['Nebula Cam'],
+      description: 'Streams MJPEG over LAN port 8080',
+      projectKey: 'ender-3-v3-ke',
+    });
+    db1.backupTo(backupPath);
+    db1.close();
+
+    // Reopen fresh instance to prove real disk persistence
+    const db2 = new MemoryDatabase({ dbPath: dbFile });
+    const g2 = new KnowledgeGraphStore(db2);
+    assert.equal(g2.findNodeByName('Nebula Cam')?.id, persisted.id);
+    assert.equal(db2.listBackups(backupDir).length, 1);
+    assert.equal(db2.listBackups(backupDir)[0].valid, true);
+
+    // Reject path traversal filenames
+    assert.throws(() => db2.restoreFromBackup('../evil-memory.sqlite', backupDir));
+
+    // Delete node and restore from verified backup
+    g2.deleteNode(persisted.id);
+    assert.equal(g2.getNode(persisted.id), null);
+
+    const restored = db2.restoreFromBackup(backupName, backupDir);
+    assert.equal(restored.ok, true);
+    assert.ok(restored.safetyBackup);
+    assert.equal(g2.findNodeByName('Nebula Cam')?.id, persisted.id);
+    assert.equal(db2.checkIntegrity().ok, true);
+    assert.equal(db2.rebuildFtsIndex(), 1);
+    db2.close();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Phase 3: BFS blocks restricted intermediate bridges, bm25 + alias matching work, and asOf/strictProjectScope filter accurately', () => {
+  const { memoryDb, graph } = createTestGraph();
+  try {
+    const seed = graph.createNode({
+      entityType: 'project',
+      memoryKind: 'project',
+      name: 'Printer Bridge Seed',
+      description: 'Creality Klipper telemetry integration',
+      projectKey: 'ender-3-v3-ke',
+      privacy: 'project',
+    });
+    const restrictedBridge = graph.createNode({
+      entityType: 'fact',
+      memoryKind: 'semantic',
+      name: 'Private Credential Vault',
+      description: 'Restricted bridge node',
+      privacy: 'sensitive',
+    });
+    const hiddenLeaf = graph.createNode({
+      entityType: 'technology',
+      memoryKind: 'project',
+      name: 'Orca Output Artifact',
+      description: 'Should not be reachable across a restricted hop',
+      projectKey: 'ender-3-v3-ke',
+      privacy: 'project',
+    });
+    graph.createEdge({ sourceId: seed.id, targetId: restrictedBridge.id, type: 'RELATED_TO' });
+    graph.createEdge({ sourceId: restrictedBridge.id, targetId: hiddenLeaf.id, type: 'RELATED_TO' });
+
+    const researchHits = retrieveHybridMemories(graph, {
+      query: 'Printer Bridge Seed',
+      agentId: 'agent-research',
+      maxHops: 2,
+      limit: 10,
+    });
+    assert.ok(researchHits.some((h) => h.node.id === seed.id && h.reasons.includes('fts-bm25')));
+    assert.equal(researchHits.some((h) => h.node.id === restrictedBridge.id), false);
+    assert.equal(researchHits.some((h) => h.node.id === hiddenLeaf.id), false);
+
+    // Alias hit boosts retrieval
+    graph.addAlias('node-gpu', 'Ampere Compute Card');
+    const aliasHits = retrieveHybridMemories(graph, {
+      query: 'Ampere Compute Card',
+      agentId: 'agent-main',
+      limit: 5,
+    });
+    assert.ok(aliasHits.some((h) => h.node.id === 'node-gpu' && h.reasons.includes('alias-match')));
+
+    // strictProjectScope excludes null-project node-user
+    const strictHits = retrieveHybridMemories(graph, {
+      query: '',
+      agentId: 'agent-main',
+      projectKey: 'ender-3-v3-ke',
+      strictProjectScope: true,
+      limit: 20,
+    });
+    assert.equal(strictHits.some((h) => h.node.id === 'node-user'), false);
+    assert.ok(strictHits.some((h) => h.node.id === seed.id));
+
+    // Temporal asOf retrieves a node that was active yesterday even after being marked outdated today
+    const past = '2025-01-01T00:00:00.000Z';
+    const closed = '2025-06-01T00:00:00.000Z';
+    const oldNode = graph.createNode({
+      entityType: 'technology',
+      memoryKind: 'project',
+      name: 'Legacy Firmware v1',
+      description: 'Historic firmware snapshot',
+      projectKey: 'ender-3-v3-ke',
+      privacy: 'project',
+      validFrom: past,
+      validTo: closed,
+      isCurrent: false,
+      status: 'outdated',
+    });
+    const asOfHits = retrieveHybridMemories(graph, {
+      query: 'Legacy Firmware',
+      agentId: 'agent-main',
+      asOf: '2025-03-01T00:00:00.000Z',
+      limit: 10,
+    });
+    assert.ok(asOfHits.some((h) => h.node.id === oldNode.id));
+    const currentHits = retrieveHybridMemories(graph, {
+      query: 'Legacy Firmware',
+      agentId: 'agent-main',
+      limit: 10,
+    });
+    assert.equal(currentHits.some((h) => h.node.id === oldNode.id), false);
+  } finally {
+    memoryDb.close();
   }
 });
