@@ -60,6 +60,8 @@ jobs:
           CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
         run: |
+          if (-not $env:CSC_LINK) { Remove-Item env:CSC_LINK -ErrorAction SilentlyContinue }
+          if (-not $env:CSC_KEY_PASSWORD) { Remove-Item env:CSC_KEY_PASSWORD -ErrorAction SilentlyContinue }
           $target = "${{ github.event.inputs.target }}"
           if ($target -eq "nsis") {
             node scripts/build-electron.mjs --skip-root-install --skip-build --skip-electron-install --nsis
@@ -84,7 +86,7 @@ jobs:
           }
           $status = if ($allSigned -and $exes.Count -gt 0) { "signed" } else { "unsigned" }
           Write-Host "Overall release signature status: $status"
-          "signed_status=$status" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "signed_status=$status"
 
       - name: Run Windows release smoke test suite
         shell: pwsh
@@ -95,6 +97,7 @@ jobs:
         shell: pwsh
         run: |
           $signedStatus = "${{ steps.sign_audit.outputs.signed_status }}"
+          if (-not $signedStatus) { $signedStatus = "unsigned" }
           if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
             node scripts/prepare-release-notes.mjs --tag "${{ github.ref_name }}" --signed-status "$signedStatus"
           } else {

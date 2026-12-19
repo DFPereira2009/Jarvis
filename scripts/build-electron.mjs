@@ -326,6 +326,14 @@ function main() {
     );
   }
 
+  // Prevent electron-builder from treating empty string secrets as invalid certificate paths
+  if (!process.env.CSC_LINK || !process.env.CSC_LINK.trim()) {
+    delete process.env.CSC_LINK;
+  }
+  if (!process.env.CSC_KEY_PASSWORD || !process.env.CSC_KEY_PASSWORD.trim()) {
+    delete process.env.CSC_KEY_PASSWORD;
+  }
+
   const rootPkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf-8'));
 
   console.log('================================================');
