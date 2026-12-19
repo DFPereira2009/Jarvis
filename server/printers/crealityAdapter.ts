@@ -1,6 +1,8 @@
 import WebSocket from 'ws';
 import type {
   PrinterCapabilities,
+  PrinterCapabilityDescriptor,
+  PrinterDeviceLogEntry,
   PrinterProfile,
   PrinterRuntimeSnapshot,
   PrinterTelemetry,
@@ -11,12 +13,14 @@ import {
   normalizeCrealityTelemetry,
   parseCrealityInfo,
   type PrinterAdapter,
+  type PrinterCommandExecutionResult,
+  type PrinterIdentifyInfo,
+  type PrinterTestResult,
 } from './adapter';
 import {
   authorizePrinterCommand,
   validatePrinterHost,
   validatePrinterPort,
-  type CommandAuthResult,
 } from './security';
 
 export interface CrealityAdapterOptions {
@@ -52,11 +56,13 @@ const CREALITY_PHASE1_CAPABILITIES: PrinterCapabilities = {
 export class CrealityStockAdapter implements PrinterAdapter {
   public readonly profile: PrinterProfile;
   public readonly capabilities: PrinterCapabilities;
+  public readonly capabilityDetails: PrinterCapabilityDescriptor;
   public readonly readOnlyPhase: boolean;
 
   private readonly options: Required<CrealityAdapterOptions>;
   private telemetry: PrinterTelemetry = createEmptyTelemetry();
   private listeners = new Set<(snapshot: PrinterRuntimeSnapshot) => void>();
+  private logs: PrinterDeviceLogEntry[] = [];
   private socket: WebSocket | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
@@ -81,17 +87,69 @@ export class CrealityStockAdapter implements PrinterAdapter {
       ...CREALITY_PHASE1_CAPABILITIES,
       cameraStream: Boolean(profile.cameraEnabled),
     };
+    this.capabilityDetails = {
+      statusMonitoring: 'supported',
+      temperatureMonitoring: 'supported',
+      printProgress: 'supported',
+      fileManagement: 'unsupported',
+      printControl: 'unsupported',
+      motionControl: 'unsupported',
+      heaterControl: 'unsupported',
+      fanControl: 'unsupported',
+      cameraSupport: profile.cameraEnabled ? 'supported' : 'unavailable',
+      firmwareInfo: 'supported',
+    };
+    if (profile.manufacturer || profile.model) {
+      this.telemetry.manufacturer = profile.manufacturer ?? null;
+      this.telemetry.model = profile.model ?? null;
+    }
+  }
+
+  private pushLog(level: PrinterDeviceLogEntry['level'], message: string): void {
+    this.logs.unshift({ ts: new Date().toISOString(), level, message });
+    if (this.logs.length > 40) this.logs.length = 40;
+  }
+
+  public getLogs(): PrinterDeviceLogEntry[] {
+    return this.logs.slice();
   }
 
   public getSnapshot(): PrinterRuntimeSnapshot {
     return {
       profile: { ...this.profile },
       capabilities: { ...this.capabilities },
+      capabilityDetails: { ...this.capabilityDetails },
+      protocolStatus: 'implemented',
       readOnlyPhase: this.readOnlyPhase,
       telemetry: {
         ...this.telemetry,
         samples: this.telemetry.samples.slice(),
       },
+      logs: this.logs.slice(0, 15),
+    };
+  }
+
+  public async identify(): Promise<PrinterIdentifyInfo> {
+    await this.probeHttpInfo();
+    return {
+      protocol: 'creality-stock',
+      manufacturer: this.telemetry.manufacturer ?? 'Creality',
+      model: this.telemetry.model ?? this.profile.model ?? null,
+      firmwareVersion: this.telemetry.firmwareVersion ?? null,
+    };
+  }
+
+  public async testConnection(): Promise<PrinterTestResult> {
+    const started = Date.now();
+    const check = this.validateTarget();
+    if (!check.ok) {
+      return { ok: false, latencyMs: Date.now() - started, error: check.error };
+    }
+    const info = await this.identify();
+    return {
+      ok: true,
+      latencyMs: Date.now() - started,
+      info,
     };
   }
 
@@ -369,12 +427,14 @@ export class CrealityStockAdapter implements PrinterAdapter {
   public async executeCommand(
     command: PrinterWriteCommand,
     options: { confirmed?: boolean; emergencyStop?: boolean }
-  ): Promise<CommandAuthResult> {
-    return authorizePrinterCommand(command, {
+  ): Promise<PrinterCommandExecutionResult> {
+    const auth = authorizePrinterCommand(command, {
       readOnlyPhase: this.readOnlyPhase,
       confirmed: options.confirmed,
       emergencyStop: options.emergencyStop,
     });
+    this.pushLog(auth.allowed ? 'info' : 'warn', `${command.type}: ${auth.reason}`);
+    return auth;
   }
 
   public dispose(): void {

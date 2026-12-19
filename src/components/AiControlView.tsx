@@ -1,13 +1,15 @@
 import React, { useRef, useState } from 'react';
 import { Eye, HardDrive, RefreshCw, UploadCloud } from 'lucide-react';
+import type { ClientConfigSnapshot } from '../shared/configTypes';
 import type { OpenJarvisState } from '../shared/types';
 
 interface AiControlViewProps {
   state: OpenJarvisState;
+  configSnapshot?: ClientConfigSnapshot | null;
   onRefresh: () => Promise<void>;
 }
 
-export function AiControlView({ state, onRefresh }: AiControlViewProps) {
+export function AiControlView({ state, configSnapshot, onRefresh }: AiControlViewProps) {
   const [ollamaUrl, setOllamaUrl] = useState(state.routingConfig.ollamaUrl);
   const [probeStatus, setProbeStatus] = useState<{
     reachable: boolean;
@@ -105,9 +107,13 @@ export function AiControlView({ state, onRefresh }: AiControlViewProps) {
   };
 
   const hw = state.routingConfig.hardwareProfile;
+  const hwReport = configSnapshot?.hardware;
+  const swReport = configSnapshot?.software;
   const allocatedVram = state.models
     .filter((m) => m.provider === 'ollama' && m.loaded)
     .reduce((sum, m) => sum + m.vramRequiredGb, 0);
+  const hasVramBudget = hw.vramGb > 0;
+  const vramBarPct = hasVramBudget ? Math.min(100, (allocatedVram / hw.vramGb) * 100) : 0;
 
   return (
     <div className="space-y-6">
@@ -116,8 +122,15 @@ export function AiControlView({ state, onRefresh }: AiControlViewProps) {
           AI Control Center
         </h1>
         <p className="mt-1 text-sm text-slate-400">
-          Local-first orchestration for {hw.os} · {hw.gpu} ({hw.vramGb} GB VRAM) · {hw.ramGb} GB RAM · {hw.cpu}
+          Hardware-aware orchestration for {hw.os} · {hw.gpu} ({hasVramBudget ? `${hw.vramGb} GB VRAM` : 'System RAM / CPU'}) · {hw.ramGb} GB RAM · {hw.cpu}
         </p>
+        {hwReport && (
+          <p className="mt-1 text-xs text-sky-300/90">
+            Recommendation ({hwReport.aiRecommendation.tier} tier ·{' '}
+            {hwReport.aiRecommendation.preferredBackend.toUpperCase()}):{' '}
+            {hwReport.aiRecommendation.summary}
+          </p>
+        )}
       </div>
 
       {/* Ollama Probe + Routing Policies */}
@@ -147,31 +160,31 @@ export function AiControlView({ state, onRefresh }: AiControlViewProps) {
               Probe Local Ollama
             </button>
           </div>
-          {probeStatus && (
+          {(probeStatus || swReport) && (
             <div
               className={`rounded-lg border px-3.5 py-2.5 text-xs ${
-                probeStatus.reachable
+                (probeStatus ? probeStatus.reachable : swReport?.ollama.serviceRunning)
                   ? 'border-emerald-500/40 bg-emerald-950/20 text-emerald-200'
                   : 'border-amber-500/40 bg-amber-950/20 text-amber-200'
               }`}
             >
-              {probeStatus.message}
+              {probeStatus ? probeStatus.message : swReport?.ollama.guidance}
             </div>
           )}
 
           <div className="border-t border-slate-800/70 pt-3">
             <div className="flex items-center justify-between text-xs text-slate-400">
-              <span>VRAM Allocation Budget ({hw.gpu})</span>
+              <span>VRAM Budget ({hw.gpu})</span>
               <span className="font-mono text-slate-200 tabular-nums">
-                {allocatedVram.toFixed(1)} / {hw.vramGb} GB
+                {hasVramBudget ? `${allocatedVram.toFixed(1)} / ${hw.vramGb} GB` : `CPU / ${hw.ramGb} GB RAM`}
               </span>
             </div>
             <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-800">
               <div
                 className={`h-full transition-all ${
-                  allocatedVram > hw.vramGb ? 'bg-rose-500' : 'bg-cyan-400'
+                  hasVramBudget && allocatedVram > hw.vramGb ? 'bg-rose-500' : 'bg-cyan-400'
                 }`}
-                style={{ width: `${Math.min(100, (allocatedVram / hw.vramGb) * 100)}%` }}
+                style={{ width: `${vramBarPct}%` }}
               />
             </div>
           </div>
@@ -184,17 +197,17 @@ export function AiControlView({ state, onRefresh }: AiControlViewProps) {
           {[
             {
               key: 'preferLocal',
-              label: '1. Prefer local Ollama models whenever practical',
+              label: '1. Prefer local Ollama models whenever available',
               checked: state.routingConfig.preferLocal,
             },
             {
               key: 'hardwareAwareRouting',
-              label: '2. Fit models strictly to RTX 3060 12 GB VRAM / 32 GB RAM',
+              label: '2. Fit local models strictly to detected GPU VRAM & system RAM',
               checked: state.routingConfig.hardwareAwareRouting,
             },
             {
               key: 'cloudEnabled',
-              label: '3. Allow optional cloud provider adapter (Gemini Helium)',
+              label: '3. Allow optional cloud fallback provider when configured',
               checked: state.routingConfig.cloudEnabled,
             },
             {
@@ -239,14 +252,15 @@ export function AiControlView({ state, onRefresh }: AiControlViewProps) {
                 <th className="px-4 py-3 font-medium">Provider</th>
                 <th className="px-4 py-3 font-medium text-right">VRAM</th>
                 <th className="px-4 py-3 font-medium text-right">Context</th>
-                <th className="px-4 py-3 font-medium">Fit (12 GB)</th>
+                <th className="px-4 py-3 font-medium">Hardware Fit</th>
                 <th className="px-4 py-3 font-medium">Strengths</th>
                 <th className="px-5 py-3 font-medium text-right">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/60">
               {state.models.map((m) => {
-                const fits = m.provider === 'cloud' || m.vramRequiredGb <= hw.vramGb;
+                const fitsVram = hw.vramGb > 0 ? m.vramRequiredGb <= hw.vramGb : m.ramRequiredGb <= hw.ramGb * 0.65;
+                const fits = m.provider === 'cloud' || fitsVram;
                 return (
                   <tr key={m.id} className="hover:bg-slate-900/40">
                     <td className="px-5 py-3">
@@ -261,7 +275,13 @@ export function AiControlView({ state, onRefresh }: AiControlViewProps) {
                       {(m.contextLength / 1024).toFixed(0)}k
                     </td>
                     <td className={`px-4 py-3 font-medium ${fits ? 'text-emerald-300' : 'text-rose-400'}`}>
-                      {m.provider === 'cloud' ? 'Cloud' : fits ? 'Optimal' : 'Exceeds VRAM'}
+                      {m.provider === 'cloud'
+                        ? 'Cloud'
+                        : fits
+                          ? hw.vramGb > 0
+                            ? 'Optimal'
+                            : 'CPU RAM Fit'
+                          : 'Exceeds Budget'}
                     </td>
                     <td className="px-4 py-3 text-slate-400">{m.strengths.join(', ')}</td>
                     <td className="px-5 py-3 text-right">

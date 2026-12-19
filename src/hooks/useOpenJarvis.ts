@@ -1,14 +1,41 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { ClientConfigSnapshot, PrinterProtocolInfo } from '../shared/configTypes';
 import type { OpenJarvisState, PrinterRuntimeSnapshot, SystemMetrics } from '../shared/types';
 
 export function useOpenJarvis() {
   const [state, setState] = useState<OpenJarvisState | null>(null);
+  const [configSnapshot, setConfigSnapshot] = useState<ClientConfigSnapshot | null>(null);
+  const [printerProtocols, setPrinterProtocols] = useState<PrinterProtocolInfo[]>([]);
   const [metrics, setMetrics] = useState<SystemMetrics | null>(null);
   const [printers, setPrinters] = useState<PrinterRuntimeSnapshot[]>([]);
   const [wsConnected, setWsConnected] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
+
+  const fetchConfig = useCallback(async () => {
+    try {
+      const resp = await fetch('/api/config');
+      if (resp.ok) {
+        const data = (await resp.json()) as ClientConfigSnapshot;
+        setConfigSnapshot(data);
+      }
+    } catch {
+      // Non-fatal config fetch error
+    }
+  }, []);
+
+  const fetchProtocols = useCallback(async () => {
+    try {
+      const resp = await fetch('/api/printers/protocols');
+      if (resp.ok) {
+        const data = (await resp.json()) as { protocols?: PrinterProtocolInfo[] };
+        if (Array.isArray(data.protocols)) setPrinterProtocols(data.protocols);
+      }
+    } catch {
+      // Non-fatal protocol metadata fetch error
+    }
+  }, []);
 
   const fetchState = useCallback(async () => {
     try {
@@ -17,10 +44,11 @@ export function useOpenJarvis() {
       const data = (await resp.json()) as OpenJarvisState;
       setState(data);
       setError(null);
+      void fetchConfig();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to reach Jarvis backend.');
     }
-  }, []);
+  }, [fetchConfig]);
 
   const fetchMetrics = useCallback(async () => {
     try {
@@ -36,12 +64,13 @@ export function useOpenJarvis() {
 
   useEffect(() => {
     void fetchState();
+    void fetchProtocols();
     void fetchMetrics();
     const timer = window.setInterval(() => {
       void fetchMetrics();
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [fetchState, fetchMetrics]);
+  }, [fetchState, fetchProtocols, fetchMetrics]);
 
   useEffect(() => {
     let closed = false;
@@ -160,6 +189,10 @@ export function useOpenJarvis() {
   return {
     state,
     setState,
+    configSnapshot,
+    setConfigSnapshot,
+    refreshConfig: fetchConfig,
+    printerProtocols,
     metrics,
     printers,
     setPrinters,

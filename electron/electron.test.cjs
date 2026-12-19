@@ -29,7 +29,9 @@ const {
   BackendManager,
   resolveProductionPaths,
   assertProductionResources,
+  resolveDesktopStorage,
 } = require('./backend-manager.cjs');
+const crypto = require('node:crypto');
 
 const ELECTRON_DIR = __dirname;
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -212,6 +214,7 @@ test('ipc-handlers: rejects untrusted sender frames and validates notification/w
     }),
     getStartupSnapshot: () => ({ status: 'ready', detail: 'ok', error: null, url: 'http://127.0.0.1:4100', port: 4100, logs: [] }),
     getDataDir: () => path.join(os.tmpdir(), 'jarvis-test-data'),
+    getInstallMode: () => 'portable',
     isDevMode: () => false,
     retryStartup: async () => ({ ok: true }),
     restartBackend: async () => ({ ok: true }),
@@ -231,6 +234,7 @@ test('ipc-handlers: rejects untrusted sender frames and validates notification/w
   const trustedEvent = { senderFrame: { url: 'http://127.0.0.1:4100/' } };
   const appInfo = await handlers['jarvis:get-app-info'](trustedEvent);
   assert.equal(appInfo.name, 'Jarvis');
+  assert.equal(appInfo.installMode, 'portable');
 
   const winRes = await handlers['jarvis:window-control'](trustedEvent, 'maximize');
   assert.equal(winRes.ok, true);
@@ -379,8 +383,12 @@ test('packaging: electron-builder.yml, main.cjs, and loading/error HTML enforce 
   for (const required of [
     'productName: Jarvis',
     'appId: com.jarvis.desktop',
+    'requestedExecutionLevel: asInvoker',
+    'deleteAppDataOnUninstall: false',
     'createDesktopShortcut: true',
     'createStartMenuShortcut: true',
+    'artifactName: ${productName}-Setup-${arch}.${ext}',
+    'artifactName: ${productName}-Portable-${arch}.${ext}',
     '- main.cjs',
     '- preload.cjs',
     '- backend-manager.cjs',
@@ -390,9 +398,15 @@ test('packaging: electron-builder.yml, main.cjs, and loading/error HTML enforce 
     '- loading.html',
     '- error.html',
     'nsis',
+    'portable',
   ]) {
     assert.equal(yml.includes(required), true, `electron-builder.yml missing "${required}"`);
   }
+
+  // Ensure developer .env or data folders are never bundled as installer resources
+  assert.equal(yml.includes('../data'), false);
+  assert.equal(yml.includes('.env'), false);
+  assert.equal(yml.includes('../config'), false);
 
   for (const required of [
     'contextIsolation: true',
@@ -402,6 +416,7 @@ test('packaging: electron-builder.yml, main.cjs, and loading/error HTML enforce 
     'setAppUserModelId',
     'loading.html',
     'error.html',
+    'resolveDesktopStorage',
   ]) {
     assert.equal(mainCode.includes(required), true, `electron/main.cjs missing "${required}"`);
   }
@@ -409,4 +424,111 @@ test('packaging: electron-builder.yml, main.cjs, and loading/error HTML enforce 
   assert.match(loadingHtml, /Content-Security-Policy/);
   assert.match(errorHtml, /Content-Security-Policy/);
   assert.equal(fs.existsSync(path.join(ELECTRON_DIR, 'assets', 'icon.ico')), true);
+});
+
+test('portable-storage: resolves Jarvis-Data next to portable executable with read-only fallback', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-portable-storage-'));
+  const portableDir = path.join(tmpDir, 'usb-drive');
+  const userDataDir = path.join(tmpDir, 'appdata', 'Jarvis');
+  fs.mkdirSync(portableDir, { recursive: true });
+  fs.mkdirSync(userDataDir, { recursive: true });
+
+  try {
+    const writablePortable = resolveDesktopStorage({
+      isPackaged: true,
+      portableExecutableDir: portableDir,
+      userDataDir,
+    });
+    assert.equal(writablePortable.installMode, 'portable');
+    assert.equal(writablePortable.portableFallback, false);
+    assert.equal(writablePortable.dataDir, path.join(portableDir, 'Jarvis-Data'));
+    assert.equal(
+      writablePortable.windowStatePath,
+      path.join(portableDir, 'Jarvis-Data', 'window-state.json')
+    );
+
+    const readOnlyPortable = resolveDesktopStorage({
+      isPackaged: true,
+      portableExecutableDir: portableDir,
+      userDataDir,
+      canWriteDir: () => false,
+    });
+    assert.equal(readOnlyPortable.installMode, 'portable');
+    assert.equal(readOnlyPortable.portableFallback, true);
+    assert.equal(readOnlyPortable.dataDir, path.join(userDataDir, 'data'));
+    assert.equal(readOnlyPortable.windowStatePath, path.join(userDataDir, 'window-state.json'));
+
+    const standardInstalled = resolveDesktopStorage({
+      isPackaged: true,
+      userDataDir,
+    });
+    assert.equal(standardInstalled.installMode, 'installed');
+    assert.equal(standardInstalled.portableFallback, false);
+    assert.equal(standardInstalled.dataDir, path.join(userDataDir, 'data'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('release: prepare-release-notes validates version parity, extracts CHANGELOG, and verifies SHA256SUMS', async () => {
+  const mod = await import(pathToFileURL(path.join(ROOT_DIR, 'scripts', 'prepare-release-notes.mjs')).href);
+  const rootPkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf-8'));
+  const electronPkg = JSON.parse(fs.readFileSync(path.join(ELECTRON_DIR, 'package.json'), 'utf-8'));
+  const changelog = fs.readFileSync(path.join(ROOT_DIR, 'CHANGELOG.md'), 'utf-8');
+
+  assert.equal(
+    mod.assertReleaseVersionsMatch({
+      rootVersion: rootPkg.version,
+      electronVersion: electronPkg.version,
+      tagOrVersion: `v${rootPkg.version}`,
+    }),
+    rootPkg.version
+  );
+
+  assert.throws(
+    () =>
+      mod.assertReleaseVersionsMatch({
+        rootVersion: '1.0.0',
+        electronVersion: '1.0.0',
+        tagOrVersion: 'v9.9.9',
+      }),
+    /does not match/
+  );
+
+  const section = mod.parseChangelogSection(changelog, rootPkg.version);
+  assert.match(section.body, /Jarvis-Setup-x64\.exe/);
+
+  const tmpReleaseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-release-sums-'));
+  try {
+    const setupBuf = Buffer.from('dummy-nsis-binary');
+    const portableBuf = Buffer.from('dummy-portable-binary');
+    fs.writeFileSync(path.join(tmpReleaseDir, 'Jarvis-Setup-x64.exe'), setupBuf);
+    fs.writeFileSync(path.join(tmpReleaseDir, 'Jarvis-Portable-x64.exe'), portableBuf);
+
+    const setupHash = crypto.createHash('sha256').update(setupBuf).digest('hex');
+    const portableHash = crypto.createHash('sha256').update(portableBuf).digest('hex');
+    fs.writeFileSync(
+      path.join(tmpReleaseDir, 'SHA256SUMS.txt'),
+      `${setupHash}  Jarvis-Setup-x64.exe\n${portableHash}  Jarvis-Portable-x64.exe\n`,
+      'utf-8'
+    );
+
+    const verified = mod.verifySha256Sums(tmpReleaseDir);
+    assert.equal(verified.entries.length, 2);
+
+    const notes = mod.buildReleaseNotes({
+      version: rootPkg.version,
+      changelogBody: section.body,
+      checksumsRaw: verified.raw,
+    });
+    assert.match(notes, /Jarvis-Setup-x64\.exe/);
+    assert.match(notes, /Jarvis-Portable-x64\.exe/);
+    assert.match(notes, new RegExp(setupHash));
+
+    // Tampered binary fails checksum verification
+    fs.writeFileSync(path.join(tmpReleaseDir, 'Jarvis-Setup-x64.exe'), Buffer.from('tampered'));
+    assert.throws(() => mod.verifySha256Sums(tmpReleaseDir), /SHA-256 mismatch/);
+  } finally {
+    fs.rmSync(tmpReleaseDir, { recursive: true, force: true });
+  }
 });

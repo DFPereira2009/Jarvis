@@ -1,0 +1,259 @@
+import {
+  ALLOWED_LANGUAGES,
+  CONFIG_SCHEMA_VERSION,
+  isPlainObject,
+  sanitizePort,
+  sanitizeUrl,
+  type DeviceSpecificConfig,
+  type JarvisConfig,
+  type SupportedLanguage,
+} from './config-schema';
+import { getApplicationDefaults } from './defaults';
+
+export interface ConfigMigrationResult {
+  config: JarvisConfig;
+  migratedFrom: number;
+  migrated: boolean;
+  warnings: string[];
+}
+
+function asString(value: unknown, fallback: string): string {
+  return typeof value === 'string' && value.trim() ? value.trim() : fallback;
+}
+
+function asBool(value: unknown, fallback: boolean): boolean {
+  return typeof value === 'boolean' ? value : fallback;
+}
+
+function asNumber(value: unknown, fallback: number, min: number, max: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function normalizeLanguage(value: unknown, fallback: SupportedLanguage): SupportedLanguage {
+  if (typeof value === 'string' && ALLOWED_LANGUAGES.includes(value as SupportedLanguage)) {
+    return value as SupportedLanguage;
+  }
+  return fallback;
+}
+
+export function migrateConfig(raw: unknown): ConfigMigrationResult {
+  const base = getApplicationDefaults();
+  const warnings: string[] = [];
+
+  if (!isPlainObject(raw)) {
+    warnings.push('Configuration payload was invalid or empty; initialized clean defaults.');
+    return {
+      config: base,
+      migratedFrom: 0,
+      migrated: true,
+      warnings,
+    };
+  }
+
+  const rawVersion = Number(raw.schemaVersion ?? 0);
+  const migratedFrom = Number.isInteger(rawVersion) && rawVersion >= 0 ? rawVersion : 0;
+
+  // Support v0 legacy flat/partial shapes (e.g. imported from legacy openjarvis-store settings)
+  const rawAi = isPlainObject(raw.ai)
+    ? raw.ai
+    : isPlainObject(raw.routingConfig)
+      ? raw.routingConfig
+      : {};
+  const rawVoice = isPlainObject(raw.voice)
+    ? raw.voice
+    : isPlainObject(raw.voiceSettings)
+      ? raw.voiceSettings
+      : {};
+  const rawRegion = isPlainObject(raw.region) ? raw.region : {};
+  const rawSystem = isPlainObject(raw.system) ? raw.system : {};
+  const rawNetwork = isPlainObject(raw.network) ? raw.network : {};
+  const rawPermissions = isPlainObject(raw.permissions) ? raw.permissions : {};
+  const rawIntegrations = isPlainObject(raw.integrations) ? raw.integrations : {};
+  const rawDevices = isPlainObject(raw.devices) ? raw.devices : {};
+
+  // Strip deprecated developer-specific model defaults if present unmodified from legacy v0/v1
+  let activeLocalModelId = typeof rawAi.activeLocalModelId === 'string' ? rawAi.activeLocalModelId.trim() : '';
+  if (migratedFrom < 2 && activeLocalModelId === 'qwen2.5:7b-instruct-q4_K_M' && !raw.onboardingCompleted) {
+    activeLocalModelId = '';
+    warnings.push('Cleared legacy hardcoded local model default so hardware detection can choose an eligible model.');
+  }
+
+  const language = normalizeLanguage(raw.language ?? rawVoice.language, base.language);
+  const voiceLang: 'pt-PT' | 'en-GB' = language === 'pt-PT' ? 'pt-PT' : 'en-GB';
+
+  const devices: Record<string, DeviceSpecificConfig> = {};
+  for (const [id, entry] of Object.entries(rawDevices)) {
+    if (!isPlainObject(entry)) continue;
+    const category =
+      entry.category === 'printer' ||
+      entry.category === 'companion' ||
+      entry.category === 'runtime' ||
+      entry.category === 'custom'
+        ? entry.category
+        : 'custom';
+    const settings: Record<string, string | number | boolean | null> = {};
+    if (isPlainObject(entry.settings)) {
+      for (const [k, v] of Object.entries(entry.settings)) {
+        // Never retain raw secrets inside config device settings
+        if (/(api_?key|token|secret|password)/i.test(k)) continue;
+        if (v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+          settings[k] = v;
+        }
+      }
+    }
+    devices[id] = {
+      deviceId: asString(entry.deviceId, id),
+      category,
+      label: asString(entry.label, id),
+      protocol: typeof entry.protocol === 'string' ? entry.protocol : undefined,
+      enabled: asBool(entry.enabled, true),
+      settings,
+      updatedAt: asString(entry.updatedAt, new Date().toISOString()),
+    };
+  }
+
+  const perfRaw = rawSystem.performanceProfile;
+  const performanceProfile =
+    perfRaw === 'balanced' || perfRaw === 'focus' || perfRaw === 'gaming' || perfRaw === 'eco'
+      ? perfRaw
+      : base.system.performanceProfile;
+
+  const fallbackPolicyRaw = rawAi.fallbackPolicy;
+  const fallbackPolicy =
+    fallbackPolicyRaw === 'local-only' ||
+    fallbackPolicyRaw === 'local-then-cloud' ||
+    fallbackPolicyRaw === 'cloud-only'
+      ? fallbackPolicyRaw
+      : base.ai.fallbackPolicy;
+
+  const networkModeRaw = rawNetwork.preferredNetworkMode;
+  const preferredNetworkMode =
+    networkModeRaw === 'local-wifi' ||
+    networkModeRaw === 'wireguard-tailscale' ||
+    networkModeRaw === 'usb-diagnostic'
+      ? networkModeRaw
+      : base.network.preferredNetworkMode;
+
+  const defaultLevelRaw = Number(rawPermissions.defaultLevel);
+  const defaultLevel: 0 | 1 | 2 | 3 =
+    defaultLevelRaw === 0 || defaultLevelRaw === 1 || defaultLevelRaw === 2 || defaultLevelRaw === 3
+      ? defaultLevelRaw
+      : base.permissions.defaultLevel;
+
+  const migrated: JarvisConfig = {
+    schemaVersion: CONFIG_SCHEMA_VERSION,
+    installationId: asString(raw.installationId, base.installationId),
+    profileName: asString(raw.profileName, base.profileName),
+    onboardingCompleted: asBool(raw.onboardingCompleted, false),
+    onboardingCompletedAt:
+      typeof raw.onboardingCompletedAt === 'string' ? raw.onboardingCompletedAt : null,
+    language,
+    region: {
+      locale: asString(rawRegion.locale, language),
+      timezone: asString(rawRegion.timezone, base.region.timezone),
+      measurementSystem:
+        rawRegion.measurementSystem === 'imperial' ? 'imperial' : 'metric',
+      dateFormat:
+        rawRegion.dateFormat === 'YYYY-MM-DD' ||
+        rawRegion.dateFormat === 'DD/MM/YYYY' ||
+        rawRegion.dateFormat === 'MM/DD/YYYY'
+          ? rawRegion.dateFormat
+          : language === 'en-US'
+            ? 'MM/DD/YYYY'
+            : 'DD/MM/YYYY',
+    },
+    system: {
+      osLabel: asString(rawSystem.osLabel, base.system.osLabel),
+      customDataDir:
+        typeof rawSystem.customDataDir === 'string' && rawSystem.customDataDir.trim()
+          ? rawSystem.customDataDir.trim()
+          : null,
+      performanceProfile,
+      backupRetentionCount: asNumber(
+        rawSystem.backupRetentionCount,
+        base.system.backupRetentionCount,
+        1,
+        50
+      ),
+      telemetryRetentionDays: asNumber(
+        rawSystem.telemetryRetentionDays,
+        base.system.telemetryRetentionDays,
+        1,
+        365
+      ),
+    },
+    ai: {
+      preferLocal: asBool(rawAi.preferLocal, base.ai.preferLocal),
+      hardwareAwareRouting: asBool(rawAi.hardwareAwareRouting, base.ai.hardwareAwareRouting),
+      cloudEnabled: asBool(rawAi.cloudEnabled, base.ai.cloudEnabled),
+      requireSensitiveConsent: asBool(
+        rawAi.requireSensitiveConsent,
+        base.ai.requireSensitiveConsent
+      ),
+      explainSelection: asBool(rawAi.explainSelection, base.ai.explainSelection),
+      ollamaUrl: sanitizeUrl(rawAi.ollamaUrl, base.ai.ollamaUrl) || base.ai.ollamaUrl,
+      activeLocalModelId,
+      activeCloudModelId: asString(rawAi.activeCloudModelId, base.ai.activeCloudModelId),
+      fallbackPolicy,
+    },
+    voice: {
+      language: rawVoice.language === 'pt-PT' || rawVoice.language === 'en-GB'
+        ? rawVoice.language
+        : voiceLang,
+      wakeWord: asString(rawVoice.wakeWord, voiceLang === 'pt-PT' ? 'Olá, Jarvis' : 'Hey Jarvis'),
+      continuousListening: asBool(rawVoice.continuousListening, base.voice.continuousListening),
+      pushToTalkKey: asString(rawVoice.pushToTalkKey, base.voice.pushToTalkKey),
+      voiceName: asString(rawVoice.voiceName, base.voice.voiceName),
+      rate: asNumber(rawVoice.rate, base.voice.rate, 0.5, 2.0),
+      pitch: asNumber(rawVoice.pitch, base.voice.pitch, 0.5, 2.0),
+      spokenConfirmations: asBool(rawVoice.spokenConfirmations, base.voice.spokenConfirmations),
+      remoteMicEnabled: asBool(rawVoice.remoteMicEnabled, base.voice.remoteMicEnabled),
+      micKilled: asBool(rawVoice.micKilled, base.voice.micKilled),
+    },
+    network: {
+      bindHost: asString(rawNetwork.bindHost, base.network.bindHost),
+      port: sanitizePort(rawNetwork.port, base.network.port),
+      allowLanCompanion: asBool(rawNetwork.allowLanCompanion, base.network.allowLanCompanion),
+      preferredNetworkMode,
+    },
+    permissions: {
+      defaultLevel,
+      requireConfirmForPrinterWrites: asBool(
+        rawPermissions.requireConfirmForPrinterWrites,
+        base.permissions.requireConfirmForPrinterWrites
+      ),
+      lanDiscoveryAuthorized: asBool(
+        rawPermissions.lanDiscoveryAuthorized,
+        base.permissions.lanDiscoveryAuthorized
+      ),
+      externalIntegrationsAuthorized: asBool(
+        rawPermissions.externalIntegrationsAuthorized,
+        base.permissions.externalIntegrationsAuthorized
+      ),
+    },
+    integrations: {
+      searxngUrl: sanitizeUrl(rawIntegrations.searxngUrl, ''),
+      telemetryEnabled: asBool(rawIntegrations.telemetryEnabled, false),
+    },
+    devices,
+    userOverrides: Array.isArray(raw.userOverrides)
+      ? raw.userOverrides.filter((item): item is string => typeof item === 'string')
+      : [],
+    updatedAt: asString(raw.updatedAt, new Date().toISOString()),
+  };
+
+  if (migratedFrom > CONFIG_SCHEMA_VERSION) {
+    warnings.push(
+      `Configuration was saved with newer schema v${migratedFrom}; normalized to supported v${CONFIG_SCHEMA_VERSION}.`
+    );
+  }
+
+  return {
+    config: migrated,
+    migratedFrom,
+    migrated: migratedFrom !== CONFIG_SCHEMA_VERSION || warnings.length > 0,
+    warnings,
+  };
+}

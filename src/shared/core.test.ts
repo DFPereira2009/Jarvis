@@ -31,17 +31,57 @@ test('classifyTaskComplexity distinguishes vision, code, complex, and simple req
   assert.equal(classifyTaskComplexity('Que horas são?'), 'simple');
 });
 
-test('selectModelRoute prefers local Ollama models fitting RTX 3060 12GB budget', () => {
-  const route = selectModelRoute('Write a python parser', seed.models, {
+test('selectModelRoute prefers local Ollama models fitting detected 12GB VRAM budget', () => {
+  const localModels = seed.models.map((m) =>
+    m.provider === 'ollama' ? { ...m, installed: true } : m
+  );
+  const route = selectModelRoute('Write a python parser', localModels, {
     ...seed.routingConfig,
     preferLocal: true,
     hardwareAwareRouting: true,
     cloudEnabled: false,
+    hardwareProfile: {
+      os: 'Linux',
+      gpu: 'Discrete 12GB GPU',
+      vramGb: 12,
+      ramGb: 32,
+      cpu: '8-Core CPU',
+    },
   });
   assert.equal(route.provider, 'ollama');
   assert.equal(route.complexity, 'code');
   assert.ok(route.estimatedVramGb <= 12);
   assert.match(route.reason, /Local-first route/i);
+});
+
+test('selectModelRoute adapts to CPU-only systems and blocks gracefully when zero local models are installed', () => {
+  const installedCompact = seed.models.map((m) =>
+    m.id === 'qwen2.5:1.5b' ? { ...m, installed: true } : m
+  );
+  const cpuRoute = selectModelRoute('What time is it?', installedCompact, {
+    ...seed.routingConfig,
+    preferLocal: true,
+    hardwareAwareRouting: true,
+    cloudEnabled: false,
+    hardwareProfile: {
+      os: 'Windows 11',
+      gpu: 'Integrated Graphics',
+      vramGb: 0,
+      ramGb: 8,
+      cpu: '4-Core CPU',
+    },
+  });
+  assert.equal(cpuRoute.provider, 'ollama');
+  assert.equal(cpuRoute.modelId, 'qwen2.5:1.5b');
+  assert.equal(cpuRoute.estimatedVramGb, 0);
+
+  const noInstalled = selectModelRoute('Hello Jarvis', seed.models, {
+    ...seed.routingConfig,
+    preferLocal: true,
+    hardwareAwareRouting: true,
+    cloudEnabled: false,
+  });
+  assert.equal(noInstalled.provider, 'blocked');
 });
 
 test('selectModelRoute blocks cloud when disabled and pauses on sensitive data without consent', () => {
@@ -136,9 +176,30 @@ test('normalizeWakeWord matches PT-PT diacritics and extracts trailing command',
 });
 
 test('searchMemories ranks title and tag matches higher', () => {
-  const results = searchMemories(seed.memories, 'português');
-  assert.ok(results.length >= 1);
-  assert.match(results[0].title + results[0].content, /portugu/i);
+  const seedHits = searchMemories(seed.memories, 'language');
+  assert.ok(seedHits.length >= 1);
+  assert.match(seedHits[0].title, /language/i);
+
+  const ranked = searchMemories(
+    [
+      {
+        ...seed.memories[0],
+        id: 'm-content',
+        title: 'General note',
+        content: 'Backup schedule mention',
+        tags: ['daily'],
+      },
+      {
+        ...seed.memories[0],
+        id: 'm-title',
+        title: 'Backup retention rule',
+        content: 'Keep snapshots',
+        tags: ['backup'],
+      },
+    ],
+    'backup'
+  );
+  assert.equal(ranked[0].id, 'm-title');
 });
 
 test('computeOptimizationScore and formatBytes handle healthy and pressured hardware', () => {

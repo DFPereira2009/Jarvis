@@ -29,6 +29,7 @@ import { PrintersView } from './components/PrintersView';
 import { ResearchView } from './components/ResearchView';
 import { DevicesView } from './components/DevicesView';
 import { SettingsView } from './components/SettingsView';
+import { OnboardingWizard } from './components/OnboardingWizard';
 import { AndroidCompanionView } from './components/AndroidCompanionView';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import type { WorkspaceTab } from './shared/types';
@@ -54,6 +55,10 @@ const NAV_ITEMS: Array<{
 export default function App() {
   const {
     state,
+    configSnapshot,
+    setConfigSnapshot,
+    refreshConfig,
+    printerProtocols,
     metrics,
     printers,
     setPrinters,
@@ -70,6 +75,7 @@ export default function App() {
   const { isDesktop, restartBackend } = useDesktopBridge(state);
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('hud');
+  const [wizardOpen, setWizardOpen] = useState(false);
   const mainRef = useRef<HTMLElement | null>(null);
   const [clock, setClock] = useState(new Date());
 
@@ -335,29 +341,66 @@ export default function App() {
           <AutomationView state={state} onRefresh={refreshState} />
         )}
         {activeTab === 'memory' && <MemoryView state={state} onRefresh={refreshState} />}
-        {activeTab === 'ai' && <AiControlView state={state} onRefresh={refreshState} />}
+        {activeTab === 'ai' && (
+          <AiControlView
+            state={state}
+            configSnapshot={configSnapshot}
+            onRefresh={refreshState}
+          />
+        )}
         {activeTab === 'optimizer' && (
           <OptimizerView state={state} metrics={metrics} onRefresh={refreshState} />
         )}
         {activeTab === 'printers' && (
-          <PrintersView printers={printers} onPrintersChange={setPrinters} />
+          <PrintersView
+            printers={printers}
+            protocols={printerProtocols}
+            lanAuthorized={Boolean(configSnapshot?.config.permissions.lanDiscoveryAuthorized)}
+            onPrintersChange={setPrinters}
+            onConfigRefresh={refreshConfig}
+          />
         )}
         {activeTab === 'research' && <ResearchView />}
         {activeTab === 'devices' && (
           <DevicesView
             state={state}
+            printers={printers}
             onRefresh={refreshState}
             onOpenCompanion={() => setAndroidMode(true)}
+            onOpenPrintersTab={() => setActiveTab('printers')}
           />
         )}
         {activeTab === 'settings' && (
           <SettingsView
             state={state}
+            configSnapshot={configSnapshot}
             availableVoices={voice.availableVoices}
             onRefresh={refreshState}
+            onRefreshConfig={refreshConfig}
+            onOpenWizard={() => setWizardOpen(true)}
           />
         )}
       </main>
+
+      {(wizardOpen || (configSnapshot && !configSnapshot.config.onboardingCompleted)) &&
+        configSnapshot && (
+          <OnboardingWizard
+            snapshot={configSnapshot}
+            onCompleted={(next) => {
+              setConfigSnapshot(next);
+              setWizardOpen(false);
+              void refreshState();
+            }}
+            onRefreshDetection={async () => {
+              const resp = await fetch('/api/system/detect', { method: 'POST' });
+              if (resp.ok) {
+                const next = await resp.json();
+                setConfigSnapshot(next);
+                await refreshState();
+              }
+            }}
+          />
+        )}
 
       {/* Floating Rounded Glass Bottom Navigation Dock */}
       <div className="pointer-events-none fixed inset-x-0 bottom-3 z-30 flex justify-center px-3">

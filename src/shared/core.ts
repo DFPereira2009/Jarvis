@@ -92,7 +92,7 @@ export function selectModelRoute(
         modelId: preferred.id,
         modelName: preferred.name,
         complexity,
-        reason: `Explicitly assigned local model (${preferred.vramRequiredGb} GB VRAM within ${vramBudget} GB RTX 3060 budget).`,
+        reason: `Explicitly assigned local model (${preferred.vramRequiredGb} GB VRAM within ${vramBudget > 0 ? `${vramBudget} GB VRAM` : `${ramBudget} GB system RAM`} budget).`,
         requiresConsent: false,
         sensitiveDetected,
         estimatedVramGb: preferred.vramRequiredGb,
@@ -254,7 +254,7 @@ export function classifyActionRisk(
     return evaluateRule(
       'bulk_delete',
       3,
-      'Windows Filesystem',
+      'Local Filesystem',
       'Destructive bulk deletion requires Level 3 authorization with execution preview.'
     );
   }
@@ -263,7 +263,7 @@ export function classifyActionRisk(
     return evaluateRule(
       'install_software',
       2,
-      'Windows Package Manager',
+      'System Package Manager',
       'Installing software modifies system state and requires Level 2 confirmation.'
     );
   }
@@ -299,7 +299,7 @@ export function classifyActionRisk(
     return evaluateRule(
       'open_app',
       1,
-      'Windows Launcher',
+      'Application Launcher',
       'Launching applications is a reversible Level 1 action.'
     );
   }

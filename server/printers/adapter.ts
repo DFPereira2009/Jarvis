@@ -1,5 +1,8 @@
 import type {
   PrinterCapabilities,
+  PrinterCapabilityDescriptor,
+  PrinterDeviceLogEntry,
+  PrinterFileEntry,
   PrinterJobState,
   PrinterProfile,
   PrinterRuntimeSnapshot,
@@ -11,18 +14,42 @@ import type { CommandAuthResult } from './security';
 
 export const MAX_TEMP_SAMPLES = 120;
 
+export interface PrinterIdentifyInfo {
+  protocol: string;
+  manufacturer: string | null;
+  model: string | null;
+  firmwareVersion: string | null;
+}
+
+export interface PrinterTestResult {
+  ok: boolean;
+  latencyMs: number;
+  info?: PrinterIdentifyInfo;
+  error?: string;
+}
+
+export interface PrinterCommandExecutionResult extends CommandAuthResult {
+  executed?: boolean;
+  upstreamError?: string;
+}
+
 export interface PrinterAdapter {
   readonly profile: PrinterProfile;
   readonly capabilities: PrinterCapabilities;
+  readonly capabilityDetails: PrinterCapabilityDescriptor;
   readonly readOnlyPhase: boolean;
   connect(): Promise<void>;
   disconnect(): void;
+  identify?(): Promise<PrinterIdentifyInfo>;
+  testConnection?(): Promise<PrinterTestResult>;
+  listFiles?(): Promise<PrinterFileEntry[]>;
   getSnapshot(): PrinterRuntimeSnapshot;
+  getLogs?(): PrinterDeviceLogEntry[];
   onUpdate(listener: (snapshot: PrinterRuntimeSnapshot) => void): () => void;
   executeCommand(
     command: PrinterWriteCommand,
     options: { confirmed?: boolean; emergencyStop?: boolean }
-  ): Promise<CommandAuthResult>;
+  ): Promise<PrinterCommandExecutionResult>;
   dispose(): void;
 }
 
@@ -30,6 +57,7 @@ export function createEmptyTelemetry(): PrinterTelemetry {
   return {
     connectionState: 'disconnected',
     jobState: 'unknown',
+    manufacturer: null,
     model: null,
     firmwareVersion: null,
     nozzleTempC: null,
@@ -43,6 +71,8 @@ export function createEmptyTelemetry(): PrinterTelemetry {
     totalLayers: null,
     fileName: null,
     fanSpeedPct: null,
+    position: null,
+    files: null,
     lastUpdatedAt: null,
     errorMessage: null,
     samples: [],

@@ -332,18 +332,22 @@ export function extractAndStoreMemory(
   }
 
   const ipMatch = raw.match(/\b((?:192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1]))\.\d{1,3}\.\d{1,3})\b/);
-  if (ipMatch && /(ender|creality|printer|impressora)/i.test(raw)) {
+  if (ipMatch && /(ender|creality|klipper|moonraker|octoprint|printer|impressora)/i.test(raw)) {
     const mentionedIp = ipMatch[1];
-    const printerNode = graph.listNodes({ entityType: 'device', projectKey: 'ender-3-v3-ke', includeOutdated: false }).find((n) =>
-      Boolean(n.properties.host)
-    );
+    const printerNode =
+      graph
+        .listNodes({ entityType: 'device', projectKey: '3d-printers', includeOutdated: false })
+        .find((n) => Boolean(n.properties.host)) ??
+      graph
+        .listNodes({ entityType: 'device', projectKey: 'ender-3-v3-ke', includeOutdated: false })
+        .find((n) => Boolean(n.properties.host));
     if (printerNode && String(printerNode.properties.host) !== mentionedIp) {
       const candidate = graph.createNode({
         entityType: 'device',
         memoryKind: 'project',
         name: `${printerNode.name} (${mentionedIp})`,
         description: raw,
-        projectKey: 'ender-3-v3-ke',
+        projectKey: printerNode.projectKey ?? '3d-printers',
         properties: { host: mentionedIp },
         status: explicit ? 'confirmed' : 'uncertain',
         privacy: 'project',

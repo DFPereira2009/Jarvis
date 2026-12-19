@@ -59,7 +59,7 @@ const PROFILES: Array<{
   {
     id: 'gaming',
     label: 'Gaming',
-    subtitle: 'Unloads local VRAM models on RTX 3060 and pauses routines.',
+    subtitle: 'Unloads local VRAM models and pauses background routines.',
     icon: Zap,
     accent: 'text-amber-300',
   },
@@ -584,7 +584,7 @@ export function OptimizerView({ state, metrics, onRefresh }: OptimizerViewProps)
           <div className="space-y-2 border-t border-sky-200/8 pt-4">
             <SectionHeader
               title="Loaded Local Models"
-              meta={`${report?.vram.allocatedGb ?? 0}/${report?.vram.totalGb ?? 12} GB`}
+              meta={`${report?.vram.allocatedGb ?? 0}/${report?.vram.totalGb ?? 0} GB`}
             />
             {(report?.vram.loadedModels.length ?? 0) === 0 ? (
               <p className="text-xs text-slate-400">No Ollama models currently occupying VRAM.</p>

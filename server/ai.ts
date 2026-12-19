@@ -7,18 +7,28 @@ import type {
   WorkflowNode,
 } from '../src/shared/types';
 
-let cachedClient: GoogleGenAI | null = null;
+let cachedClient: { key: string; client: GoogleGenAI } | null = null;
+let runtimeApiKeyResolver: (() => string | null) | null = null;
+
+export function setGeminiSecretResolver(resolver: () => string | null): void {
+  runtimeApiKeyResolver = resolver;
+  cachedClient = null;
+}
 
 function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const fromStore = runtimeApiKeyResolver ? runtimeApiKeyResolver() : null;
+  const apiKey = (fromStore && fromStore.trim()) || process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') return null;
-  if (!cachedClient) {
-    cachedClient = new GoogleGenAI({
-      apiKey,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-    });
+  if (!cachedClient || cachedClient.key !== apiKey) {
+    cachedClient = {
+      key: apiKey,
+      client: new GoogleGenAI({
+        apiKey,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      }),
+    };
   }
-  return cachedClient;
+  return cachedClient.client;
 }
 
 export async function probeOllamaServer(rawUrl: string): Promise<{
@@ -94,7 +104,7 @@ export async function probeOllamaServer(rawUrl: string): Promise<{
       reachable: false,
       endpoint: parsed.origin,
       models: [],
-      error: 'No local Ollama daemon detected at this address (run `ollama serve` on Windows 11).',
+      error: 'No local Ollama daemon detected at this address. Install or start Ollama (`ollama serve`), or verify the configured endpoint.',
     };
   } finally {
     clearTimeout(timer);
@@ -212,7 +222,7 @@ export async function generateJarvisReply(params: {
     return {
       ok: false,
       error:
-        'Neither local Ollama nor the optional cloud Gemini adapter is currently available. Start Ollama on your Windows machine or configure GEMINI_API_KEY in Settings > Secrets.',
+        'Neither local Ollama nor the optional cloud adapter is currently available. Start Ollama on this machine or configure GEMINI_API_KEY in Settings > AI & Hardware.',
     };
   }
 

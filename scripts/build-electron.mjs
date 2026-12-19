@@ -43,6 +43,7 @@ const flags = {
   skipRootInstall: args.has('--skip-root-install'),
   skipBuild: args.has('--skip-build'),
   skipInstall: args.has('--skip-install'),
+  skipElectronInstall: args.has('--skip-electron-install'),
   help: args.has('--help') || args.has('-h'),
 };
 
@@ -134,7 +135,32 @@ function assertCleanServerBundle() {
     );
   }
   const sizeKb = (fs.statSync(serverMjs).size / 1024).toFixed(1);
-  console.log(`==> Verified dist/index.html and dist-server/server.mjs (${sizeKb} KB, zero static vite imports)`);
+
+  // Verify every external package import in dist-server/server.mjs is either a Node built-in
+  // or staged inside RUNTIME_DEPENDENCY_NAMES (with vite allowed only behind dynamic import).
+  const allowedExternal = new Set(RUNTIME_DEPENDENCY_NAMES);
+  const externalImports = new Set();
+  const importRegex = /(?:from\s+|import\s*\()\s*['"]([^'"./][^'"]*)['"]/g;
+  let match;
+  while ((match = importRegex.exec(serverCode)) !== null) {
+    const specifier = match[1];
+    if (specifier.startsWith('node:') || specifier === 'vite') continue;
+    const pkgName = specifier.startsWith('@')
+      ? specifier.split('/').slice(0, 2).join('/')
+      : specifier.split('/')[0];
+    externalImports.add(pkgName);
+  }
+  const missingFromStage = [...externalImports].filter((pkg) => !allowedExternal.has(pkg));
+  if (missingFromStage.length > 0) {
+    throw new Error(
+      `dist-server/server.mjs imports un-staged package(s): ${missingFromStage.join(', ')}. ` +
+        'Add them to RUNTIME_DEPENDENCY_NAMES in scripts/build-electron.mjs.'
+    );
+  }
+
+  console.log(
+    `==> Verified dist/index.html and dist-server/server.mjs (${sizeKb} KB, ${externalImports.size} staged runtime pkg(s))`
+  );
 }
 
 function assertElectronSourceFiles() {
@@ -194,6 +220,16 @@ function stageServerRuntime(rootPkg, targetVersion) {
   } else {
     console.log('==> Skipping server-runtime npm install (--skip-install)');
   }
+
+  for (const name of RUNTIME_DEPENDENCY_NAMES) {
+    const modPath = path.join(RUNTIME_DIR, 'node_modules', ...name.split('/'));
+    if (!fs.existsSync(modPath)) {
+      throw new Error(
+        `Staged server runtime dependency missing: electron/server-runtime/node_modules/${name}`
+      );
+    }
+  }
+  console.log(`==> Verified all ${RUNTIME_DEPENDENCY_NAMES.length} staged server runtime packages`);
 }
 
 function syncElectronVersion(rootPkg) {
@@ -227,6 +263,13 @@ function writeChecksumsAndReport() {
     throw new Error(`No .exe installers were produced in ${INSTALLER_DIR}`);
   }
 
+  if (!flags.portableOnly && !files.includes('Jarvis-Setup-x64.exe')) {
+    throw new Error('Expected NSIS installer electron/dist-installer/Jarvis-Setup-x64.exe was not generated.');
+  }
+  if (!flags.nsisOnly && !files.includes('Jarvis-Portable-x64.exe')) {
+    throw new Error('Expected Portable executable electron/dist-installer/Jarvis-Portable-x64.exe was not generated.');
+  }
+
   const checksumLines = [];
   console.log('\n================================================');
   console.log('  Jarvis Windows .EXE Artifacts Ready');
@@ -234,6 +277,9 @@ function writeChecksumsAndReport() {
   for (const file of files) {
     const fullPath = path.join(INSTALLER_DIR, file);
     const buffer = fs.readFileSync(fullPath);
+    if (buffer.length < 1024 * 1024) {
+      throw new Error(`Generated binary ${file} is unexpectedly small (${buffer.length} bytes).`);
+    }
     const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
     const sizeMb = (buffer.length / (1024 * 1024)).toFixed(2);
     checksumLines.push(`${sha256}  ${file}`);
@@ -249,8 +295,10 @@ function writeChecksumsAndReport() {
 
 function main() {
   const majorNode = Number(process.versions.node.split('.')[0]);
-  if (Number.isNaN(majorNode) || majorNode < 18) {
-    throw new Error(`Node.js 18+ is required (detected ${process.versions.node}).`);
+  if (Number.isNaN(majorNode) || majorNode < 22) {
+    throw new Error(
+      `Node.js 22 LTS or newer is required for Jarvis (built-in node:sqlite). Detected ${process.versions.node}.`
+    );
   }
 
   const rootPkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf-8'));
@@ -280,10 +328,10 @@ function main() {
     return;
   }
 
-  if (!flags.skipInstall) {
+  if (!flags.skipInstall && !flags.skipElectronInstall) {
     runStep('Installing Electron builder dependencies', npmCmd, ['install', '--no-audit', '--no-fund'], ELECTRON_DIR);
   } else {
-    console.log('\n==> Skipping electron/ npm install (--skip-install)');
+    console.log('==> Skipping electron/ npm install');
   }
 
   let distScript = 'dist:win';

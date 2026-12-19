@@ -113,6 +113,63 @@ function assertProductionResources(paths) {
   }
 }
 
+function canWriteDirectory(targetDir) {
+  try {
+    fs.mkdirSync(targetDir, { recursive: true });
+    const probe = path.join(targetDir, `.jarvis-write-test-${process.pid}-${Date.now()}`);
+    fs.writeFileSync(probe, 'ok', 'utf-8');
+    fs.unlinkSync(probe);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveDesktopStorage(options = {}) {
+  const isPackaged = Boolean(options.isPackaged);
+  const devMode = Boolean(options.devMode);
+  const portableExecutableDir =
+    typeof options.portableExecutableDir === 'string' && options.portableExecutableDir.trim()
+      ? path.resolve(options.portableExecutableDir.trim())
+      : null;
+  const userDataDir = options.userDataDir
+    ? path.resolve(options.userDataDir)
+    : path.resolve(process.cwd(), 'data');
+  const appDataDir = options.appDataDir
+    ? path.resolve(options.appDataDir)
+    : path.dirname(userDataDir);
+  const writeCheck = typeof options.canWriteDir === 'function' ? options.canWriteDir : canWriteDirectory;
+
+  if (portableExecutableDir) {
+    const portableRoot = path.join(portableExecutableDir, 'Jarvis-Data');
+    if (writeCheck(portableRoot)) {
+      return {
+        installMode: 'portable',
+        dataDir: portableRoot,
+        windowStatePath: path.join(portableRoot, 'window-state.json'),
+        portableFallback: false,
+      };
+    }
+    return {
+      installMode: 'portable',
+      dataDir: path.join(userDataDir, 'data'),
+      windowStatePath: path.join(userDataDir, 'window-state.json'),
+      portableFallback: true,
+    };
+  }
+
+  const newDir = path.join(userDataDir, 'data');
+  const legacyDir = path.join(appDataDir, 'OpenJarvis', 'data');
+  const dataDir = !fs.existsSync(newDir) && fs.existsSync(legacyDir) ? legacyDir : newDir;
+
+  return {
+    installMode: devMode && !isPackaged ? 'development' : 'installed',
+    dataDir,
+    windowStatePath: path.join(userDataDir, 'window-state.json'),
+    portableFallback: false,
+  };
+}
+
 class BackendManager extends EventEmitter {
   constructor(options = {}) {
     super();
@@ -230,7 +287,11 @@ class BackendManager extends EventEmitter {
         PORT: String(port),
         JARVIS_DATA_DIR: dataDir,
         OPENJARVIS_DATA_DIR: dataDir,
+        JARVIS_INSTALL_MODE: this.options.installMode || 'installed',
       };
+      if (this.options.portableFallback) {
+        env.JARVIS_PORTABLE_FALLBACK = '1';
+      }
 
       if (this.options.devMode) {
         const rootDir = this.options.rootDir || path.resolve(__dirname, '..');
@@ -394,4 +455,6 @@ module.exports = {
   probeHealth,
   resolveProductionPaths,
   assertProductionResources,
+  canWriteDirectory,
+  resolveDesktopStorage,
 };

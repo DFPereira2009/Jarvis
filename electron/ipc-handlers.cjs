@@ -51,6 +51,7 @@ function createIpcHandlers(deps) {
     getMainWindow,
     getStartupSnapshot,
     getDataDir,
+    getInstallMode,
     isDevMode,
     retryStartup,
     restartBackend,
@@ -76,6 +77,7 @@ function createIpcHandlers(deps) {
         platform: process.platform,
         arch: process.arch,
         isDev: Boolean(isDevMode()),
+        installMode: typeof getInstallMode === 'function' ? getInstallMode() : 'installed',
         dataDir: getDataDir(),
         localOrigin: getLocalOrigin(),
       };

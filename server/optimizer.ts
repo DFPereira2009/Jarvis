@@ -259,17 +259,19 @@ export async function buildOptimizerReport(
     },
     {
       id: 'flush_dns',
-      title: 'Flush Windows DNS resolver cache',
-      description: 'Refreshes Windows DNS cache (ipconfig /flushdns) to resolve stale local hostnames and speed up reconnects.',
-      impactLabel: isWindows ? 'Level 2 approval' : 'Windows host only',
+      title: 'Flush DNS resolver cache',
+      description: isWindows
+        ? 'Refreshes Windows DNS cache (ipconfig /flushdns) to resolve stale local hostnames and speed up reconnects.'
+        : 'Windows DNS resolver flush (ipconfig /flushdns) is only supported on Windows hosts.',
+      impactLabel: isWindows ? 'Level 2 approval' : 'Windows only',
       category: 'network',
       level: 2,
-      available: true,
+      available: isWindows,
       needsApproval: true,
-      potentialGainPts: 2,
+      potentialGainPts: isWindows ? 2 : 0,
       platformNote: isWindows
         ? 'Executes safely after Level 2 confirmation.'
-        : 'Queues as a Level 2 Windows desktop action for your .exe host.',
+        : 'Skipped automatically on non-Windows operating systems.',
     },
   ];
 

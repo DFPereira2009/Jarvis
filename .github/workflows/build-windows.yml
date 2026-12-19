@@ -34,16 +34,34 @@ jobs:
       - name: Install root dependencies
         run: npm install --legacy-peer-deps --no-audit --no-fund
 
+      - name: Install Electron dependencies
+        run: npm --prefix electron install --no-audit --no-fund
+
+      - name: Run TypeScript check, production build, and test suites
+        run: |
+          npm run lint
+          npm run build
+          npm run test:all
+
       - name: Build Jarvis Windows EXE
         shell: pwsh
         run: |
           $target = "${{ github.event.inputs.target }}"
           if ($target -eq "nsis") {
-            node scripts/build-electron.mjs --skip-root-install --nsis
+            node scripts/build-electron.mjs --skip-root-install --skip-build --skip-electron-install --nsis
           } elseif ($target -eq "portable") {
-            node scripts/build-electron.mjs --skip-root-install --portable
+            node scripts/build-electron.mjs --skip-root-install --skip-build --skip-electron-install --portable
           } else {
-            node scripts/build-electron.mjs --skip-root-install
+            node scripts/build-electron.mjs --skip-root-install --skip-build --skip-electron-install
+          }
+
+      - name: Verify checksums and prepare release notes
+        shell: pwsh
+        run: |
+          if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
+            node scripts/prepare-release-notes.mjs --tag "${{ github.ref_name }}"
+          } else {
+            node scripts/prepare-release-notes.mjs
           }
 
       - name: Upload Windows EXE artifacts
@@ -53,12 +71,16 @@ jobs:
           path: |
             electron/dist-installer/*.exe
             electron/dist-installer/SHA256SUMS.txt
+            electron/dist-installer/release-notes.md
           if-no-files-found: error
 
-      - name: Attach executables to GitHub Release (tags only)
+      - name: Publish GitHub Release (tags only)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          name: "Jarvis ${{ github.ref_name }}"
+          body_path: electron/dist-installer/release-notes.md
+          generate_release_notes: false
           files: |
             electron/dist-installer/*.exe
             electron/dist-installer/SHA256SUMS.txt

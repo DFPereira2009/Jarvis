@@ -1,0 +1,227 @@
+#!/usr/bin/env node
+/**
+ * Validates release version parity, verifies Windows artifact SHA-256 checksums,
+ * and builds GitHub Release markdown notes from CHANGELOG.md.
+ *
+ * Usage:
+ *   node scripts/prepare-release-notes.mjs [--tag v1.0.0 | --version 1.0.0] [--out <path>] [--skip-artifacts]
+ */
+
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT_DIR = path.resolve(__dirname, '..');
+
+export function normalizeTagToVersion(tagOrVersion) {
+  const cleaned = String(tagOrVersion || '').trim().replace(/^refs\/tags\//, '').replace(/^v/i, '');
+  if (!cleaned || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(cleaned)) {
+    throw new Error(`Invalid semantic version or tag: "${tagOrVersion}"`);
+  }
+  return cleaned;
+}
+
+export function assertReleaseVersionsMatch({ rootVersion, electronVersion, tagOrVersion }) {
+  const normalizedRoot = normalizeTagToVersion(rootVersion);
+  const normalizedElectron = normalizeTagToVersion(electronVersion);
+  if (normalizedRoot !== normalizedElectron) {
+    throw new Error(
+      `Version mismatch between package.json (${normalizedRoot}) and electron/package.json (${normalizedElectron}).`
+    );
+  }
+  if (tagOrVersion) {
+    const normalizedTag = normalizeTagToVersion(tagOrVersion);
+    if (normalizedTag !== normalizedRoot) {
+      throw new Error(
+        `Git tag version (${normalizedTag}) does not match package.json version (${normalizedRoot}).`
+      );
+    }
+  }
+  return normalizedRoot;
+}
+
+export function parseChangelogSection(changelogText, version) {
+  const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const lines = String(changelogText || '').split(/\r?\n/);
+  const headingRegex = new RegExp(`^##\\s+\\[${escaped}\\](?:\\s+-\\s*(.*))?\\s*$`);
+
+  let startIndex = -1;
+  let headingLine = '';
+  for (let i = 0; i < lines.length; i += 1) {
+    if (headingRegex.test(lines[i])) {
+      startIndex = i + 1;
+      headingLine = lines[i];
+      break;
+    }
+  }
+
+  if (startIndex === -1) {
+    throw new Error(`CHANGELOG.md does not contain a "## [${version}]" section.`);
+  }
+
+  const bodyLines = [];
+  for (let i = startIndex; i < lines.length; i += 1) {
+    if (/^##\s+\[/.test(lines[i])) break;
+    bodyLines.push(lines[i]);
+  }
+
+  const body = bodyLines.join('\n').trim();
+  if (!body) {
+    throw new Error(`CHANGELOG.md section "## [${version}]" is empty.`);
+  }
+  return { heading: headingLine, body };
+}
+
+export function verifySha256Sums(installerDir) {
+  const sumsPath = path.join(installerDir, 'SHA256SUMS.txt');
+  if (!fs.existsSync(sumsPath)) {
+    throw new Error(`Missing checksum file: ${sumsPath}`);
+  }
+  const raw = fs.readFileSync(sumsPath, 'utf-8').trim();
+  if (!raw) {
+    throw new Error(`Checksum file is empty: ${sumsPath}`);
+  }
+
+  const entries = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const match = trimmed.match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/);
+    if (!match) {
+      throw new Error(`Invalid line in SHA256SUMS.txt: "${trimmed}"`);
+    }
+    const expectedHash = match[1].toLowerCase();
+    const filename = match[2].trim();
+    const filePath = path.join(installerDir, filename);
+    if (!fs.existsSync(filePath)) {
+      throw new Error(`Artifact listed in SHA256SUMS.txt is missing: ${filePath}`);
+    }
+    const actualHash = crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+    if (actualHash !== expectedHash) {
+      throw new Error(
+        `SHA-256 mismatch for ${filename}: expected ${expectedHash}, got ${actualHash}`
+      );
+    }
+    const sizeMb = (fs.statSync(filePath).size / (1024 * 1024)).toFixed(2);
+    entries.push({ filename, sha256: expectedHash, sizeMb });
+  }
+
+  if (entries.length === 0) {
+    throw new Error('No verifiable checksum entries found in SHA256SUMS.txt.');
+  }
+
+  return { raw, entries };
+}
+
+export function buildReleaseNotes({ version, changelogBody, checksumsRaw = null }) {
+  const sections = [
+    `## Jarvis v${version} — Windows Desktop Release`,
+    '',
+    '### Quick Windows Downloads (No Node.js, Git, or Python Required)',
+    '',
+    '| Package | Best For | Behavior |',
+    '| --- | --- | --- |',
+    '| **`Jarvis-Setup-x64.exe`** | Most Windows 10/11 users (Recommended) | Standard installation wizard with Start Menu shortcut, Desktop shortcut, clean uninstaller, and persistent storage in `%APPDATA%\\Jarvis`. |',
+    '| **`Jarvis-Portable-x64.exe`** | USB / folder-contained usage without installation | Runs directly from any writable folder without admin rights and stores all data in `<ExecutableFolder>\\Jarvis-Data`. |',
+    '',
+    '### What’s Included',
+    '',
+    changelogBody,
+  ];
+
+  if (checksumsRaw) {
+    sections.push(
+      '',
+      '### Verification Checksums (`SHA256SUMS.txt`)',
+      '',
+      '```text',
+      checksumsRaw.trim(),
+      '```',
+      '',
+      'Verify on Windows PowerShell:',
+      '```powershell',
+      'Get-FileHash .\\Jarvis-Setup-x64.exe -Algorithm SHA256',
+      '```'
+    );
+  }
+
+  return `${sections.join('\n')}\n`;
+}
+
+function parseArgs(argv) {
+  const parsed = {
+    tag: null,
+    version: null,
+    out: path.join(ROOT_DIR, 'electron', 'dist-installer', 'release-notes.md'),
+    installerDir: path.join(ROOT_DIR, 'electron', 'dist-installer'),
+    skipArtifacts: false,
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--tag' && argv[i + 1]) {
+      parsed.tag = argv[++i];
+    } else if (arg === '--version' && argv[i + 1]) {
+      parsed.version = argv[++i];
+    } else if (arg === '--out' && argv[i + 1]) {
+      parsed.out = path.resolve(argv[++i]);
+    } else if (arg === '--installer-dir' && argv[i + 1]) {
+      parsed.installerDir = path.resolve(argv[++i]);
+    } else if (arg === '--skip-artifacts') {
+      parsed.skipArtifacts = true;
+    }
+  }
+  return parsed;
+}
+
+export function runPrepareReleaseNotes(argv = process.argv.slice(2)) {
+  const opts = parseArgs(argv);
+  const rootPkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf-8'));
+  const electronPkg = JSON.parse(
+    fs.readFileSync(path.join(ROOT_DIR, 'electron', 'package.json'), 'utf-8')
+  );
+  const changelog = fs.readFileSync(path.join(ROOT_DIR, 'CHANGELOG.md'), 'utf-8');
+
+  const version = assertReleaseVersionsMatch({
+    rootVersion: rootPkg.version,
+    electronVersion: electronPkg.version,
+    tagOrVersion: opts.tag || opts.version,
+  });
+
+  const { body } = parseChangelogSection(changelog, version);
+
+  let checksumsRaw = null;
+  if (!opts.skipArtifacts) {
+    const verified = verifySha256Sums(opts.installerDir);
+    checksumsRaw = verified.raw;
+    console.log(`==> Verified ${verified.entries.length} release binary checksum(s).`);
+  } else {
+    console.log('==> Skipping binary checksum verification (--skip-artifacts).');
+  }
+
+  const markdown = buildReleaseNotes({
+    version,
+    changelogBody: body,
+    checksumsRaw,
+  });
+
+  fs.mkdirSync(path.dirname(opts.out), { recursive: true });
+  fs.writeFileSync(opts.out, markdown, 'utf-8');
+  console.log(`==> Wrote GitHub Release notes for v${version} to ${path.relative(ROOT_DIR, opts.out)}`);
+  return { version, outPath: opts.out };
+}
+
+const isEntrypoint =
+  process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isEntrypoint) {
+  try {
+    runPrepareReleaseNotes();
+  } catch (err) {
+    console.error(`[ERROR] ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
+}

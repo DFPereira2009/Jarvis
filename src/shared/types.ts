@@ -417,9 +417,31 @@ export interface OptimizerReport {
 export type PrinterProviderId =
   | 'creality-stock'
   | 'moonraker'
-  | 'klipper'
   | 'octoprint'
+  | 'klipper'
+  | 'prusalink'
+  | 'duet'
+  | 'bambu-lan'
   | 'custom';
+
+export type CapabilitySupportStatus =
+  | 'supported'
+  | 'unsupported'
+  | 'unavailable'
+  | 'not_verified';
+
+export interface PrinterCapabilityDescriptor {
+  statusMonitoring: CapabilitySupportStatus;
+  temperatureMonitoring: CapabilitySupportStatus;
+  printProgress: CapabilitySupportStatus;
+  fileManagement: CapabilitySupportStatus;
+  printControl: CapabilitySupportStatus;
+  motionControl: CapabilitySupportStatus;
+  heaterControl: CapabilitySupportStatus;
+  fanControl: CapabilitySupportStatus;
+  cameraSupport: CapabilitySupportStatus;
+  firmwareInfo: CapabilitySupportStatus;
+}
 
 export type PrinterConnectionState =
   | 'disconnected'
@@ -446,6 +468,10 @@ export interface PrinterCapabilities {
   pauseResume: boolean;
   cancelPrint: boolean;
   orcaSlicerBridge: boolean;
+  heaterControl?: boolean;
+  fanControl?: boolean;
+  motionControl?: boolean;
+  emergencyStop?: boolean;
 }
 
 export interface PrinterProfile {
@@ -455,6 +481,12 @@ export interface PrinterProfile {
   host: string;
   httpPort: number;
   wsPort: number;
+  manufacturer?: string;
+  model?: string;
+  enabled?: boolean;
+  readOnlyMode?: boolean;
+  hasApiKey?: boolean;
+  apiKeyHint?: string | null;
   cameraEnabled: boolean;
   cameraUrl?: string;
   addedAt: string;
@@ -469,9 +501,16 @@ export interface PrinterTempSample {
   bedTarget: number | null;
 }
 
+export interface PrinterFileEntry {
+  name: string;
+  sizeBytes?: number;
+  modifiedAt?: string;
+}
+
 export interface PrinterTelemetry {
   connectionState: PrinterConnectionState;
   jobState: PrinterJobState;
+  manufacturer?: string | null;
   model: string | null;
   firmwareVersion: string | null;
   nozzleTempC: number | null;
@@ -485,16 +524,27 @@ export interface PrinterTelemetry {
   totalLayers: number | null;
   fileName: string | null;
   fanSpeedPct: number | null;
+  position?: { x: number | null; y: number | null; z: number | null } | null;
+  files?: PrinterFileEntry[] | null;
   lastUpdatedAt: string | null;
   errorMessage: string | null;
   samples: PrinterTempSample[];
 }
 
+export interface PrinterDeviceLogEntry {
+  ts: string;
+  level: 'info' | 'warn' | 'error';
+  message: string;
+}
+
 export interface PrinterRuntimeSnapshot {
   profile: PrinterProfile;
   capabilities: PrinterCapabilities;
+  capabilityDetails?: PrinterCapabilityDescriptor;
+  protocolStatus?: 'implemented' | 'unsupported';
   readOnlyPhase: boolean;
   telemetry: PrinterTelemetry;
+  logs?: PrinterDeviceLogEntry[];
 }
 
 export interface DiscoveredPrinter {
@@ -502,9 +552,11 @@ export interface DiscoveredPrinter {
   httpPort: number;
   wsPort: number;
   provider: PrinterProviderId;
+  protocolLabel?: string;
   model: string | null;
   firmwareVersion: string | null;
   cameraLikelyAvailable: boolean;
+  requiresApiKey?: boolean;
   responseMs: number;
 }
 
@@ -513,7 +565,11 @@ export type PrinterWriteCommand =
   | { type: 'start_print'; filename: string }
   | { type: 'pause_print' }
   | { type: 'resume_print' }
-  | { type: 'cancel_print' };
+  | { type: 'cancel_print' }
+  | { type: 'set_heaters'; nozzleTargetC?: number; bedTargetC?: number }
+  | { type: 'set_fan'; speedPct: number }
+  | { type: 'home_axes'; axes: 'X' | 'Y' | 'Z' | 'XYZ' }
+  | { type: 'emergency_stop' };
 
 // Reserved for Phase 2 print history & filament inventory
 export interface PrintHistoryRecord {
@@ -813,6 +869,7 @@ export interface JarvisDesktopAppInfo {
   platform: string;
   arch: string;
   isDev: boolean;
+  installMode?: 'portable' | 'installed' | 'development';
   dataDir: string;
   localOrigin: string | null;
 }

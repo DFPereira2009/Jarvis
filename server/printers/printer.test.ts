@@ -3,12 +3,22 @@ import http from 'node:http';
 import { test } from 'node:test';
 import { WebSocketServer } from 'ws';
 import type { PrinterProfile } from '../../src/shared/types';
+import { LocalStore } from '../store';
 import {
   createEmptyTelemetry,
   normalizeCrealityTelemetry,
   parseCrealityInfo,
 } from './adapter';
 import { CrealityStockAdapter } from './crealityAdapter';
+import { PrinterManager } from './manager';
+import { MoonrakerAdapter } from './moonrakerAdapter';
+import { OctoPrintAdapter } from './octoprintAdapter';
+import {
+  createPrinterAdapter,
+  getProtocolMetadata,
+  PRINTER_PROTOCOLS,
+  UnsupportedProtocolAdapter,
+} from './protocol-registry';
 import {
   authorizePrinterCommand,
   isPrivateIPv4,
@@ -18,11 +28,15 @@ import {
   validatePrinterPort,
 } from './security';
 
-function makeTestProfile(httpPort: number, wsPort: number): PrinterProfile {
+function makeTestProfile(
+  httpPort: number,
+  wsPort: number,
+  provider: PrinterProfile['provider'] = 'creality-stock'
+): PrinterProfile {
   return {
     id: 'prt-test',
-    name: 'Mock KE',
-    provider: 'creality-stock',
+    name: `Mock ${provider}`,
+    provider,
     host: '127.0.0.1',
     httpPort,
     wsPort,
@@ -128,8 +142,8 @@ test('Telemetry normalization preserves honest nulls and parses Creality payload
   assert.equal(empty.progressPct, null);
   assert.equal(empty.samples.length, 0);
 
-  const info = parseCrealityInfo({ model: 'Ender-3 V3 KE', modelVersion: '1.1.0.15' });
-  assert.equal(info.model, 'Ender-3 V3 KE');
+  const info = parseCrealityInfo({ model: 'Generic Creality Printer', modelVersion: '1.1.0.15' });
+  assert.equal(info.model, 'Generic Creality Printer');
   assert.equal(info.firmwareVersion, '1.1.0.15');
 
   const partial = normalizeCrealityTelemetry({ nozzleTemp: 204.6 }, empty, '2026-12-19T10:00:00.000Z');
@@ -176,7 +190,7 @@ test('CrealityStockAdapter connects to mock HTTP+WS printer, responds to heartbe
   const httpServer = http.createServer((req, res) => {
     if (req.url === '/info') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ model: 'Ender-3 V3 KE', modelVersion: '1.1.0.15' }));
+      res.end(JSON.stringify({ model: 'Stock Creality Test', modelVersion: '1.1.0.15' }));
       return;
     }
     res.writeHead(404);
@@ -228,7 +242,7 @@ test('CrealityStockAdapter connects to mock HTTP+WS printer, responds to heartbe
 
     const snap = adapter.getSnapshot();
     assert.equal(snap.telemetry.connectionState, 'connected');
-    assert.equal(snap.telemetry.model, 'Ender-3 V3 KE');
+    assert.equal(snap.telemetry.model, 'Stock Creality Test');
     assert.equal(snap.telemetry.firmwareVersion, '1.1.0.15');
     assert.equal(snap.telemetry.nozzleTempC, 210.5);
     assert.equal(snap.telemetry.bedTempC, 60.2);
@@ -255,7 +269,6 @@ test('CrealityStockAdapter connects to mock HTTP+WS printer, responds to heartbe
 });
 
 test('CrealityStockAdapter reports error cleanly when printer port is unreachable', async () => {
-  // Reserve and immediately close a port so nothing listens on it
   const probe = http.createServer();
   await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
   const deadPort = (probe.address() as { port: number }).port;
@@ -296,3 +309,305 @@ test('CrealityStockAdapter disposes safely while WebSocket is still connecting',
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(true, true);
 });
+
+test('MoonrakerAdapter handles telemetry, file listing, 401 auth errors, and confirmation-gated write commands', async () => {
+  let requireAuthKey = false;
+  const receivedCommands: Array<{ url: string; body: string }> = [];
+
+  const server = http.createServer((req, res) => {
+    if (requireAuthKey && req.headers['x-api-key'] !== 'moon-secret') {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Unauthorized' }));
+      return;
+    }
+
+    const url = req.url || '/';
+    if (url === '/printer/info') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          result: { hostname: 'voron-24', software_version: 'v0.12.0-100' },
+        })
+      );
+      return;
+    }
+    if (url.startsWith('/printer/objects/query')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          result: {
+            status: {
+              extruder: { temperature: 215.4, target: 215 },
+              heater_bed: { temperature: 60.1, target: 60 },
+              print_stats: {
+                state: 'printing',
+                filename: 'functional_bracket.gcode',
+                print_duration: 600,
+                info: { current_layer: 12, total_layer: 90 },
+              },
+              virtual_sdcard: { progress: 0.37 },
+              fan: { speed: 0.75 },
+            },
+          },
+        })
+      );
+      return;
+    }
+    if (url.startsWith('/server/files/list')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          result: [{ path: 'functional_bracket.gcode', size: 123456, modified: 1700000000 }],
+        })
+      );
+      return;
+    }
+    if (req.method === 'POST') {
+      let body = '';
+      req.on('data', (chunk) => {
+        body += chunk;
+      });
+      req.on('end', () => {
+        receivedCommands.push({ url, body });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ result: 'ok' }));
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+
+  const roAdapter = new MoonrakerAdapter(makeTestProfile(port, port, 'moonraker'), {
+    allowLoopback: true,
+    allowEphemeralPorts: true,
+    pollIntervalMs: 10000,
+    readOnlyPhase: true,
+  });
+
+  const rwAdapter = new MoonrakerAdapter(makeTestProfile(port, port, 'moonraker'), {
+    allowLoopback: true,
+    allowEphemeralPorts: true,
+    pollIntervalMs: 10000,
+    readOnlyPhase: false,
+    getApiKey: () => 'moon-secret',
+  });
+
+  try {
+    const testRes = await roAdapter.testConnection();
+    assert.equal(testRes.ok, true);
+    assert.equal(testRes.info?.firmwareVersion, 'v0.12.0-100');
+
+    await roAdapter.connect();
+    const snap = roAdapter.getSnapshot();
+    assert.equal(snap.telemetry.connectionState, 'connected');
+    assert.equal(snap.telemetry.nozzleTempC, 215.4);
+    assert.equal(snap.telemetry.progressPct, 37);
+    assert.equal(snap.telemetry.fanSpeedPct, 75);
+    assert.equal(snap.telemetry.files?.length, 1);
+
+    const blockedReadOnly = await roAdapter.executeCommand(
+      { type: 'pause_print' },
+      { confirmed: true }
+    );
+    assert.equal(blockedReadOnly.allowed, false);
+    assert.equal(blockedReadOnly.code, 'READ_ONLY_PHASE');
+
+    const unconfirmedWrite = await rwAdapter.executeCommand(
+      { type: 'pause_print' },
+      { confirmed: false }
+    );
+    assert.equal(unconfirmedWrite.allowed, false);
+    assert.equal(unconfirmedWrite.code, 'CONFIRMATION_REQUIRED');
+
+    requireAuthKey = true;
+    const paused = await rwAdapter.executeCommand(
+      { type: 'pause_print' },
+      { confirmed: true }
+    );
+    assert.equal(paused.allowed, true);
+    assert.equal(paused.executed, true);
+
+    const heated = await rwAdapter.executeCommand(
+      { type: 'set_heaters', nozzleTargetC: 210, bedTargetC: 60 },
+      { confirmed: true }
+    );
+    assert.equal(heated.executed, true);
+    assert.ok(receivedCommands.some((c) => c.url === '/printer/print/pause'));
+    assert.ok(receivedCommands.some((c) => c.url === '/printer/gcode/script'));
+
+    const unauthorized = new MoonrakerAdapter(makeTestProfile(port, port, 'moonraker'), {
+      allowLoopback: true,
+      allowEphemeralPorts: true,
+      pollIntervalMs: 10000,
+    });
+    const authFail = await unauthorized.testConnection();
+    assert.equal(authFail.ok, false);
+    assert.match(authFail.error || '', /401/);
+    unauthorized.dispose();
+  } finally {
+    roAdapter.dispose();
+    rwAdapter.dispose();
+    server.close();
+  }
+});
+
+test('OctoPrintAdapter handles telemetry, 409 offline serial state, 401 auth failure, and confirmed job cancel', async () => {
+  let serialOffline = false;
+  let cancelCalled = false;
+
+  const server = http.createServer((req, res) => {
+    if (req.headers['x-api-key'] !== 'octo-key') {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid API key' }));
+      return;
+    }
+
+    const url = req.url || '/';
+    if (url === '/api/version') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ server: '1.10.2', text: 'OctoPrint 1.10.2' }));
+      return;
+    }
+    if (url === '/api/printer') {
+      if (serialOffline) {
+        res.writeHead(409, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Printer is not operational' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          state: { text: 'Printing', flags: { printing: true } },
+          temperature: {
+            tool0: { actual: 205.2, target: 205 },
+            bed: { actual: 59.9, target: 60 },
+          },
+        })
+      );
+      return;
+    }
+    if (url === '/api/job') {
+      if (req.method === 'POST') {
+        cancelCalled = true;
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          job: { file: { name: 'calibration_cube.gcode' } },
+          progress: { completion: 54.6, printTime: 400, printTimeLeft: 320 },
+          state: 'Printing',
+        })
+      );
+      return;
+    }
+    if (url === '/api/files/local') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          files: [{ name: 'calibration_cube.gcode', path: 'calibration_cube.gcode', size: 42000 }],
+        })
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+
+  const adapter = new OctoPrintAdapter(makeTestProfile(port, port, 'octoprint'), {
+    allowLoopback: true,
+    allowEphemeralPorts: true,
+    pollIntervalMs: 10000,
+    readOnlyPhase: false,
+    getApiKey: () => 'octo-key',
+  });
+
+  try {
+    await adapter.connect();
+    const snap = adapter.getSnapshot();
+    assert.equal(snap.telemetry.connectionState, 'connected');
+    assert.equal(snap.telemetry.firmwareVersion, 'OctoPrint 1.10.2');
+    assert.equal(snap.telemetry.nozzleTempC, 205.2);
+    assert.equal(snap.telemetry.progressPct, 55);
+    assert.equal(snap.telemetry.jobState, 'printing');
+    assert.equal(snap.telemetry.files?.length, 1);
+
+    const cancelled = await adapter.executeCommand({ type: 'cancel_print' }, { confirmed: true });
+    assert.equal(cancelled.executed, true);
+    assert.equal(cancelCalled, true);
+
+    serialOffline = true;
+    const offlineAdapter = new OctoPrintAdapter(makeTestProfile(port, port, 'octoprint'), {
+      allowLoopback: true,
+      allowEphemeralPorts: true,
+      pollIntervalMs: 10000,
+      getApiKey: () => 'octo-key',
+    });
+    await offlineAdapter.connect();
+    assert.equal(offlineAdapter.getSnapshot().telemetry.connectionState, 'connected');
+    assert.equal(offlineAdapter.getSnapshot().telemetry.jobState, 'idle');
+    offlineAdapter.dispose();
+  } finally {
+    adapter.dispose();
+    server.close();
+  }
+});
+
+test('ProtocolRegistry marks unsupported protocols honestly and PrinterManager enforces LAN scan authorization', async () => {
+  assert.equal(getProtocolMetadata('creality-stock')?.supportStatus, 'implemented');
+  assert.equal(getProtocolMetadata('moonraker')?.supportStatus, 'implemented');
+  assert.equal(getProtocolMetadata('octoprint')?.supportStatus, 'implemented');
+  assert.equal(getProtocolMetadata('bambu-lan')?.supportStatus, 'unsupported');
+  assert.equal(getProtocolMetadata('prusalink')?.supportStatus, 'unsupported');
+  assert.equal(getProtocolMetadata('duet')?.supportStatus, 'unsupported');
+  assert.ok(PRINTER_PROTOCOLS.length >= 6);
+
+  const unsupported = createPrinterAdapter(makeTestProfile(8883, 8883, 'bambu-lan'));
+  assert.ok(unsupported instanceof UnsupportedProtocolAdapter);
+  const blocked = await unsupported.executeCommand({ type: 'pause_print' }, { confirmed: true });
+  assert.equal(blocked.allowed, false);
+  assert.match(blocked.reason, /not implemented/i);
+  unsupported.dispose();
+
+  const mockState = createEmptyStateForTest();
+  const fakeStore = {
+    getState: () => mockState,
+    update: (fn: (draft: typeof mockState) => void) => fn(mockState),
+    addAudit: () => undefined,
+  } as unknown as LocalStore;
+  const manager = new PrinterManager(fakeStore, () => {});
+  try {
+    await assert.rejects(
+      () => manager.discover({ authorized: false }),
+      /requires explicit user authorization/i
+    );
+
+    const badAdd = await manager.addPrinter({ provider: 'bambu-lan', host: '192.168.1.90' });
+    assert.equal(badAdd.ok, false);
+
+    const okAdd = await manager.addPrinter({ provider: 'moonraker', host: '192.168.1.91' });
+    assert.equal(okAdd.ok, true);
+    if (okAdd.ok) {
+      assert.equal(okAdd.snapshot.profile.name, '3D Printer (192.168.1.91)');
+      assert.equal(okAdd.snapshot.profile.provider, 'moonraker');
+    }
+  } finally {
+    manager.shutdown();
+  }
+});
+
+function createEmptyStateForTest() {
+  return {
+    emergencyStop: false,
+    printers: [] as PrinterProfile[],
+  };
+}

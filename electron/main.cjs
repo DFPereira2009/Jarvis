@@ -11,7 +11,7 @@ const {
 } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
-const { BackendManager } = require('./backend-manager.cjs');
+const { BackendManager, resolveDesktopStorage } = require('./backend-manager.cjs');
 const { configureSessionSecurity, attachNavigationGuards } = require('./security.cjs');
 const { loadWindowState, saveWindowState } = require('./window-state.cjs');
 const { registerIpcHandlers } = require('./ipc-handlers.cjs');
@@ -38,17 +38,30 @@ function isDevMode() {
   return !app.isPackaged && (process.env.JARVIS_DESKTOP_DEV === '1' || Boolean(process.env.JARVIS_DEV_URL));
 }
 
+let resolvedStorageCache = null;
+
+function getStorageInfo() {
+  if (resolvedStorageCache) return resolvedStorageCache;
+  resolvedStorageCache = resolveDesktopStorage({
+    isPackaged: app.isPackaged,
+    devMode: isDevMode(),
+    portableExecutableDir: process.env.PORTABLE_EXECUTABLE_DIR,
+    userDataDir: app.getPath('userData'),
+    appDataDir: app.getPath('appData'),
+  });
+  return resolvedStorageCache;
+}
+
 function getDataDir() {
-  const newDir = path.join(app.getPath('userData'), 'data');
-  const legacyDir = path.join(app.getPath('appData'), 'OpenJarvis', 'data');
-  if (!fs.existsSync(newDir) && fs.existsSync(legacyDir)) {
-    return legacyDir;
-  }
-  return newDir;
+  return getStorageInfo().dataDir;
 }
 
 function getWindowStatePath() {
-  return path.join(app.getPath('userData'), 'window-state.json');
+  return getStorageInfo().windowStatePath;
+}
+
+function getInstallMode() {
+  return getStorageInfo().installMode;
 }
 
 function resolveAssetPath(filename, devRelative) {
@@ -244,11 +257,14 @@ function createTray() {
 function ensureBackendManager() {
   if (backendManager) return backendManager;
 
+  const storage = getStorageInfo();
   backendManager = new BackendManager({
     isPackaged: app.isPackaged,
     resourcesPath: process.resourcesPath,
     rootDir: ROOT_DIR,
-    dataDir: getDataDir(),
+    dataDir: storage.dataDir,
+    installMode: storage.installMode,
+    portableFallback: storage.portableFallback,
     devUrl: process.env.JARVIS_DEV_URL || undefined,
     devMode: isDevMode(),
     preferredPort: Number(process.env.JARVIS_DESKTOP_PORT || 3000),
@@ -381,6 +397,7 @@ if (!gotLock) {
       getMainWindow: () => mainWindow,
       getStartupSnapshot: () => startupSnapshot,
       getDataDir,
+      getInstallMode,
       isDevMode,
       retryStartup: () => bootBackend(),
       restartBackend: () => bootBackend(),

@@ -4,17 +4,21 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { createInitialState } from '../src/shared/seed';
 import type { AuditEntry, OpenJarvisState, PermissionLevel, SystemMetrics } from '../src/shared/types';
+import {
+  ensureStorageDirectories,
+  resolveStorageLayout,
+  type StorageLayout,
+} from './system/environment';
+import type { DetectedHardwareReport } from './system/hardware-detection';
+import type { DetectedSoftwareReport } from './system/software-detection';
 
-const resolvedDataEnv = process.env.JARVIS_DATA_DIR || process.env.OPENJARVIS_DATA_DIR;
-export const DATA_DIR = resolvedDataEnv
-  ? path.resolve(resolvedDataEnv)
-  : path.resolve(process.cwd(), 'data');
-const STORE_PATH = path.resolve(DATA_DIR, 'openjarvis-store.json');
-export const BACKUP_DIR = path.resolve(DATA_DIR, 'backups');
+export const STORAGE_LAYOUT: StorageLayout = resolveStorageLayout();
+export const DATA_DIR = STORAGE_LAYOUT.root;
+const STORE_PATH = STORAGE_LAYOUT.legacyStoreFile;
+export const BACKUP_DIR = STORAGE_LAYOUT.backupsDir;
 
 function ensureDirs(): void {
-  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-  if (!fs.existsSync(BACKUP_DIR)) fs.mkdirSync(BACKUP_DIR, { recursive: true });
+  ensureStorageDirectories(STORAGE_LAYOUT);
 }
 
 const LEGACY_AGENT_NAMES: Record<string, string> = {
@@ -30,7 +34,7 @@ const LEGACY_AGENT_NAMES: Record<string, string> = {
   'QA and Testing Agent': 'U.L.T.R.O.N.',
 };
 
-function migrateLegacyAgentNames(state: OpenJarvisState): boolean {
+function migrateLegacyStoreState(state: OpenJarvisState): boolean {
   let changed = false;
   const mapName = (value: string): string => {
     const next = LEGACY_AGENT_NAMES[value];
@@ -88,6 +92,24 @@ function migrateLegacyAgentNames(state: OpenJarvisState): boolean {
   for (const mem of state.memories) {
     if (mem.id === 'mem-3') mem.title = replaceBrand(mem.title);
   }
+
+  // Strip unedited legacy developer-specific hardware seed assumptions
+  if (
+    state.routingConfig.hardwareProfile.gpu === 'NVIDIA RTX 3060' &&
+    state.routingConfig.hardwareProfile.cpu === 'Intel Core i5-13400F'
+  ) {
+    state.routingConfig.hardwareProfile = createInitialState().routingConfig.hardwareProfile;
+    changed = true;
+  }
+
+  const prevMemCount = state.memories.length;
+  state.memories = state.memories.filter(
+    (m) => !(m.id === 'mem-2' && m.tags.includes('rtx-3060') && /13400F/i.test(m.content))
+  );
+  if (state.memories.length !== prevMemCount) {
+    changed = true;
+  }
+
   if (!Array.isArray(state.printers)) {
     state.printers = [];
     changed = true;
@@ -137,17 +159,81 @@ export class LocalStore {
             },
           },
         };
-        if (migrateLegacyAgentNames(merged)) {
+        if (migrateLegacyStoreState(merged)) {
           this.save(merged);
         }
         return merged;
       }
     } catch (err) {
-      console.error('Failed to read OpenJarvis local store; initializing defaults.', err);
+      console.error('Failed to read Jarvis local store; initializing clean defaults.', err);
     }
     const fresh = createInitialState();
     this.save(fresh);
     return fresh;
+  }
+
+  public syncDetectedEnvironment(
+    hardware: DetectedHardwareReport,
+    software?: DetectedSoftwareReport
+  ): void {
+    this.update((draft) => {
+      draft.routingConfig.hardwareProfile = {
+        os: hardware.os.label,
+        gpu: hardware.gpu.model,
+        vramGb: hardware.gpu.vramGb,
+        ramGb: hardware.memory.totalGb,
+        cpu: hardware.cpu.model,
+      };
+
+      if (software) {
+        const detectedNames = new Set(software.ollama.models.map((m) => m.id));
+        for (const model of draft.models) {
+          if (model.provider === 'ollama') {
+            model.installed = detectedNames.has(model.id);
+            if (!model.installed) {
+              model.loaded = false;
+            }
+          }
+        }
+        for (const dm of software.ollama.models) {
+          if (!draft.models.some((m) => m.id === dm.id)) {
+            const estVram = dm.sizeGb > 0 ? Number((dm.sizeGb * 1.15).toFixed(1)) : 2.0;
+            draft.models.unshift({
+              id: dm.id,
+              name: dm.name,
+              provider: 'ollama',
+              family: dm.family || 'Local Ollama',
+              sizeGb: dm.sizeGb,
+              vramRequiredGb: hardware.gpu.dedicated ? estVram : 0,
+              ramRequiredGb: Math.max(2, Math.ceil(dm.sizeGb * 1.5)),
+              contextLength: 32768,
+              strengths: /coder|code/i.test(dm.id)
+                ? ['coding', 'general']
+                : /vision|llava|vl/i.test(dm.id)
+                  ? ['vision', 'ocr']
+                  : /r1|reason/i.test(dm.id)
+                    ? ['reasoning']
+                    : ['general'],
+              installed: true,
+              loaded: false,
+              quantization: dm.quantization || 'Local',
+              supportsVision: /vision|llava|vl/i.test(dm.id),
+            });
+          }
+        }
+
+        const activeExists = draft.models.some(
+          (m) => m.id === draft.routingConfig.activeLocalModelId && m.installed
+        );
+        if (!activeExists) {
+          const firstInstalled = draft.models.find((m) => m.provider === 'ollama' && m.installed);
+          draft.routingConfig.activeLocalModelId = firstInstalled?.id ?? '';
+          if (firstInstalled) {
+            firstInstalled.loaded = true;
+          }
+        }
+      }
+    });
   }
 
   public getState(): OpenJarvisState {
@@ -256,7 +342,7 @@ export function getRealSystemMetrics(state: OpenJarvisState): SystemMetrics {
       gpu: state.routingConfig.hardwareProfile.gpu,
       vramTotalGb: state.routingConfig.hardwareProfile.vramGb,
       vramAllocatedGb: Number(loadedVram.toFixed(1)),
-      ramBudgetGb: state.routingConfig.hardwareProfile.ramGb,
+      ramBudgetGb: ramTotalGb > 0 ? ramTotalGb : state.routingConfig.hardwareProfile.ramGb,
       cpu: state.routingConfig.hardwareProfile.cpu,
     },
   };

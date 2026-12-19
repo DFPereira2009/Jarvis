@@ -7,7 +7,8 @@ echo.
 
 where node >nul 2>nul
 if errorlevel 1 (
-  echo [ERRO] Node.js nao encontrado. Instala Node.js LTS em https://nodejs.org e tenta novamente.
+  echo [ERROR] Node.js 22 LTS or newer was not found.
+  echo         Install Node.js 22 LTS from https://nodejs.org and try again.
   pause
   exit /b 1
 )
@@ -15,11 +16,12 @@ if errorlevel 1 (
 node "%~dp0scripts\build-electron.mjs" %*
 if errorlevel 1 (
   echo.
-  echo [ERRO] O build falhou. Verifica as mensagens acima.
+  echo [ERROR] Build failed. Review the output above.
   pause
   exit /b 1
 )
 
 echo.
+echo Artifacts ready in electron\dist-installer\
 pause
 exit /b 0

@@ -34,14 +34,32 @@ Jarvis follows a **local-first desktop architecture** combining a hardened Elect
   - Allows only exact-origin navigation (`http://127.0.0.1:<port>`) or bundled status pages inside Electron; approved `https:`/`http:`/`mailto:` links open in the OS default browser.
   - Restricts session permissions strictly to `media`, `notifications`, and `audioCapture` on the active local origin.
 - **Orphan-Free Shutdown**: Closing Jarvis stops WebSocket/HTTP connections, shuts down printer polling and SQLite handles gracefully, and terminates the backend process tree cleanly.
+- **Secret Storage (`server/config/secret-store.ts`)**: API keys and printer credentials are encrypted at rest with AES-256-GCM inside `config/secrets.vault.json` and never returned in raw form to the frontend or config exports.
+
+---
+
+## Universal Configuration & Hardware Adaptation
+
+- **Configuration Hierarchy (`server/config/`)**:
+  1. `appDefaults` (clean cross-platform defaults, no user- or hardware-specific assumptions)
+  2. `osDefaults` (Windows / macOS / Linux platform paths & voice defaults)
+  3. `installConfig` (optional installation-scoped overrides)
+  4. `userPreferences` (`config/jarvis.config.json`, schema-versioned with migrations and corrupt-JSON backup recovery)
+  5. `deviceConfig` (isolated per-printer and per-companion settings)
+  6. `runtimeState` (ephemeral session overrides)
+- **Separated Storage Directories (`server/system/environment.ts`)**:
+  Data is organized under the OS user-data directory (`%APPDATA%\Jarvis` on Windows, `~/Library/Application Support/Jarvis` on macOS, `~/.local/share/Jarvis` on Linux, or `JARVIS_DATA_DIR`): `config/`, `database/`, `memory/`, `backups/`, `logs/`, `cache/`, `models/`, and `devices/`.
+- **Hardware & Runtime Detection (`server/system/`)**:
+  Detects OS, CPU cores/architecture, RAM, GPU & VRAM (NVIDIA `nvidia-smi`, Windows CIM, macOS `system_profiler`, Linux DRM), disk space, local Ollama endpoint/models, and OS speech engines to drive the first-launch Setup Wizard and adaptive AI routing.
 
 ---
 
 ## Hybrid AI Routing & Autonomy Model
 
-- **Local First**: Queries route to configured local Ollama models whenever available, keeping personal prompts on-device.
-- **Consented Cloud Fallback**: Optional server-side Gemini fallback (`GEMINI_API_KEY`) only executes when configured and permitted—sensitive context requires explicit consent when enabled.
-- **Permission Levels (`L1`–`L3`) & Emergency Stop**:
-  - `L1` (Read/Compute): Runs immediately.
-  - `L2` (Controlled Device / External Action): Queues user approval via HUD and native Windows notification when unfocused.
+- **Local First**: Queries route to detected local Ollama models whenever available and within detected hardware budgets, keeping personal prompts on-device.
+- **Consented Cloud Fallback**: Optional server-side Gemini fallback (`GEMINI_API_KEY` env var or encrypted `SecretStore`) only executes when configured and permitted—sensitive context requires explicit consent when enabled.
+- **Permission Levels (`L0`–`L3`) & Emergency Stop**:
+  - `L0`–`L1` (Read/Reversible Local): Runs automatically when permitted.
+  - `L2` (Controlled Device / External Action): Queues explicit confirmation (e.g., printer control, email, installs).
   - `L3` (Critical System Action): Strictly guarded behind explicit confirmation and blocked whenever **Emergency Stop** is active.
+

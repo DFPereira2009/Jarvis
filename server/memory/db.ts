@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { DATA_DIR } from '../store';
+import { DATA_DIR, STORAGE_LAYOUT } from '../store';
 import type { MemoryBackupInfo, OpenJarvisState } from '../../src/shared/types';
 
 export const CURRENT_SCHEMA_VERSION = 2;
@@ -31,11 +31,14 @@ export class MemoryDatabase {
   private txDepth = 0;
 
   constructor(options: MemoryDatabaseOptions = {}) {
-    const resolvedDir = options.dbPath ? path.dirname(path.resolve(options.dbPath)) : DATA_DIR;
+    const defaultDbPath = fs.existsSync(STORAGE_LAYOUT.legacyDbFile)
+      ? STORAGE_LAYOUT.legacyDbFile
+      : path.join(STORAGE_LAYOUT.databaseDir, 'jarvis-memory.sqlite');
+    const resolvedDir = options.dbPath ? path.dirname(path.resolve(options.dbPath)) : path.dirname(defaultDbPath);
     if (options.dbPath !== ':memory:' && !fs.existsSync(resolvedDir)) {
       fs.mkdirSync(resolvedDir, { recursive: true });
     }
-    this.dbPath = options.dbPath === ':memory:' ? ':memory:' : path.resolve(options.dbPath ?? path.join(DATA_DIR, 'jarvis-memory.sqlite'));
+    this.dbPath = options.dbPath === ':memory:' ? ':memory:' : path.resolve(options.dbPath ?? defaultDbPath);
     this.db = new DatabaseSync(this.dbPath);
     this.db.exec('PRAGMA foreign_keys = ON;');
     if (this.dbPath !== ':memory:') {
@@ -789,13 +792,13 @@ export class MemoryDatabase {
 
 export function deriveProjectKey(text: string): string | null {
   const lower = text.toLowerCase();
-  if (/(ender|creality|3d print|impressora|orca|nebula|filament|gcode)/.test(lower)) {
-    return 'ender-3-v3-ke';
+  if (/(ender|creality|klipper|moonraker|octoprint|3d print|impressora|orca|nebula|filament|gcode)/.test(lower)) {
+    return '3d-printers';
   }
   if (/(android|companion|qr pair|tailscale|wireguard)/.test(lower)) {
     return 'jarvis-android';
   }
-  if (/(jarvis|ollama|rtx 3060|whisper|piper|electron|windows\.exe)/.test(lower)) {
+  if (/(jarvis|ollama|gpu|vram|whisper|piper|electron|desktop)/.test(lower)) {
     return 'jarvis-core';
   }
   return null;
@@ -902,22 +905,27 @@ export function hydrateInitialGraphFromState(
       entityType: 'device',
       memoryKind: 'semantic',
       name: `${hw.os} Workstation`,
-      aliases: ['My PC', 'Main Workstation'],
-      description: `${hw.os}, ${hw.cpu}, ${hw.ramGb} GB RAM, ${hw.gpu} (${hw.vramGb} GB VRAM).`,
+      aliases: ['My PC', 'Main Workstation', 'Host Machine'],
+      description: `${hw.os}, ${hw.cpu}, ${hw.ramGb} GB RAM, ${hw.gpu}${hw.vramGb > 0 ? ` (${hw.vramGb} GB VRAM)` : ''}.`,
       projectKey: 'jarvis-core',
       props: { os: hw.os, cpu: hw.cpu, ramGb: hw.ramGb, gpu: hw.gpu, vramGb: hw.vramGb },
-      tags: ['windows', 'pc', 'hardware'],
+      tags: ['workstation', 'pc', 'hardware'],
     });
+    const dynamicGpuAliases = [hw.gpu]
+      .filter((label) => Boolean(label) && !/auto-detect/i.test(label));
     addSeedNode({
       id: 'node-gpu',
       entityType: 'device',
       memoryKind: 'semantic',
       name: hw.gpu,
-      aliases: ['RTX 3060', 'NVIDIA RTX 3060', '3060 12GB'],
-      description: `Primary GPU with ${hw.vramGb} GB VRAM budget for local Q4 LLM inference.`,
+      aliases: dynamicGpuAliases,
+      description:
+        hw.vramGb > 0
+          ? `Detected GPU accelerator (${hw.vramGb} GB VRAM) for local AI inference.`
+          : 'CPU / integrated graphics compute fallback.',
       projectKey: 'jarvis-core',
       props: { vramGb: hw.vramGb },
-      tags: ['gpu', 'vram', 'rtx-3060'],
+      tags: ['gpu', 'vram', 'hardware'],
     });
     addSeedNode({
       id: 'node-ollama',
@@ -925,9 +933,9 @@ export function hydrateInitialGraphFromState(
       memoryKind: 'semantic',
       name: 'Ollama Local Inference',
       aliases: ['Ollama', 'Ollama LLM'],
-      description: `Local-first LLM engine at ${state.routingConfig.ollamaUrl}. Active model: ${state.routingConfig.activeLocalModelId}.`,
+      description: `Local-first LLM runtime at ${state.routingConfig.ollamaUrl}.${state.routingConfig.activeLocalModelId ? ` Active model: ${state.routingConfig.activeLocalModelId}.` : ''}`,
       projectKey: 'jarvis-core',
-      props: { endpoint: state.routingConfig.ollamaUrl, activeModel: state.routingConfig.activeLocalModelId },
+      props: { endpoint: state.routingConfig.ollamaUrl, activeModel: state.routingConfig.activeLocalModelId || null },
       tags: ['ollama', 'local-ai', 'llm'],
     });
     addSeedNode({
@@ -936,16 +944,16 @@ export function hydrateInitialGraphFromState(
       memoryKind: 'project',
       name: 'Jarvis Platform',
       aliases: ['Jarvis', 'Jarvis Core'],
-      description: 'Local-first Windows personal AI OS with hybrid L0–L3 autonomy, multi-agent workspace, networked memory, and intelligent web research.',
+      description: 'Local-first personal AI workspace with hybrid L0–L3 autonomy, multi-agent orchestration, networked memory, and intelligent web research.',
       projectKey: 'jarvis-core',
-      tags: ['jarvis', 'local-first', 'windows'],
+      tags: ['jarvis', 'local-first', 'desktop'],
     });
     addSeedNode({
       id: 'node-project-android',
       entityType: 'project',
       memoryKind: 'project',
-      name: 'Jarvis Android Companion',
-      aliases: ['Android Companion', 'Jarvis Android'],
+      name: 'Jarvis Companion Devices',
+      aliases: ['Android Companion', 'Companion Device'],
       description: 'Direct local Wi-Fi / WireGuard / Tailscale companion paired via QR code for remote approvals and alerts.',
       projectKey: 'jarvis-android',
       tags: ['android', 'qr', 'tailscale', 'lan'],
@@ -954,11 +962,11 @@ export function hydrateInitialGraphFromState(
       id: 'node-project-printer',
       entityType: 'project',
       memoryKind: 'project',
-      name: 'Creality Ender 3 V3 KE Integration',
-      aliases: ['Ender 3 V3 KE', 'Creality Ender', 'Ender KE'],
-      description: 'Stock-firmware, no-root LAN adapter (HTTP :80, WS :9999, optional Nebula camera :8080). Phase 1 read-only telemetry live; Phase 2 print controls queued behind L2 confirmation.',
-      projectKey: 'ender-3-v3-ke',
-      tags: ['creality', 'ender-3-v3-ke', '3d-printer', 'orcaslicer'],
+      name: '3D Printer Integrations',
+      aliases: ['3D Printer', 'Printer Hub'],
+      description: 'Capability-based LAN 3D printer integration supporting Creality stock firmware, Klipper/Moonraker, and OctoPrint over private LAN.',
+      projectKey: '3d-printers',
+      tags: ['3d-printer', 'lan', 'creality', 'moonraker', 'octoprint'],
     });
     addSeedNode({
       id: 'node-pref-voice',
@@ -968,14 +976,14 @@ export function hydrateInitialGraphFromState(
       description: `Prefers ${state.voiceSettings.language} responses with wake word "${state.voiceSettings.wakeWord}".`,
       projectKey: null,
       props: { language: state.voiceSettings.language, wakeWord: state.voiceSettings.wakeWord },
-      tags: ['voice', 'pt-pt', 'preference'],
+      tags: ['voice', state.voiceSettings.language.toLowerCase(), 'preference'],
     });
     addSeedNode({
       id: 'node-pref-local-first',
       entityType: 'preference',
       memoryKind: 'preference',
       name: 'Local-First Privacy Policy',
-      description: 'Personal memory and inference stay on the user PC by default. Cloud providers require explicit consent for sensitive data.',
+      description: 'Personal memory and inference stay on the user machine by default. Cloud providers require explicit consent for sensitive data.',
       projectKey: null,
       tags: ['privacy', 'local-first', 'security'],
     });
@@ -984,7 +992,7 @@ export function hydrateInitialGraphFromState(
       entityType: 'procedure',
       memoryKind: 'procedural',
       name: 'Verify Local Inference & Start Jarvis',
-      description: 'Prerequisites: Ollama installed on Windows. Steps: 1) Run `ollama serve`. 2) Launch Jarvis desktop or server on port 3000. 3) Verify status shows Online and local model fits 12 GB VRAM. Risk: low.',
+      description: 'Prerequisites: Optional Ollama runtime installed locally. Steps: 1) Run `ollama serve` if using local models. 2) Launch Jarvis desktop or server. 3) Verify hardware fit in Settings > AI & Hardware.',
       projectKey: 'jarvis-core',
       tags: ['procedure', 'startup', 'ollama'],
     });

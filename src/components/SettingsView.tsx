@@ -1,20 +1,116 @@
 import React, { useState } from 'react';
-import { Archive, RefreshCw, ShieldCheck } from 'lucide-react';
+import {
+  Archive,
+  Cpu,
+  Download,
+  FolderOpen,
+  KeyRound,
+  RefreshCw,
+  RotateCcw,
+  ShieldCheck,
+  Sparkles,
+  Upload,
+} from 'lucide-react';
 import { ARCHITECTURE_BLUEPRINT } from '../shared/seed';
+import type { ClientConfigSnapshot, SettingSourceStatus, SupportedLanguage } from '../shared/configTypes';
 import type { OpenJarvisState, PermissionLevel } from '../shared/types';
 import { formatPermissionLabel } from '../shared/core';
 
 interface SettingsViewProps {
   state: OpenJarvisState;
+  configSnapshot: ClientConfigSnapshot | null;
   availableVoices: SpeechSynthesisVoice[];
   onRefresh: () => Promise<void>;
+  onRefreshConfig: () => Promise<void>;
+  onOpenWizard: () => void;
 }
 
-type SubTab = 'security' | 'voice' | 'integrations' | 'audit' | 'architecture';
+type SubTab =
+  | 'system'
+  | 'security'
+  | 'voice'
+  | 'storage'
+  | 'secrets'
+  | 'integrations'
+  | 'audit'
+  | 'architecture';
 
-export function SettingsView({ state, availableVoices, onRefresh }: SettingsViewProps) {
-  const [subTab, setSubTab] = useState<SubTab>('security');
-  const [backupMsg, setBackupMsg] = useState<string | null>(null);
+function sourceLabel(source?: SettingSourceStatus): { text: string; className: string } {
+  switch (source) {
+    case 'detected':
+      return { text: 'Detected', className: 'text-emerald-300' };
+    case 'user':
+      return { text: 'User configured', className: 'text-sky-300' };
+    case 'unavailable':
+      return { text: 'Unavailable', className: 'text-amber-300' };
+    default:
+      return { text: 'Default', className: 'text-slate-400' };
+  }
+}
+
+function storageSourceLabel(source?: ClientConfigSnapshot['storage']['source']): string {
+  switch (source) {
+    case 'portable':
+      return 'Portable Mode (Jarvis-Data next to executable)';
+    case 'custom':
+      return 'Custom Directory';
+    case 'workspace-dev':
+      return 'Developer Workspace (./data)';
+    case 'env':
+      return 'Configured Environment Path';
+    case 'os-user-data':
+    default:
+      return 'Standard Desktop AppData';
+  }
+}
+
+export function SettingsView({
+  state,
+  configSnapshot,
+  availableVoices,
+  onRefresh,
+  onRefreshConfig,
+  onOpenWizard,
+}: SettingsViewProps) {
+  const [subTab, setSubTab] = useState<SubTab>('system');
+  const [notice, setNotice] = useState<{ text: string; tone: 'ok' | 'rose' } | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [secretInputs, setSecretInputs] = useState<Record<string, string>>({});
+  const [importJson, setImportJson] = useState('');
+
+  const cfg = configSnapshot?.config;
+  const hw = configSnapshot?.hardware;
+  const sw = configSnapshot?.software;
+  const sources = configSnapshot?.sources ?? {};
+
+  const updateConfigPatch = async (patch: Record<string, unknown>, overrideKeys: string[] = []) => {
+    const resp = await fetch('/api/config', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ patch, overrideKeys }),
+    });
+    if (resp.ok) {
+      await onRefresh();
+      await onRefreshConfig();
+      setNotice({ text: 'Configuration saved.', tone: 'ok' });
+    }
+  };
+
+  const handleRescanEnvironment = async () => {
+    setScanning(true);
+    setNotice(null);
+    try {
+      const resp = await fetch('/api/system/detect', { method: 'POST' });
+      if (!resp.ok) throw new Error('Environment detection failed.');
+      await onRefresh();
+      await onRefreshConfig();
+      setNotice({ text: 'System hardware, software, and Ollama environment refreshed.', tone: 'ok' });
+    } catch (err) {
+      setNotice({ text: err instanceof Error ? err.message : 'Scan failed.', tone: 'rose' });
+    } finally {
+      setScanning(false);
+    }
+  };
 
   const updateVoice = async (patch: Record<string, unknown>) => {
     await fetch('/api/settings/voice', {
@@ -22,7 +118,18 @@ export function SettingsView({ state, availableVoices, onRefresh }: SettingsView
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
     });
+    if (cfg) {
+      await fetch('/api/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          patch: { voice: { ...cfg.voice, ...patch } },
+          overrideKeys: Object.keys(patch).map((k) => `voice.${k}`),
+        }),
+      });
+    }
     await onRefresh();
+    await onRefreshConfig();
   };
 
   const updatePermission = async (id: string, level: PermissionLevel, autoExecute: boolean) => {
@@ -52,8 +159,78 @@ export function SettingsView({ state, availableVoices, onRefresh }: SettingsView
     const resp = await fetch('/api/backup', { method: 'POST' });
     if (resp.ok) {
       const info = (await resp.json()) as { filename: string; sizeBytes: number };
-      setBackupMsg(`Saved backup ${info.filename} (${Math.round(info.sizeBytes / 1024)} KB)`);
+      setNotice({
+        text: `Saved backup ${info.filename} (${Math.round(info.sizeBytes / 1024)} KB)`,
+        tone: 'ok',
+      });
       await onRefresh();
+    }
+  };
+
+  const handleExportConfig = async () => {
+    const resp = await fetch('/api/config/export');
+    if (!resp.ok) return;
+    const bundle = await resp.json();
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `jarvis-config-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setNotice({ text: 'Exported sanitized configuration (secrets excluded).', tone: 'ok' });
+  };
+
+  const handleImportConfig = async () => {
+    try {
+      const parsed = JSON.parse(importJson);
+      const resp = await fetch('/api/config/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(parsed),
+      });
+      const data = (await resp.json()) as { error?: string; importWarnings?: string[] };
+      if (!resp.ok) throw new Error(data.error || 'Import failed.');
+      setImportJson('');
+      await onRefresh();
+      await onRefreshConfig();
+      setNotice({
+        text: `Imported configuration profile${
+          data.importWarnings?.length ? ` (${data.importWarnings.length} migration note(s))` : ''
+        }.`,
+        tone: 'ok',
+      });
+    } catch (err) {
+      setNotice({ text: err instanceof Error ? err.message : 'Invalid JSON.', tone: 'rose' });
+    }
+  };
+
+  const handleResetConfig = async (scope: 'all' | 'ai' | 'voice' | 'network' | 'permissions') => {
+    const resp = await fetch('/api/config/reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope }),
+    });
+    if (resp.ok) {
+      await onRefresh();
+      await onRefreshConfig();
+      setNotice({ text: `Reset "${scope}" settings to hardware/platform defaults.`, tone: 'ok' });
+    }
+  };
+
+  const handleSaveSecret = async (key: string, value: string | null) => {
+    const resp = await fetch('/api/config/secrets', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key, value }),
+    });
+    if (resp.ok) {
+      setSecretInputs((prev) => ({ ...prev, [key]: '' }));
+      await onRefreshConfig();
+      setNotice({
+        text: value ? `Saved encrypted secret "${key}".` : `Cleared secret "${key}".`,
+        tone: 'ok',
+      });
     }
   };
 
@@ -62,25 +239,47 @@ export function SettingsView({ state, availableVoices, onRefresh }: SettingsView
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-800/80 pb-4">
         <div>
           <h1 className="font-display text-2xl font-semibold tracking-tight text-slate-100">
-            Settings & Security
+            Settings &amp; Environment
           </h1>
           <p className="mt-1 text-sm text-slate-400">
-            Hybrid permissions, PT-PT voice, MCP integration hub, audit log, and architecture blueprint
+            Portable hardware configuration, multi-layer overrides, storage locations, encrypted secrets, and autonomy rules
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => void createBackup()}
-          className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-2 text-xs font-medium text-slate-200 hover:border-cyan-500/50 whitespace-nowrap"
-        >
-          <Archive className="h-4 w-4 text-cyan-400" />
-          Create Local Backup
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onOpenWizard}
+            className="flex items-center gap-1.5 rounded-lg border border-sky-400/35 bg-sky-500/15 px-3.5 py-2 text-xs font-medium text-sky-100 hover:bg-sky-500/25 whitespace-nowrap"
+          >
+            <Sparkles className="h-4 w-4 text-sky-300" />
+            Setup Wizard
+          </button>
+          <button
+            type="button"
+            onClick={() => void createBackup()}
+            className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-2 text-xs font-medium text-slate-200 hover:border-cyan-500/50 whitespace-nowrap"
+          >
+            <Archive className="h-4 w-4 text-cyan-400" />
+            Create Local Backup
+          </button>
+        </div>
       </div>
 
-      {backupMsg && (
-        <div className="rounded-lg border border-emerald-500/35 bg-emerald-950/20 px-4 py-2 text-xs text-emerald-200">
-          {backupMsg}
+      {notice && (
+        <div
+          className={`rounded-lg border px-4 py-2 text-xs ${
+            notice.tone === 'rose'
+              ? 'border-rose-500/35 bg-rose-950/20 text-rose-200'
+              : 'border-emerald-500/35 bg-emerald-950/20 text-emerald-200'
+          }`}
+        >
+          {notice.text}
+        </div>
+      )}
+
+      {configSnapshot?.recoveryEvent && (
+        <div className="rounded-lg border border-amber-500/40 bg-amber-950/25 px-4 py-2.5 text-xs text-amber-200">
+          Recovered from corrupted configuration ({configSnapshot.recoveryEvent.reason}). Clean defaults applied.
         </div>
       )}
 
@@ -88,11 +287,14 @@ export function SettingsView({ state, availableVoices, onRefresh }: SettingsView
       <div className="flex flex-wrap gap-1 rounded-lg bg-slate-900 p-1 w-fit">
         {(
           [
+            { id: 'system', label: 'System & Region' },
             { id: 'security', label: 'Permissions' },
-            { id: 'voice', label: 'Voice (PT-PT)' },
+            { id: 'voice', label: 'Voice Engine' },
+            { id: 'storage', label: 'Storage & Backup' },
+            { id: 'secrets', label: 'API Keys & Secrets' },
             { id: 'integrations', label: 'MCP & Integrations' },
             { id: 'audit', label: 'Audit Log' },
-            { id: 'architecture', label: 'Architecture & Audit' },
+            { id: 'architecture', label: 'Architecture' },
           ] as Array<{ id: SubTab; label: string }>
         ).map((tab) => (
           <button
@@ -109,6 +311,185 @@ export function SettingsView({ state, availableVoices, onRefresh }: SettingsView
           </button>
         ))}
       </div>
+
+      {/* System, Detected Hardware & Regional Settings */}
+      {subTab === 'system' && (
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+          <section className="rounded-xl border border-slate-800/80 bg-[#0B111C] p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Cpu className="h-4 w-4 text-sky-300" />
+                <h2 className="font-display text-base font-semibold text-slate-100">
+                  Detected System Profile
+                </h2>
+              </div>
+              <button
+                type="button"
+                disabled={scanning}
+                onClick={() => void handleRescanEnvironment()}
+                className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:border-sky-400/50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${scanning ? 'animate-spin' : ''}`} />
+                {scanning ? 'Scanning…' : 'Rescan Host'}
+              </button>
+            </div>
+
+            <dl className="divide-y divide-slate-800/70 text-xs">
+              {[
+                {
+                  label: 'Operating System',
+                  value: hw?.os.label || state.routingConfig.hardwareProfile.os,
+                  status: sources['system.osLabel']?.source,
+                },
+                {
+                  label: 'Processor',
+                  value: hw
+                    ? `${hw.cpu.model} (${hw.cpu.logicalCores} logical cores · ${hw.cpu.architecture})`
+                    : state.routingConfig.hardwareProfile.cpu,
+                  status: hw ? ('detected' as const) : ('unavailable' as const),
+                },
+                {
+                  label: 'System Memory',
+                  value: hw
+                    ? `${hw.memory.totalGb} GB total (${hw.memory.availableGb} GB free)`
+                    : `${state.routingConfig.hardwareProfile.ramGb} GB`,
+                  status: sources['system.ramGb']?.source,
+                },
+                {
+                  label: 'GPU & Acceleration',
+                  value: hw
+                    ? `${hw.gpu.model} · ${
+                        hw.gpu.vramGb > 0 ? `${hw.gpu.vramGb} GB VRAM` : 'No dedicated VRAM'
+                      } (${(hw.gpu.backends[0] || 'cpu').toUpperCase()})`
+                    : state.routingConfig.hardwareProfile.gpu,
+                  status: sources['system.gpu']?.source,
+                },
+                {
+                  label: 'Ollama Runtime',
+                  value: sw
+                    ? `${sw.ollama.status} · ${sw.ollama.models.length} model(s) at ${sw.ollama.endpoint}`
+                    : 'Pending scan',
+                  status: sources['ai.ollamaStatus']?.source,
+                },
+                {
+                  label: 'Active Local Model',
+                  value: cfg?.ai.activeLocalModelId || 'None selected',
+                  status: sources['ai.activeLocalModelId']?.source,
+                },
+              ].map((row) => {
+                const badge = sourceLabel(row.status);
+                return (
+                  <div key={row.label} className="flex items-center justify-between gap-4 py-2.5">
+                    <dt className="text-slate-400">{row.label}</dt>
+                    <dd className="text-right">
+                      <div className="font-mono text-slate-100">{row.value}</div>
+                      <div className={`text-[10px] font-medium ${badge.className}`}>{badge.text}</div>
+                    </dd>
+                  </div>
+                );
+              })}
+            </dl>
+          </section>
+
+          <section className="rounded-xl border border-slate-800/80 bg-[#0B111C] p-5 space-y-4">
+            <h2 className="font-display text-base font-semibold text-slate-100">
+              Language, Region &amp; Network Defaults
+            </h2>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <label className="block space-y-1 text-xs text-slate-400">
+                <span>Interface Language</span>
+                <select
+                  value={cfg?.language ?? 'en-GB'}
+                  onChange={(e) => {
+                    const lang = e.target.value as SupportedLanguage;
+                    void updateConfigPatch(
+                      {
+                        language: lang,
+                        region: { ...(cfg?.region ?? {}), locale: lang },
+                        voice: {
+                          ...(cfg?.voice ?? {}),
+                          language: lang === 'pt-PT' ? 'pt-PT' : 'en-GB',
+                        },
+                      },
+                      ['language', 'voice.language']
+                    );
+                  }}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-100"
+                >
+                  <option value="en-GB">English (UK)</option>
+                  <option value="en-US">English (US)</option>
+                  <option value="pt-PT">Português (Portugal)</option>
+                  <option value="es-ES">Español (España)</option>
+                  <option value="fr-FR">Français (France)</option>
+                </select>
+              </label>
+
+              <label className="block space-y-1 text-xs text-slate-400">
+                <span>Measurement System</span>
+                <select
+                  value={cfg?.region.measurementSystem ?? 'metric'}
+                  onChange={(e) =>
+                    void updateConfigPatch(
+                      { region: { ...(cfg?.region ?? {}), measurementSystem: e.target.value } },
+                      ['region.measurementSystem']
+                    )
+                  }
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-100"
+                >
+                  <option value="metric">Metric (°C, mm)</option>
+                  <option value="imperial">Imperial (°F, in)</option>
+                </select>
+              </label>
+
+              <label className="block space-y-1 text-xs text-slate-400">
+                <span>LAN Discovery Authorization</span>
+                <select
+                  value={cfg?.permissions.lanDiscoveryAuthorized ? 'authorized' : 'ask'}
+                  onChange={(e) =>
+                    void updateConfigPatch(
+                      {
+                        permissions: {
+                          ...(cfg?.permissions ?? {}),
+                          lanDiscoveryAuthorized: e.target.value === 'authorized',
+                        },
+                      },
+                      ['permissions.lanDiscoveryAuthorized']
+                    )
+                  }
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-100"
+                >
+                  <option value="ask">Ask before every LAN scan</option>
+                  <option value="authorized">Authorized for private LAN</option>
+                </select>
+              </label>
+
+              <label className="block space-y-1 text-xs text-slate-400">
+                <span>Timezone</span>
+                <input
+                  type="text"
+                  value={cfg?.region.timezone ?? 'UTC'}
+                  onChange={(e) =>
+                    void updateConfigPatch(
+                      { region: { ...(cfg?.region ?? {}), timezone: e.target.value } },
+                      ['region.timezone']
+                    )
+                  }
+                  className="w-full rounded-lg border border-slate-700 bg-[#06090F] px-3 py-2 font-mono text-xs text-slate-100"
+                />
+              </label>
+            </div>
+
+            {hw && (
+              <div className="rounded-xl border border-sky-400/20 bg-sky-950/20 p-3.5 text-xs text-sky-100 space-y-1">
+                <div className="font-medium">
+                  Hardware-Aware Tier: {hw.aiRecommendation.tier.toUpperCase()} (max ~{hw.aiRecommendation.maxLocalModelSizeB}B params)
+                </div>
+                <p className="text-slate-300">{hw.aiRecommendation.summary}</p>
+              </div>
+            )}
+          </section>
+        </div>
+      )}
 
       {/* Permissions Matrix */}
       {subTab === 'security' && (
@@ -174,18 +555,23 @@ export function SettingsView({ state, availableVoices, onRefresh }: SettingsView
       {subTab === 'voice' && (
         <section className="max-w-2xl space-y-4 rounded-xl border border-slate-800/80 bg-[#0B111C] p-5">
           <h2 className="font-display text-base font-semibold text-slate-100">
-            Voice Engine Configuration (Portuguese — Portugal)
+            Voice Engine Configuration
           </h2>
+          {sw && (
+            <p className="text-xs text-slate-400">
+              {sw.voice.speechRecognitionNote}
+            </p>
+          )}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <label className="block space-y-1 text-xs text-slate-400">
-              <span>Primary Language</span>
+              <span>Voice Language</span>
               <select
                 value={state.voiceSettings.language}
                 onChange={(e) => void updateVoice({ language: e.target.value })}
                 className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-100"
               >
-                <option value="pt-PT">Português (Portugal) · pt-PT</option>
                 <option value="en-GB">English (UK) · en-GB</option>
+                <option value="pt-PT">Português (Portugal) · pt-PT</option>
               </select>
             </label>
             <label className="block space-y-1 text-xs text-slate-400">
@@ -198,13 +584,13 @@ export function SettingsView({ state, availableVoices, onRefresh }: SettingsView
               />
             </label>
             <label className="block space-y-1 text-xs text-slate-400 sm:col-span-2">
-              <span>TTS Voice (Browser preview / Piper fallback)</span>
+              <span>TTS Voice</span>
               <select
                 value={state.voiceSettings.voiceName}
                 onChange={(e) => void updateVoice({ voiceName: e.target.value })}
                 className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-100"
               >
-                <option value="default">Auto-select Portuguese (pt-PT) voice</option>
+                <option value="default">Auto-select system voice matching language</option>
                 {availableVoices.map((v) => (
                   <option key={v.name} value={v.name}>
                     {v.name} ({v.lang})
@@ -257,7 +643,7 @@ export function SettingsView({ state, availableVoices, onRefresh }: SettingsView
               />
             </label>
             <label className="flex items-center justify-between gap-3">
-              <span>Allow remote microphone from paired Android device</span>
+              <span>Allow remote microphone from paired companion device</span>
               <input
                 type="checkbox"
                 checked={state.voiceSettings.remoteMicEnabled}
@@ -265,6 +651,155 @@ export function SettingsView({ state, availableVoices, onRefresh }: SettingsView
                 className="h-4 w-4 accent-cyan-400"
               />
             </label>
+          </div>
+        </section>
+      )}
+
+      {/* Storage Paths, Export / Import & Reset */}
+      {subTab === 'storage' && (
+        <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+          <section className="rounded-xl border border-slate-800/80 bg-[#0B111C] p-5 space-y-3">
+            <div className="flex items-center gap-2">
+              <FolderOpen className="h-4 w-4 text-sky-300" />
+              <h2 className="font-display text-base font-semibold text-slate-100">
+                Platform Storage Directories
+              </h2>
+            </div>
+            <p className="text-xs text-slate-400">
+              Jarvis keeps configuration, SQLite knowledge memory, device configs, backups, and caches in clean, OS-appropriate paths.
+            </p>
+            {configSnapshot && (
+              <dl className="divide-y divide-slate-800/70 text-xs">
+                {[
+                  ['Install Mode', storageSourceLabel(configSnapshot.storage.source)],
+                  ['Data Root', configSnapshot.storage.root],
+                  ['Config', configSnapshot.storage.configDir],
+                  ['Database', configSnapshot.storage.databaseDir],
+                  ['Memory', configSnapshot.storage.memoryDir],
+                  ['Backups', configSnapshot.storage.backupsDir],
+                  ['Devices', configSnapshot.storage.devicesDir],
+                  ['Logs & Cache', `${configSnapshot.storage.logsDir} · ${configSnapshot.storage.cacheDir}`],
+                ].map(([label, val]) => (
+                  <div key={label} className="flex items-center justify-between gap-3 py-2">
+                    <dt className="text-slate-400 shrink-0">{label}</dt>
+                    <dd className="font-mono text-[11px] text-slate-200 truncate">{val}</dd>
+                  </div>
+                ))}
+              </dl>
+            )}
+          </section>
+
+          <section className="rounded-xl border border-slate-800/80 bg-[#0B111C] p-5 space-y-4">
+            <h2 className="font-display text-base font-semibold text-slate-100">
+              Portable Export, Import &amp; Reset
+            </h2>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => void handleExportConfig()}
+                className="flex items-center gap-1.5 rounded-lg border border-sky-400/35 bg-sky-500/15 px-3.5 py-2 text-xs font-medium text-sky-100 hover:bg-sky-500/25"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Export Sanitized Config JSON
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleResetConfig('all')}
+                className="flex items-center gap-1.5 rounded-lg border border-rose-400/35 bg-rose-950/25 px-3.5 py-2 text-xs font-medium text-rose-200 hover:bg-rose-950/40"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Reset All Settings
+              </button>
+            </div>
+            <div className="space-y-2 border-t border-slate-800/70 pt-3">
+              <label className="block text-xs text-slate-400">
+                Import Sanitized Configuration JSON
+              </label>
+              <textarea
+                rows={4}
+                value={importJson}
+                onChange={(e) => setImportJson(e.target.value)}
+                placeholder="Paste exported jarvis-config-*.json content…"
+                className="w-full rounded-lg border border-slate-700 bg-[#06090F] p-2.5 font-mono text-[11px] text-slate-100"
+              />
+              <button
+                type="button"
+                disabled={!importJson.trim()}
+                onClick={() => void handleImportConfig()}
+                className="flex items-center gap-1.5 rounded-lg bg-cyan-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-cyan-400 disabled:opacity-50"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                Import &amp; Apply
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* Encrypted Local Secret Vault */}
+      {subTab === 'secrets' && (
+        <section className="max-w-3xl rounded-xl border border-slate-800/80 bg-[#0B111C] p-5 space-y-4">
+          <div className="flex items-center gap-2">
+            <KeyRound className="h-4 w-4 text-sky-300" />
+            <h2 className="font-display text-base font-semibold text-slate-100">
+              Encrypted Local Credentials Vault
+            </h2>
+          </div>
+          <p className="text-xs text-slate-400">
+            Keys are encrypted at rest inside your local configuration folder and are never sent back to the browser or included in config exports.
+          </p>
+          <div className="space-y-3">
+            {[
+              { key: 'geminiApiKey', label: 'Optional Cloud AI API Key (Gemini)' },
+              { key: 'tavilyApiKey', label: 'Tavily Web Search API Key' },
+              { key: 'braveApiKey', label: 'Brave Search API Key' },
+            ].map((item) => {
+              const meta = configSnapshot?.secrets.find((s) => s.key === item.key);
+              const draftVal = secretInputs[item.key] ?? '';
+              return (
+                <div
+                  key={item.key}
+                  className="flex flex-col gap-2 rounded-xl border border-slate-800 bg-[#06090F] p-3.5 sm:flex-row sm:items-center"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-medium text-slate-200">{item.label}</div>
+                    <div className="font-mono text-[11px] text-slate-400">
+                      {meta?.configured
+                        ? `Configured (${meta.hint || 'masked'})`
+                        : 'Not configured'}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="password"
+                      value={draftVal}
+                      onChange={(e) =>
+                        setSecretInputs((prev) => ({ ...prev, [item.key]: e.target.value }))
+                      }
+                      placeholder={meta?.configured ? 'Enter new key to replace…' : 'Paste API key…'}
+                      className="w-52 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-xs text-slate-100"
+                    />
+                    <button
+                      type="button"
+                      disabled={!draftVal.trim()}
+                      onClick={() => void handleSaveSecret(item.key, draftVal.trim())}
+                      className="rounded-lg bg-cyan-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-cyan-400 disabled:opacity-50"
+                    >
+                      Save
+                    </button>
+                    {meta?.configured && (
+                      <button
+                        type="button"
+                        onClick={() => void handleSaveSecret(item.key, null)}
+                        className="rounded-lg border border-rose-500/35 px-2.5 py-1.5 text-xs text-rose-300 hover:bg-rose-950/30"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </section>
       )}
@@ -330,7 +865,7 @@ export function SettingsView({ state, availableVoices, onRefresh }: SettingsView
         <section className="rounded-xl border border-slate-800/80 bg-[#0B111C] overflow-hidden">
           <div className="border-b border-slate-800/80 px-5 py-3.5">
             <h2 className="font-display text-base font-semibold text-slate-100">
-              Security & Execution Audit Log
+              Security &amp; Execution Audit Log
             </h2>
           </div>
           <div className="overflow-x-auto">
@@ -349,7 +884,7 @@ export function SettingsView({ state, availableVoices, onRefresh }: SettingsView
                 {state.auditLog.slice(0, 40).map((entry) => (
                   <tr key={entry.id}>
                     <td className="px-5 py-2.5 font-mono text-slate-400 tabular-nums whitespace-nowrap">
-                      {new Date(entry.timestamp).toLocaleString('pt-PT')}
+                      {new Date(entry.timestamp).toLocaleString()}
                     </td>
                     <td className="px-4 py-2.5 text-slate-200 whitespace-nowrap">{entry.actor}</td>
                     <td className="px-4 py-2.5 font-mono text-slate-300">{entry.action}</td>
@@ -379,7 +914,7 @@ export function SettingsView({ state, availableVoices, onRefresh }: SettingsView
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
           <section className="rounded-xl border border-slate-800/80 bg-[#0B111C] p-5 space-y-3">
             <h2 className="font-display text-base font-semibold text-slate-100">
-              Environment & Repository Audit
+              Environment &amp; Repository Audit
             </h2>
             <p className="text-xs leading-relaxed text-slate-300">
               {ARCHITECTURE_BLUEPRINT.environmentAudit.repositoryStatus}
@@ -393,7 +928,7 @@ export function SettingsView({ state, availableVoices, onRefresh }: SettingsView
 
           <section className="rounded-xl border border-slate-800/80 bg-[#0B111C] p-5 space-y-3">
             <h2 className="font-display text-base font-semibold text-slate-100">
-              Windows ↔ Android Direct Protocol
+              Desktop ↔ Companion Direct Protocol
             </h2>
             <p className="text-xs text-slate-300">{ARCHITECTURE_BLUEPRINT.androidProtocol.transport}</p>
             <ul className="space-y-1.5 text-xs text-slate-400 list-disc pl-4">
@@ -401,36 +936,6 @@ export function SettingsView({ state, availableVoices, onRefresh }: SettingsView
                 <li key={s}>{s}</li>
               ))}
             </ul>
-          </section>
-
-          <section className="rounded-xl border border-slate-800/80 bg-[#0B111C] p-5 space-y-2.5">
-            <h2 className="font-display text-base font-semibold text-slate-100">
-              API Contracts
-            </h2>
-            <ul className="space-y-1.5 font-mono text-[11px] text-slate-300">
-              {ARCHITECTURE_BLUEPRINT.apiContracts.map((c) => (
-                <li key={c}>{c}</li>
-              ))}
-            </ul>
-          </section>
-
-          <section className="rounded-xl border border-slate-800/80 bg-[#0B111C] p-5 space-y-2.5">
-            <h2 className="font-display text-base font-semibold text-slate-100">
-              Local Store Schema & Roadmap
-            </h2>
-            <ul className="space-y-1 font-mono text-[11px] text-slate-400">
-              {ARCHITECTURE_BLUEPRINT.databaseSchema.map((d) => (
-                <li key={d}>{d}</li>
-              ))}
-            </ul>
-            <div className="border-t border-slate-800/70 pt-3">
-              <div className="mb-1.5 text-xs font-medium text-slate-200">10-Phase Delivery</div>
-              <ul className="space-y-1 text-xs text-slate-400">
-                {ARCHITECTURE_BLUEPRINT.phases.map((p) => (
-                  <li key={p}>{p}</li>
-                ))}
-              </ul>
-            </div>
           </section>
         </div>
       )}

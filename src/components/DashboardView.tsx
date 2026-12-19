@@ -130,8 +130,10 @@ export function DashboardView({
   const connectedDevices = state.devices.filter((d) => d.status === 'connected');
   const pendingApprovals = state.approvals.filter((a) => a.status === 'pending');
   const loadedModels = state.models.filter((m) => m.provider === 'ollama' && m.loaded);
-  const vramUsed = metrics?.targetHardware.vramAllocatedGb ?? 5.4;
-  const vramTotal = metrics?.targetHardware.vramTotalGb ?? 12;
+  const vramUsed = metrics?.targetHardware.vramAllocatedGb ?? 0;
+  const vramTotal = metrics?.targetHardware.vramTotalGb ?? state.routingConfig.hardwareProfile.vramGb ?? 0;
+  const gpuLabel = metrics?.targetHardware.gpu || state.routingConfig.hardwareProfile.gpu || 'AI Compute / VRAM';
+  const vramPct = vramTotal > 0 ? Math.min(100, (vramUsed / vramTotal) * 100) : 0;
 
   return (
     <div className="space-y-6">
@@ -141,10 +143,10 @@ export function DashboardView({
             Dashboard
           </h1>
           <p className="mt-1 text-sm text-slate-400">
-            <span>{clock.toLocaleDateString('pt-PT', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}</span>
+            <span>{clock.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}</span>
             <span className="mx-2" aria-hidden="true">·</span>
             <span className="font-mono tabular-nums text-slate-200">
-              {clock.toLocaleTimeString('pt-PT')}
+              {clock.toLocaleTimeString()}
             </span>
           </p>
         </div>
@@ -157,7 +159,7 @@ export function DashboardView({
         </button>
       </div>
 
-      {/* Real Telemetry & Target Hardware Row */}
+      {/* Real Telemetry & Detected Hardware Row */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <div className="glass-surface p-5">
           <div className="text-xs text-slate-400">Host CPU</div>
@@ -190,26 +192,30 @@ export function DashboardView({
             />
           </div>
           <div className="mt-2.5 text-xs text-slate-400 tabular-nums">
-            {metrics ? `${metrics.ramUsagePct}% of ${metrics.ramTotalGb} GB available` : 'Target 32 GB RAM'}
+            {metrics ? `${metrics.ramUsagePct}% of ${metrics.ramTotalGb} GB available` : 'Reading host memory…'}
           </div>
         </div>
 
         <div className="glass-surface p-5">
-          <div className="text-xs text-slate-400">RTX 3060 VRAM Budget</div>
+          <div className="truncate text-xs text-slate-400" title={gpuLabel}>
+            {gpuLabel}
+          </div>
           <div className="mt-2 font-mono text-3xl font-semibold text-slate-100 tabular-nums">
-            {vramUsed} GB
+            {vramTotal > 0 ? `${vramUsed} GB` : 'CPU'}
           </div>
           <div className="glass-bar-track mt-3">
             <div
               className="glass-bar-fill"
               style={{
-                width: `${Math.min(100, (vramUsed / vramTotal) * 100)}%`,
+                width: `${vramPct}%`,
                 background: 'linear-gradient(90deg, #059669 0%, #34d399 100%)',
               }}
             />
           </div>
           <div className="mt-2.5 text-xs text-slate-400 tabular-nums">
-            Allocated {vramUsed} / {vramTotal} GB · {loadedModels.length} active model(s)
+            {vramTotal > 0
+              ? `Allocated ${vramUsed} / ${vramTotal} GB · ${loadedModels.length} active model(s)`
+              : `System RAM / CPU mode · ${loadedModels.length} active model(s)`}
           </div>
         </div>
 

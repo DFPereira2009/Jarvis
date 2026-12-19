@@ -7,7 +7,10 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 import QRCode from 'qrcode';
 import { WebSocketServer, WebSocket } from 'ws';
-import { LocalStore, getRealSystemMetrics, BACKUP_DIR } from './server/store';
+import { LocalStore, getRealSystemMetrics, BACKUP_DIR, STORAGE_LAYOUT } from './server/store';
+import { ConfigManager } from './server/config/config-manager';
+import { ALLOWED_LANGUAGES, type JarvisConfig } from './server/config/config-schema';
+import { detectLocalLanIpv4Addresses, detectPrimaryHostHint } from './server/system/environment';
 import { CURRENT_SCHEMA_VERSION, MemoryDatabase, deriveProjectKey, hydrateInitialGraphFromState } from './server/memory/db';
 import { KnowledgeGraphStore } from './server/memory/graph';
 import {
@@ -41,6 +44,7 @@ import {
   generateJarvisReply,
   generateWorkflowFromText,
   probeOllamaServer,
+  setGeminiSecretResolver,
 } from './server/ai';
 import { classifyActionRisk, selectModelRoute } from './src/shared/core';
 import { ARCHITECTURE_BLUEPRINT } from './src/shared/seed';
@@ -57,9 +61,13 @@ import type {
   PairingSession,
   PerformanceProfile,
   PermissionLevel,
+  PrinterProviderId,
 } from './src/shared/types';
 
-const PORT = Number(process.env.PORT || 3000);
+const configManager = new ConfigManager({ dataRoot: STORAGE_LAYOUT.root });
+setGeminiSecretResolver(() => configManager.secrets.getSecret('geminiApiKey'));
+
+const PORT = Number(process.env.PORT || configManager.getConfig().network.port || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
 const store = new LocalStore();
@@ -127,9 +135,13 @@ function syncClients(event = 'state:sync'): void {
   broadcast(event, store.getState());
 }
 
-const printerManager = new PrinterManager(store, (snapshots) => {
-  broadcast('printer:sync', snapshots);
-});
+const printerManager = new PrinterManager(
+  store,
+  (snapshots) => {
+    broadcast('printer:sync', snapshots);
+  },
+  { secrets: configManager.secrets }
+);
 printerManager.initFromStore();
 
 const memoryDb = new MemoryDatabase();
@@ -137,6 +149,48 @@ hydrateInitialGraphFromState(memoryDb, store.getState());
 const knowledgeGraph = new KnowledgeGraphStore(memoryDb);
 const searchProviders = new SearchProviderRegistry(memoryDb);
 const researchAgent = new ResearchAgentService(memoryDb, knowledgeGraph, searchProviders);
+
+function syncStoreWithConfig(cfg: JarvisConfig): void {
+  store.update((draft) => {
+    draft.voiceSettings.language = cfg.voice.language;
+    draft.voiceSettings.wakeWord = cfg.voice.wakeWord;
+    draft.voiceSettings.continuousListening = cfg.voice.continuousListening;
+    draft.voiceSettings.pushToTalkKey = cfg.voice.pushToTalkKey;
+    draft.voiceSettings.voiceName = cfg.voice.voiceName;
+    draft.voiceSettings.rate = cfg.voice.rate;
+    draft.voiceSettings.pitch = cfg.voice.pitch;
+    draft.voiceSettings.spokenConfirmations = cfg.voice.spokenConfirmations;
+    draft.voiceSettings.remoteMicEnabled = cfg.voice.remoteMicEnabled;
+    draft.voiceSettings.micKilled = cfg.voice.micKilled;
+
+    draft.routingConfig.preferLocal = cfg.ai.preferLocal;
+    draft.routingConfig.cloudEnabled = cfg.ai.cloudEnabled;
+    draft.routingConfig.requireSensitiveConsent = cfg.ai.requireSensitiveConsent;
+    draft.routingConfig.explainSelection = cfg.ai.explainSelection;
+    draft.routingConfig.ollamaUrl = cfg.ai.ollamaUrl;
+    if (cfg.ai.activeLocalModelId) {
+      draft.routingConfig.activeLocalModelId = cfg.ai.activeLocalModelId;
+    }
+    if (cfg.ai.activeCloudModelId) {
+      draft.routingConfig.activeCloudModelId = cfg.ai.activeCloudModelId;
+    }
+    draft.performanceProfile = cfg.system.performanceProfile;
+  });
+}
+
+syncStoreWithConfig(configManager.getConfig());
+
+// Perform initial non-blocking hardware, software, and Ollama environment probe
+void configManager
+  .refreshEnvironmentDetection()
+  .then(({ hardware, software }) => {
+    store.syncDetectedEnvironment(hardware, software);
+    hydrateInitialGraphFromState(memoryDb, store.getState());
+    syncClients();
+  })
+  .catch(() => {
+    // Cleanly ignore transient probe failures at boot
+  });
 
 // --- Health & Core State ---
 app.get('/api/health', (_req, res) => {
@@ -148,6 +202,7 @@ app.get('/api/health', (_req, res) => {
     uptimeSeconds: Math.round(process.uptime()),
     memoryEngine: 'sqlite-fts5',
     schemaVersion: CURRENT_SCHEMA_VERSION,
+    onboardingCompleted: configManager.getConfig().onboardingCompleted,
   });
 });
 
@@ -161,6 +216,170 @@ app.get('/api/architecture', (_req, res) => {
 
 app.get('/api/system/metrics', (_req, res) => {
   res.json(getRealSystemMetrics(store.getState()));
+});
+
+// --- Universal Configuration, Hardware Detection & Secrets ---
+app.get('/api/config', (_req, res) => {
+  res.json(configManager.getSnapshot());
+});
+
+app.put('/api/config', (req, res) => {
+  const body = (req.body ?? {}) as {
+    patch?: Partial<JarvisConfig>;
+    overrideKeys?: string[];
+  } & Partial<JarvisConfig>;
+  const patch = body.patch ?? body;
+  const overrideKeys = Array.isArray(body.overrideKeys) ? body.overrideKeys : [];
+  const next = configManager.updateUserPreferences(patch, overrideKeys);
+  syncStoreWithConfig(next);
+  store.addAudit('Settings', 'config_update', 1, 'allowed', 'Updated universal configuration profile.');
+  syncClients();
+  res.json(configManager.getSnapshot());
+});
+
+app.post('/api/config/onboarding', async (req, res) => {
+  const body = (req.body ?? {}) as {
+    skipped?: boolean;
+    language?: JarvisConfig['language'];
+    measurementSystem?: 'metric' | 'imperial';
+    ollamaUrl?: string;
+    preferLocal?: boolean;
+    cloudEnabled?: boolean;
+    hardwareAwareRouting?: boolean;
+    lanDiscoveryAuthorized?: boolean;
+    externalIntegrationsAuthorized?: boolean;
+  };
+  const current = configManager.getConfig();
+  const nextLang =
+    body.language && ALLOWED_LANGUAGES.includes(body.language)
+      ? body.language
+      : current.language;
+  const voiceLang: 'pt-PT' | 'en-GB' = nextLang === 'pt-PT' ? 'pt-PT' : 'en-GB';
+
+  const patch: Partial<JarvisConfig> = {
+    onboardingCompleted: true,
+    onboardingCompletedAt: new Date().toISOString(),
+    language: nextLang,
+    region: {
+      ...current.region,
+      locale: nextLang,
+      measurementSystem: body.measurementSystem ?? current.region.measurementSystem,
+    },
+    voice: {
+      ...current.voice,
+      language: voiceLang,
+    },
+    ai: {
+      ...current.ai,
+      ollamaUrl: body.ollamaUrl || current.ai.ollamaUrl,
+      preferLocal: typeof body.preferLocal === 'boolean' ? body.preferLocal : current.ai.preferLocal,
+      cloudEnabled: typeof body.cloudEnabled === 'boolean' ? body.cloudEnabled : current.ai.cloudEnabled,
+      hardwareAwareRouting:
+        typeof body.hardwareAwareRouting === 'boolean'
+          ? body.hardwareAwareRouting
+          : current.ai.hardwareAwareRouting,
+    },
+    permissions: {
+      ...current.permissions,
+      lanDiscoveryAuthorized:
+        typeof body.lanDiscoveryAuthorized === 'boolean'
+          ? body.lanDiscoveryAuthorized
+          : current.permissions.lanDiscoveryAuthorized,
+      externalIntegrationsAuthorized:
+        typeof body.externalIntegrationsAuthorized === 'boolean'
+          ? body.externalIntegrationsAuthorized
+          : current.permissions.externalIntegrationsAuthorized,
+    },
+  };
+
+  const overrideKeys = body.skipped ? [] : ['language', 'ai.ollamaUrl'];
+  const next = configManager.updateUserPreferences(patch, overrideKeys);
+  const detected = await configManager.refreshEnvironmentDetection();
+  store.syncDetectedEnvironment(detected.hardware, detected.software);
+  syncStoreWithConfig(next);
+  store.addAudit(
+    'Setup Wizard',
+    body.skipped ? 'onboarding_skipped' : 'onboarding_completed',
+    1,
+    'allowed',
+    body.skipped
+      ? 'Skipped initial setup wizard; hardware-detected defaults remain active.'
+      : `Completed initial setup wizard (${next.language}, ${detected.hardware.os.label}).`
+  );
+  syncClients();
+  res.json(configManager.getSnapshot());
+});
+
+app.post('/api/config/reset', (req, res) => {
+  const { scope = 'all' } = (req.body ?? {}) as {
+    scope?: 'all' | 'ai' | 'voice' | 'network' | 'permissions';
+  };
+  const next = configManager.resetConfig(scope);
+  syncStoreWithConfig(next);
+  store.addAudit('Settings', 'config_reset', 2, 'approved', `Reset configuration scope "${scope}" to defaults.`);
+  syncClients();
+  res.json(configManager.getSnapshot());
+});
+
+app.get('/api/config/export', (_req, res) => {
+  res.json(configManager.exportSanitizedConfig());
+});
+
+app.post('/api/config/import', (req, res) => {
+  try {
+    const result = configManager.importSanitizedConfig(req.body);
+    syncStoreWithConfig(result.config);
+    store.addAudit(
+      'Settings',
+      'config_import',
+      2,
+      'approved',
+      `Imported sanitized configuration (${result.warnings.length} migration note(s)).`
+    );
+    syncClients();
+    res.json({ ...configManager.getSnapshot(), importWarnings: result.warnings });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid configuration bundle.' });
+  }
+});
+
+app.put('/api/config/secrets', (req, res) => {
+  const { key, value } = (req.body ?? {}) as { key?: string; value?: string | null };
+  const allowedKeys = new Set(['geminiApiKey', 'tavilyApiKey', 'braveApiKey', 'searxngToken']);
+  if (!key || !allowedKeys.has(key)) {
+    res.status(400).json({ error: 'Unsupported secret key identifier.' });
+    return;
+  }
+  if (value === null || value === '') {
+    configManager.secrets.deleteSecret(key);
+    store.addAudit('Settings', 'secret_cleared', 2, 'approved', `Cleared stored secret "${key}".`);
+  } else if (typeof value === 'string') {
+    configManager.secrets.setSecret(key, value.trim());
+    store.addAudit('Settings', 'secret_updated', 2, 'approved', `Updated encrypted secret "${key}".`);
+  } else {
+    res.status(400).json({ error: 'Secret value must be a string or null.' });
+    return;
+  }
+  res.json({ secrets: configManager.secrets.listMetadata() });
+});
+
+app.post('/api/system/detect', async (_req, res) => {
+  try {
+    const { hardware, software } = await configManager.refreshEnvironmentDetection();
+    store.syncDetectedEnvironment(hardware, software);
+    hydrateInitialGraphFromState(memoryDb, store.getState());
+    syncClients();
+    res.json(configManager.getSnapshot());
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Environment detection failed.' });
+  }
+});
+
+app.get('/api/system/lan', (_req, res) => {
+  res.json({
+    interfaces: detectLocalLanIpv4Addresses(),
+    primaryHostHint: detectPrimaryHostHint(PORT),
+  });
 });
 
 app.get('/api/system/optimizer', async (_req, res) => {
@@ -1129,7 +1348,7 @@ app.post('/api/memory/import', (req, res) => {
       tags: item.tags,
     });
     const anchorId =
-      projectKey === 'ender-3-v3-ke'
+      projectKey === '3d-printers' || projectKey === 'ender-3-v3-ke'
         ? 'node-project-printer'
         : projectKey === 'jarvis-android'
           ? 'node-project-android'
@@ -1707,9 +1926,9 @@ app.post('/api/automations/:id/run', (req, res) => {
   res.json({ status, summary, state: store.getState() });
 });
 
-// --- Android Direct Pairing & Companion API ---
+// --- Companion Device Direct Pairing & Companion API ---
 app.post('/api/devices/pair/init', async (req, res) => {
-  const { networkMode = 'local-wifi', hostHint = '192.168.1.42:3000' } = req.body as {
+  const { networkMode = 'local-wifi', hostHint = detectPrimaryHostHint(PORT) } = req.body as {
     networkMode?: NetworkMode;
     hostHint?: string;
   };
@@ -1749,9 +1968,9 @@ app.post('/api/devices/pair/complete', (req, res) => {
   const {
     code,
     token,
-    name = 'Android Companion',
-    model = 'Pixel / Android Device',
-    ipAddress = '192.168.1.105',
+    name = 'Mobile Companion',
+    model = 'Companion Device',
+    ipAddress = 'LAN Device',
     networkMode = 'local-wifi',
     batteryPct = 88,
   } = req.body as {
@@ -1878,17 +2097,65 @@ app.post('/api/devices/push', (req, res) => {
   res.status(201).json(entry);
 });
 
-// --- 3D Printers (Phase 1: Read-Only LAN Telemetry) ---
+// --- 3D Printers (Capability- & Protocol-Based Universal Integration) ---
 app.get('/api/printers', (_req, res) => {
   res.json({
     readOnlyPhase: true,
+    protocols: printerManager.getProtocols(),
     printers: printerManager.getSnapshots(),
   });
 });
 
-app.post('/api/printers/discover', async (_req, res) => {
+app.get('/api/printers/protocols', (_req, res) => {
+  res.json({ protocols: printerManager.getProtocols() });
+});
+
+app.post('/api/printers/test', async (req, res) => {
+  const { provider = 'creality-stock', host, httpPort, wsPort, apiKey, printerId } = (req.body ?? {}) as {
+    provider?: PrinterProviderId;
+    host?: string;
+    httpPort?: number;
+    wsPort?: number;
+    apiKey?: string;
+    printerId?: string;
+  };
+  const result = await printerManager.testConnectionInput({
+    provider,
+    host: String(host ?? ''),
+    httpPort,
+    wsPort,
+    apiKey,
+    printerIdForExistingKey: printerId,
+  });
+  res.status(result.ok ? 200 : 400).json(result);
+});
+
+app.post('/api/printers/discover', async (req, res) => {
+  const { authorized, protocols } = (req.body ?? {}) as {
+    authorized?: boolean;
+    protocols?: PrinterProviderId[];
+  };
+  const isAuthorized =
+    Boolean(authorized) || configManager.getConfig().permissions.lanDiscoveryAuthorized;
+  if (!isAuthorized) {
+    res.status(403).json({
+      error: 'Explicit user permission is required before scanning the local network for printers.',
+    });
+    return;
+  }
+  if (authorized === true && !configManager.getConfig().permissions.lanDiscoveryAuthorized) {
+    configManager.updateUserPreferences(
+      {
+        permissions: {
+          ...configManager.getConfig().permissions,
+          lanDiscoveryAuthorized: true,
+        },
+      },
+      ['permissions.lanDiscoveryAuthorized']
+    );
+  }
   try {
-    const result = await printerManager.discover();
+    const result = await printerManager.discover({ authorized: true, protocols });
     res.json(result);
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'LAN printer scan failed.' });
@@ -1896,14 +2163,30 @@ app.post('/api/printers/discover', async (_req, res) => {
 });
 
 app.post('/api/printers', async (req, res) => {
-  const { name, provider, host, httpPort, wsPort, cameraEnabled, cameraUrl } = (req.body ?? {}) as {
+  const {
+    name,
+    provider,
+    host,
+    httpPort,
+    wsPort,
+    manufacturer,
+    model,
+    readOnlyMode,
+    cameraEnabled,
+    cameraUrl,
+    apiKey,
+  } = (req.body ?? {}) as {
     name?: string;
-    provider?: 'creality-stock' | 'moonraker' | 'klipper' | 'octoprint' | 'custom';
+    provider?: PrinterProviderId;
     host?: string;
     httpPort?: number;
     wsPort?: number;
+    manufacturer?: string;
+    model?: string;
+    readOnlyMode?: boolean;
     cameraEnabled?: boolean;
     cameraUrl?: string;
+    apiKey?: string;
   };
   const result = await printerManager.addPrinter({
     name,
@@ -1911,14 +2194,33 @@ app.post('/api/printers', async (req, res) => {
     host: String(host ?? ''),
     httpPort,
     wsPort,
+    manufacturer,
+    model,
+    readOnlyMode,
     cameraEnabled,
     cameraUrl,
+    apiKey,
   });
   if (!result.ok) {
     res.status(400).json({ error: result.error });
     return;
   }
   const p = result.snapshot.profile;
+  configManager.setDeviceConfig({
+    deviceId: p.id,
+    category: 'printer',
+    label: p.name,
+    protocol: p.provider,
+    enabled: p.enabled !== false,
+    settings: {
+      host: p.host,
+      httpPort: p.httpPort,
+      wsPort: p.wsPort,
+      readOnlyMode: p.readOnlyMode !== false,
+      cameraEnabled: p.cameraEnabled,
+    },
+    updatedAt: new Date().toISOString(),
+  });
   const pNodeId = `node-printer-${p.id}`;
   if (!knowledgeGraph.getNode(pNodeId)) {
     knowledgeGraph.createNode({
@@ -1926,10 +2228,17 @@ app.post('/api/printers', async (req, res) => {
       entityType: 'device',
       memoryKind: 'project',
       name: p.name,
-      aliases: [p.name, p.host],
-      description: `Configured ${p.provider} printer at ${p.host}:${p.wsPort} (HTTP :${p.httpPort}). Camera ${p.cameraEnabled ? 'enabled' : 'disabled'}.`,
-      projectKey: 'ender-3-v3-ke',
-      properties: { host: p.host, wsPort: p.wsPort, httpPort: p.httpPort, provider: p.provider },
+      aliases: [p.name, p.host, p.model].filter((v): v is string => Boolean(v)),
+      description: `Configured ${p.provider} printer at ${p.host}:${p.httpPort} (WS :${p.wsPort}). Camera ${p.cameraEnabled ? 'enabled' : 'disabled'}.`,
+      projectKey: '3d-printers',
+      properties: {
+        host: p.host,
+        wsPort: p.wsPort,
+        httpPort: p.httpPort,
+        provider: p.provider,
+        manufacturer: p.manufacturer ?? null,
+        model: p.model ?? null,
+      },
       status: 'confirmed',
       privacy: 'project',
       sources: [`printer:${p.id}`],
@@ -1949,21 +2258,57 @@ app.post('/api/printers', async (req, res) => {
 });
 
 app.put('/api/printers/:id', (req, res) => {
-  const { name, cameraEnabled, cameraUrl } = (req.body ?? {}) as {
+  const { name, manufacturer, model, enabled, readOnlyMode, cameraEnabled, cameraUrl, apiKey } = (req.body ?? {}) as {
     name?: string;
+    manufacturer?: string;
+    model?: string;
+    enabled?: boolean;
+    readOnlyMode?: boolean;
     cameraEnabled?: boolean;
     cameraUrl?: string;
+    apiKey?: string;
   };
-  const result = printerManager.updatePrinter(req.params.id, { name, cameraEnabled, cameraUrl });
+  const result = printerManager.updatePrinter(req.params.id, {
+    name,
+    manufacturer,
+    model,
+    enabled,
+    readOnlyMode,
+    cameraEnabled,
+    cameraUrl,
+    apiKey,
+  });
   if (!result.ok) {
     res.status(result.notFound ? 404 : 400).json({ error: result.error });
     return;
   }
   const p = result.snapshot.profile;
+  configManager.setDeviceConfig({
+    deviceId: p.id,
+    category: 'printer',
+    label: p.name,
+    protocol: p.provider,
+    enabled: p.enabled !== false,
+    settings: {
+      host: p.host,
+      httpPort: p.httpPort,
+      wsPort: p.wsPort,
+      readOnlyMode: p.readOnlyMode !== false,
+      cameraEnabled: p.cameraEnabled,
+    },
+    updatedAt: new Date().toISOString(),
+  });
   knowledgeGraph.updateNode(`node-printer-${p.id}`, {
     name: p.name,
-    description: `Configured ${p.provider} printer at ${p.host}:${p.wsPort} (HTTP :${p.httpPort}). Camera ${p.cameraEnabled ? 'enabled' : 'disabled'}.`,
-    properties: { host: p.host, wsPort: p.wsPort, httpPort: p.httpPort, provider: p.provider, cameraEnabled: p.cameraEnabled },
+    description: `Configured ${p.provider} printer at ${p.host}:${p.httpPort} (WS :${p.wsPort}). Camera ${p.cameraEnabled ? 'enabled' : 'disabled'}.`,
+    properties: {
+      host: p.host,
+      wsPort: p.wsPort,
+      httpPort: p.httpPort,
+      provider: p.provider,
+      cameraEnabled: p.cameraEnabled,
+      readOnlyMode: p.readOnlyMode !== false,
+    },
   });
   syncClients();
   res.json({ printer: result.snapshot, printers: printerManager.getSnapshots() });
@@ -1975,6 +2320,7 @@ app.delete('/api/printers/:id', (req, res) => {
     res.status(404).json({ error: 'Printer not found.' });
     return;
   }
+  configManager.removeDeviceConfig(req.params.id);
   knowledgeGraph.deleteNode(`node-printer-${req.params.id}`);
   syncClients();
   res.json({ ok: true, printers: printerManager.getSnapshots() });
@@ -1996,6 +2342,24 @@ app.post('/api/printers/:id/disconnect', (req, res) => {
     return;
   }
   res.json({ printer: snapshot, printers: printerManager.getSnapshots() });
+});
+
+app.get('/api/printers/:id/files', async (req, res) => {
+  const files = await printerManager.listPrinterFiles(req.params.id);
+  if (files === null) {
+    res.status(404).json({ error: 'Printer not found.' });
+    return;
+  }
+  res.json({ files });
+});
+
+app.get('/api/printers/:id/logs', (req, res) => {
+  const profile = printerManager.getProfile(req.params.id);
+  if (!profile) {
+    res.status(404).json({ error: 'Printer not found.' });
+    return;
+  }
+  res.json({ logs: printerManager.getLogs(req.params.id) });
 });
 
 app.post('/api/printers/:id/command', async (req, res) => {
@@ -2029,7 +2393,7 @@ app.get('/api/printers/:id/camera', (req, res) => {
     return;
   }
   if (!profile.cameraEnabled || !profile.cameraUrl) {
-    res.status(404).json({ error: 'Nebula camera is not enabled for this printer.' });
+    res.status(404).json({ error: 'Camera stream is not enabled for this printer.' });
     return;
   }
   const camCheck = validateCameraUrl(profile.cameraUrl, profile.host);
@@ -2075,7 +2439,7 @@ app.get('/api/printers/:id/camera', (req, res) => {
   });
   upstream.on('error', (err) => {
     if (!res.headersSent) {
-      res.status(502).json({ error: err.message || 'Unable to reach Nebula camera on local network.' });
+      res.status(502).json({ error: err.message || 'Unable to reach printer camera on local network.' });
     } else {
       res.end();
     }

@@ -29,7 +29,9 @@ export interface CommandAuthResult {
   reason: string;
 }
 
-const STANDARD_PRINTER_PORTS = new Set([80, 443, 5000, 7125, 8000, 8080, 8081, 8082, 9999]);
+const STANDARD_PRINTER_PORTS = new Set([
+  80, 443, 4408, 5000, 7125, 8000, 8080, 8081, 8082, 9999,
+]);
 const BLOCKED_SENSITIVE_PORTS = new Set([
   21, 22, 23, 25, 53, 110, 135, 137, 138, 139, 143, 445, 993, 995, 1433, 3306, 3389, 5432, 6379,
   9200, 27017,
@@ -41,6 +43,10 @@ const ALLOWED_COMMAND_TYPES = new Set([
   'pause_print',
   'resume_print',
   'cancel_print',
+  'set_heaters',
+  'set_fan',
+  'home_axes',
+  'emergency_stop',
 ]);
 
 /**
@@ -112,6 +118,18 @@ export function validatePrinterPort(
 
 export function buildDefaultNebulaCameraUrl(printerHost: string, cameraPort = 8080): string {
   return `http://${printerHost}:${cameraPort}/?action=stream`;
+}
+
+export function buildDefaultCameraUrl(
+  provider: string,
+  printerHost: string,
+  httpPort?: number
+): string {
+  if (provider === 'creality-stock') {
+    return buildDefaultNebulaCameraUrl(printerHost, 8080);
+  }
+  const port = httpPort && httpPort !== 80 ? `:${httpPort}` : '';
+  return `http://${printerHost}${port}/webcam/?action=stream`;
 }
 
 export function validateCameraUrl(
@@ -245,22 +263,94 @@ export function authorizePrinterCommand(
     }
   }
 
+  if (cmd.type === 'set_heaters') {
+    const hasNozzle = cmd.nozzleTargetC !== undefined;
+    const hasBed = cmd.bedTargetC !== undefined;
+    if (!hasNozzle && !hasBed) {
+      return {
+        allowed: false,
+        code: 'INVALID_COMMAND',
+        requiredLevel: 2,
+        reason: 'Provide nozzleTargetC and/or bedTargetC.',
+      };
+    }
+    if (
+      hasNozzle &&
+      (typeof cmd.nozzleTargetC !== 'number' ||
+        !Number.isFinite(cmd.nozzleTargetC) ||
+        cmd.nozzleTargetC < 0 ||
+        cmd.nozzleTargetC > 350)
+    ) {
+      return {
+        allowed: false,
+        code: 'INVALID_COMMAND',
+        requiredLevel: 2,
+        reason: 'nozzleTargetC must be between 0 and 350 °C.',
+      };
+    }
+    if (
+      hasBed &&
+      (typeof cmd.bedTargetC !== 'number' ||
+        !Number.isFinite(cmd.bedTargetC) ||
+        cmd.bedTargetC < 0 ||
+        cmd.bedTargetC > 150)
+    ) {
+      return {
+        allowed: false,
+        code: 'INVALID_COMMAND',
+        requiredLevel: 2,
+        reason: 'bedTargetC must be between 0 and 150 °C.',
+      };
+    }
+  }
+
+  if (cmd.type === 'set_fan') {
+    if (
+      typeof cmd.speedPct !== 'number' ||
+      !Number.isFinite(cmd.speedPct) ||
+      cmd.speedPct < 0 ||
+      cmd.speedPct > 100
+    ) {
+      return {
+        allowed: false,
+        code: 'INVALID_COMMAND',
+        requiredLevel: 2,
+        reason: 'Fan speedPct must be between 0 and 100.',
+      };
+    }
+  }
+
+  if (cmd.type === 'home_axes') {
+    if (!['X', 'Y', 'Z', 'XYZ'].includes(String(cmd.axes))) {
+      return {
+        allowed: false,
+        code: 'INVALID_COMMAND',
+        requiredLevel: 2,
+        reason: 'home_axes must target X, Y, Z, or XYZ.',
+      };
+    }
+  }
+
   if (readOnlyPhase) {
     return {
       allowed: false,
       code: 'READ_ONLY_PHASE',
       requiredLevel: 2,
       reason:
-        'Phase 1 read-only safety lock is active. Print uploads and job controls are disabled until Phase 2 is enabled.',
+        'Read-only safety lock is active on this printer profile. Disable read-only mode to issue control commands.',
     };
   }
 
-  // Phase 2 authorization gate: start, pause, resume, cancel always require explicit Level 2 confirmation
+  // Phase 2 authorization gate: state-changing actions require explicit Level 2 confirmation
   const needsConfirmation =
     cmd.type === 'start_print' ||
     cmd.type === 'pause_print' ||
     cmd.type === 'resume_print' ||
-    cmd.type === 'cancel_print';
+    cmd.type === 'cancel_print' ||
+    cmd.type === 'set_heaters' ||
+    cmd.type === 'set_fan' ||
+    cmd.type === 'home_axes' ||
+    cmd.type === 'emergency_stop';
 
   if (needsConfirmation && !options.confirmed) {
     return {

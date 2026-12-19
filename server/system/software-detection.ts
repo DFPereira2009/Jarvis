@@ -1,0 +1,294 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import type { ExecRunner } from './hardware-detection';
+
+const execFileAsync = promisify(execFile);
+
+export interface DetectedOllamaModel {
+  id: string;
+  name: string;
+  sizeGb: number;
+  family: string | null;
+  parameterSize: string | null;
+  quantization: string | null;
+  modifiedAt: string | null;
+}
+
+export interface OllamaRuntimeStatus {
+  endpoint: string;
+  binaryInstalled: boolean;
+  binaryPath: string | null;
+  serviceRunning: boolean;
+  status: 'running' | 'installed_stopped' | 'not_installed' | 'unreachable';
+  version: string | null;
+  models: DetectedOllamaModel[];
+  error: string | null;
+  guidance: string;
+}
+
+export interface VoiceRuntimeStatus {
+  speechSynthesisSupportedInRenderer: boolean;
+  speechRecognitionNote: string;
+  osTtsEngines: Array<{ id: string; label: string; available: boolean }>;
+}
+
+export interface DetectedSoftwareReport {
+  detectedAt: string;
+  nodeVersion: string;
+  ollama: OllamaRuntimeStatus;
+  voice: VoiceRuntimeStatus;
+  cloudProviders: {
+    geminiApiKeyConfigured: boolean;
+  };
+  optionalRuntimes: Array<{
+    id: string;
+    label: string;
+    available: boolean;
+    detail: string;
+  }>;
+}
+
+const defaultExec: ExecRunner = async (file, args, timeoutMs = 2500) => {
+  return execFileAsync(file, args, { timeout: timeoutMs, encoding: 'utf8' });
+};
+
+export type FetchLike = (
+  input: string | URL,
+  init?: RequestInit
+) => Promise<{
+  ok: boolean;
+  status: number;
+  json: () => Promise<unknown>;
+}>;
+
+async function findExecutable(
+  names: string[],
+  platform: NodeJS.Platform,
+  exec: ExecRunner
+): Promise<string | null> {
+  const finder = platform === 'win32' ? 'where' : 'which';
+  for (const name of names) {
+    try {
+      const { stdout } = await exec(finder, [name], 2000);
+      const first = stdout.trim().split(/\r?\n/).find(Boolean);
+      if (first) return first.trim();
+    } catch {
+      // not on PATH
+    }
+  }
+  if (platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA;
+    if (localAppData && names.includes('ollama')) {
+      const candidate = path.join(localAppData, 'Programs', 'Ollama', 'ollama.exe');
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+export async function probeOllamaRuntime(
+  endpointInput = 'http://127.0.0.1:11434',
+  options: {
+    platform?: NodeJS.Platform;
+    execRunner?: ExecRunner;
+    fetchImpl?: FetchLike;
+    timeoutMs?: number;
+  } = {}
+): Promise<OllamaRuntimeStatus> {
+  const platform = options.platform ?? process.platform;
+  const exec = options.execRunner ?? defaultExec;
+  const fetchFn: FetchLike =
+    options.fetchImpl ?? ((input, init) => fetch(input, init));
+  const timeoutMs = options.timeoutMs ?? 2500;
+  const endpoint = endpointInput.trim().replace(/\/+$/, '') || 'http://127.0.0.1:11434';
+
+  const binaryPath = await findExecutable(['ollama'], platform, exec);
+  const binaryInstalled = Boolean(binaryPath);
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  let serviceRunning = false;
+  let version: string | null = null;
+  let models: DetectedOllamaModel[] = [];
+  let error: string | null = null;
+
+  try {
+    const resp = await fetchFn(`${endpoint}/api/tags`, { signal: controller.signal });
+    if (!resp.ok) {
+      error = `Ollama returned HTTP ${resp.status}.`;
+    } else {
+      serviceRunning = true;
+      const data = (await resp.json()) as {
+        models?: Array<{
+          name?: string;
+          model?: string;
+          size?: number;
+          modified_at?: string;
+          details?: {
+            family?: string;
+            parameter_size?: string;
+            quantization_level?: string;
+          };
+        }>;
+      };
+      models = (data.models ?? [])
+        .filter((m) => m && (m.name || m.model))
+        .map((m) => {
+          const id = String(m.name || m.model);
+          const bytes = Number(m.size ?? 0);
+          return {
+            id,
+            name: id,
+            sizeGb: bytes > 0 ? Number((bytes / 1024 ** 3).toFixed(1)) : 0,
+            family: m.details?.family ?? null,
+            parameterSize: m.details?.parameter_size ?? null,
+            quantization: m.details?.quantization_level ?? null,
+            modifiedAt: m.modified_at ?? null,
+          };
+        });
+
+      try {
+        const verResp = await fetchFn(`${endpoint}/api/version`, { signal: controller.signal });
+        if (verResp.ok) {
+          const verJson = (await verResp.json()) as { version?: string };
+          version = verJson.version ?? null;
+        }
+      } catch {
+        // /api/version optional
+      }
+    }
+  } catch (err) {
+    error = err instanceof Error ? err.message : 'Unable to reach Ollama endpoint.';
+  } finally {
+    clearTimeout(timer);
+  }
+
+  let status: OllamaRuntimeStatus['status'];
+  let guidance: string;
+  if (serviceRunning) {
+    status = 'running';
+    guidance =
+      models.length > 0
+        ? `Ollama is running (${models.length} local model(s) installed).`
+        : 'Ollama is running, but no local models are installed yet. Run "ollama pull <model>" or enable a cloud adapter.';
+  } else if (binaryInstalled) {
+    status = 'installed_stopped';
+    guidance = 'Ollama binary was found on this computer, but the service is not responding. Start Ollama ("ollama serve") or verify the configured URL.';
+  } else {
+    status = endpoint.includes('127.0.0.1') || endpoint.includes('localhost')
+      ? 'not_installed'
+      : 'unreachable';
+    guidance =
+      status === 'not_installed'
+        ? 'Ollama is not installed locally. Install Ollama if you want offline local LLMs, or enable an optional cloud adapter.'
+        : `Remote Ollama endpoint ${endpoint} did not respond.`;
+  }
+
+  return {
+    endpoint,
+    binaryInstalled,
+    binaryPath,
+    serviceRunning,
+    status,
+    version,
+    models,
+    error,
+    guidance,
+  };
+}
+
+export async function detectVoiceCapabilities(options: {
+  platform?: NodeJS.Platform;
+  execRunner?: ExecRunner;
+} = {}): Promise<VoiceRuntimeStatus> {
+  const platform = options.platform ?? process.platform;
+  const exec = options.execRunner ?? defaultExec;
+  const osTtsEngines: VoiceRuntimeStatus['osTtsEngines'] = [];
+
+  if (platform === 'win32') {
+    osTtsEngines.push({
+      id: 'windows-sapi',
+      label: 'Windows Speech Platform (SAPI / Web Speech)',
+      available: true,
+    });
+  } else if (platform === 'darwin') {
+    const sayPath = await findExecutable(['say'], platform, exec);
+    osTtsEngines.push({
+      id: 'macos-say',
+      label: 'macOS Speech Synthesis',
+      available: Boolean(sayPath),
+    });
+  } else {
+    const espeak = await findExecutable(['espeak-ng', 'espeak'], platform, exec);
+    const piper = await findExecutable(['piper'], platform, exec);
+    osTtsEngines.push(
+      { id: 'piper', label: 'Piper Local Neural TTS', available: Boolean(piper) },
+      { id: 'espeak', label: 'eSpeak / eSpeak-NG', available: Boolean(espeak) }
+    );
+  }
+
+  const whisper = await findExecutable(['whisper', 'whisper-cli', 'faster-whisper'], platform, exec);
+  osTtsEngines.push({
+    id: 'local-whisper',
+    label: 'Local Whisper CLI STT',
+    available: Boolean(whisper),
+  });
+
+  return {
+    speechSynthesisSupportedInRenderer: true,
+    speechRecognitionNote:
+      'Browser/Electron Web Speech API is available when supported by the host OS microphone permissions; Whisper local CLI is optional.',
+    osTtsEngines,
+  };
+}
+
+export async function detectSoftwareEnvironment(options: {
+  ollamaUrl?: string;
+  platform?: NodeJS.Platform;
+  execRunner?: ExecRunner;
+  fetchImpl?: FetchLike;
+  hasGeminiApiKey?: boolean;
+} = {}): Promise<DetectedSoftwareReport> {
+  const platform = options.platform ?? process.platform;
+  const exec = options.execRunner ?? defaultExec;
+
+  const [ollama, voice, gitPath, pythonPath] = await Promise.all([
+    probeOllamaRuntime(options.ollamaUrl ?? 'http://127.0.0.1:11434', {
+      platform,
+      execRunner: exec,
+      fetchImpl: options.fetchImpl,
+    }),
+    detectVoiceCapabilities({ platform, execRunner: exec }),
+    findExecutable(['git'], platform, exec),
+    findExecutable(['python3', 'python'], platform, exec),
+  ]);
+
+  return {
+    detectedAt: new Date().toISOString(),
+    nodeVersion: process.version,
+    ollama,
+    voice,
+    cloudProviders: {
+      geminiApiKeyConfigured: Boolean(
+        options.hasGeminiApiKey ?? (process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim())
+      ),
+    },
+    optionalRuntimes: [
+      {
+        id: 'git',
+        label: 'Git CLI',
+        available: Boolean(gitPath),
+        detail: gitPath || 'Not found on PATH',
+      },
+      {
+        id: 'python',
+        label: 'Python',
+        available: Boolean(pythonPath),
+        detail: pythonPath || 'Not found on PATH',
+      },
+    ],
+  };
+}
