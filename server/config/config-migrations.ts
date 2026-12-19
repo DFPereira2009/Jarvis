@@ -98,7 +98,7 @@ export function migrateConfig(raw: unknown): ConfigMigrationResult {
       for (const [k, v] of Object.entries(entry.settings)) {
         // Never retain raw secrets inside config device settings
         if (/(api_?key|token|secret|password)/i.test(k)) continue;
-        if (v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+        if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
           settings[k] = v;
         }
       }

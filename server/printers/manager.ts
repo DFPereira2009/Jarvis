@@ -196,7 +196,7 @@ export class PrinterManager {
     }
 
     const hostCheck = validatePrinterHost(input.host, { allowLoopback: input.allowLoopback });
-    if (!hostCheck.ok) {
+    if ('error' in hostCheck) {
       return { ok: false, latencyMs: 0, error: hostCheck.error };
     }
     const meta = getProtocolMetadata(input.provider);
@@ -205,7 +205,7 @@ export class PrinterManager {
       meta?.defaultHttpPort ?? 80,
       { allowEphemeral: input.allowEphemeralPorts }
     );
-    if (!httpCheck.ok) {
+    if ('error' in httpCheck) {
       return { ok: false, latencyMs: 0, error: httpCheck.error };
     }
 
@@ -252,13 +252,13 @@ export class PrinterManager {
 
     const meta = getProtocolMetadata(provider);
     const hostCheck = validatePrinterHost(input.host);
-    if (!hostCheck.ok) return hostCheck;
+    if ('error' in hostCheck) return { ok: false, error: hostCheck.error };
 
     const httpCheck = validatePrinterPort(input.httpPort, meta?.defaultHttpPort ?? 80);
-    if (!httpCheck.ok) return httpCheck;
+    if ('error' in httpCheck) return { ok: false, error: httpCheck.error };
 
     const wsCheck = validatePrinterPort(input.wsPort, meta?.defaultWsPort ?? httpCheck.port);
-    if (!wsCheck.ok) return wsCheck;
+    if ('error' in wsCheck) return { ok: false, error: wsCheck.error };
 
     const cameraEnabled = Boolean(input.cameraEnabled);
     let cameraUrl: string | undefined;
@@ -266,7 +266,7 @@ export class PrinterManager {
       const candidate =
         input.cameraUrl?.trim() || buildDefaultCameraUrl(provider, hostCheck.host, httpCheck.port);
       const camCheck = validateCameraUrl(candidate, hostCheck.host);
-      if (!camCheck.ok) return camCheck;
+      if ('error' in camCheck) return { ok: false, error: camCheck.error };
       cameraUrl = camCheck.url;
     }
 
@@ -346,7 +346,7 @@ export class PrinterManager {
         existing.cameraUrl ||
         buildDefaultCameraUrl(existing.provider, existing.host, existing.httpPort);
       const camCheck = validateCameraUrl(candidate, existing.host);
-      if (!camCheck.ok) return camCheck;
+      if ('error' in camCheck) return { ok: false, error: camCheck.error };
       nextCamUrl = camCheck.url;
     } else if (input.cameraEnabled === false) {
       nextCamUrl = undefined;

@@ -142,7 +142,7 @@ export class CrealityStockAdapter implements PrinterAdapter {
   public async testConnection(): Promise<PrinterTestResult> {
     const started = Date.now();
     const check = this.validateTarget();
-    if (!check.ok) {
+    if ('error' in check) {
       return { ok: false, latencyMs: Date.now() - started, error: check.error };
     }
     const info = await this.identify();
@@ -182,15 +182,15 @@ export class CrealityStockAdapter implements PrinterAdapter {
     const hostCheck = validatePrinterHost(this.profile.host, {
       allowLoopback: this.options.allowLoopback,
     });
-    if (!hostCheck.ok) return hostCheck;
+    if ('error' in hostCheck) return { ok: false, error: hostCheck.error };
     const httpCheck = validatePrinterPort(this.profile.httpPort, 80, {
       allowEphemeral: this.options.allowEphemeralPorts,
     });
-    if (!httpCheck.ok) return httpCheck;
+    if ('error' in httpCheck) return { ok: false, error: httpCheck.error };
     const wsCheck = validatePrinterPort(this.profile.wsPort, 9999, {
       allowEphemeral: this.options.allowEphemeralPorts,
     });
-    if (!wsCheck.ok) return wsCheck;
+    if ('error' in wsCheck) return { ok: false, error: wsCheck.error };
     return { ok: true };
   }
 
@@ -231,7 +231,7 @@ export class CrealityStockAdapter implements PrinterAdapter {
     this.clearTimers();
 
     const targetCheck = this.validateTarget();
-    if (!targetCheck.ok) {
+    if ('error' in targetCheck) {
       this.telemetry = {
         ...this.telemetry,
         connectionState: 'error',

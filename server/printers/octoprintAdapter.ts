@@ -155,11 +155,11 @@ export class OctoPrintAdapter implements PrinterAdapter {
     const hostCheck = validatePrinterHost(this.profile.host, {
       allowLoopback: this.options.allowLoopback,
     });
-    if (!hostCheck.ok) return hostCheck;
+    if ('error' in hostCheck) return { ok: false, error: hostCheck.error };
     const portCheck = validatePrinterPort(this.profile.httpPort, 5000, {
       allowEphemeral: this.options.allowEphemeralPorts,
     });
-    if (!portCheck.ok) return portCheck;
+    if ('error' in portCheck) return { ok: false, error: portCheck.error };
     return { ok: true };
   }
 
@@ -230,12 +230,12 @@ export class OctoPrintAdapter implements PrinterAdapter {
   public async testConnection(): Promise<PrinterTestResult> {
     const started = Date.now();
     const check = this.validateTarget();
-    if (!check.ok) {
+    if ('error' in check) {
       return { ok: false, latencyMs: Date.now() - started, error: check.error };
     }
     const verRes = await this.requestJson<{ server?: string; text?: string }>('/api/version');
     const latencyMs = Date.now() - started;
-    if (!verRes.ok) {
+    if ('error' in verRes) {
       return { ok: false, latencyMs, error: verRes.error };
     }
     return {
@@ -272,7 +272,7 @@ export class OctoPrintAdapter implements PrinterAdapter {
   private async pollOnce(): Promise<void> {
     if (this.disposed) return;
     const verRes = await this.requestJson<{ server?: string; text?: string }>('/api/version');
-    if (!verRes.ok) {
+    if ('error' in verRes) {
       this.telemetry = {
         ...this.telemetry,
         connectionState: 'error',
@@ -306,7 +306,7 @@ export class OctoPrintAdapter implements PrinterAdapter {
     let jobState: PrinterJobState = this.telemetry.jobState;
     let sawTemp = false;
 
-    if (printerRes.ok) {
+    if ('data' in printerRes) {
       const temp = printerRes.data?.temperature;
       if (temp?.tool0) {
         nozzleTempC = toFinite(temp.tool0.actual) ?? nozzleTempC;
@@ -319,7 +319,7 @@ export class OctoPrintAdapter implements PrinterAdapter {
         sawTemp = true;
       }
       jobState = mapOctoPrintState(printerRes.data?.state?.text, printerRes.data?.state?.flags);
-    } else if (printerRes.status === 409) {
+    } else if ('status' in printerRes && printerRes.status === 409) {
       // OctoPrint returns 409 Conflict when serial printer isn't connected yet
       jobState = 'idle';
     }
@@ -383,7 +383,7 @@ export class OctoPrintAdapter implements PrinterAdapter {
     }
 
     const check = this.validateTarget();
-    if (!check.ok) {
+    if ('error' in check) {
       this.telemetry = {
         ...this.telemetry,
         connectionState: 'error',
@@ -483,7 +483,7 @@ export class OctoPrintAdapter implements PrinterAdapter {
       };
     }
 
-    if (!res.ok) {
+    if ('error' in res) {
       this.pushLog('error', `Command ${command.type} failed: ${res.error}`);
       return {
         ...auth,

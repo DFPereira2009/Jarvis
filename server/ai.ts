@@ -208,7 +208,7 @@ export async function generateJarvisReply(params: {
       systemInstruction,
       prompt
     );
-    if (localRes.ok) {
+    if ('text' in localRes) {
       return { ok: true, text: localRes.text, executedBy: `ollama:${modelId}` };
     }
     // Honest fallback if cloud is enabled; otherwise surface Ollama status transparently

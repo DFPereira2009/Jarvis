@@ -150,11 +150,11 @@ export class MoonrakerAdapter implements PrinterAdapter {
     const hostCheck = validatePrinterHost(this.profile.host, {
       allowLoopback: this.options.allowLoopback,
     });
-    if (!hostCheck.ok) return hostCheck;
+    if ('error' in hostCheck) return { ok: false, error: hostCheck.error };
     const portCheck = validatePrinterPort(this.profile.httpPort, 7125, {
       allowEphemeral: this.options.allowEphemeralPorts,
     });
-    if (!portCheck.ok) return portCheck;
+    if ('error' in portCheck) return { ok: false, error: portCheck.error };
     return { ok: true };
   }
 
@@ -238,14 +238,14 @@ export class MoonrakerAdapter implements PrinterAdapter {
   public async testConnection(): Promise<PrinterTestResult> {
     const started = Date.now();
     const check = this.validateTarget();
-    if (!check.ok) {
+    if ('error' in check) {
       return { ok: false, latencyMs: Date.now() - started, error: check.error };
     }
     const res = await this.requestJson<{
       result?: { hostname?: string; software_version?: string };
     }>('/printer/info');
     const latencyMs = Date.now() - started;
-    if (!res.ok) {
+    if ('error' in res) {
       return { ok: false, latencyMs, error: res.error };
     }
     return {
@@ -284,7 +284,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     const infoRes = await this.requestJson<{
       result?: { hostname?: string; software_version?: string; state?: string };
     }>('/printer/info');
-    if (!infoRes.ok) {
+    if ('error' in infoRes) {
       this.telemetry = {
         ...this.telemetry,
         connectionState: 'error',
@@ -316,7 +316,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       '/printer/objects/query?heater_bed&extruder&print_stats&virtual_sdcard&display_status&fan&toolhead'
     );
 
-    if (!queryRes.ok) {
+    if ('error' in queryRes) {
       this.telemetry = {
         ...this.telemetry,
         connectionState: 'error',
@@ -403,7 +403,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     }
 
     const check = this.validateTarget();
-    if (!check.ok) {
+    if ('error' in check) {
       this.telemetry = {
         ...this.telemetry,
         connectionState: 'error',
@@ -502,7 +502,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
     }
 
     const res = await this.requestJson(endpoint, 'POST', body);
-    if (!res.ok) {
+    if ('error' in res) {
       this.pushLog('error', `Command ${command.type} failed: ${res.error}`);
       return {
         ...auth,

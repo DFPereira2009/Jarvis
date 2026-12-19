@@ -223,7 +223,7 @@ export async function safeFetchPublicSource(
 ): Promise<ResearchSourceRecord> {
   const retrievedAt = new Date().toISOString();
   const initialCheck = validatePublicHttpUrl(rawUrl, options);
-  if (!initialCheck.ok) {
+  if ('error' in initialCheck) {
     return {
       id: `src-${crypto.createHash('sha256').update(rawUrl).digest('hex').slice(0, 10)}`,
       url: rawUrl,
@@ -251,12 +251,12 @@ export async function safeFetchPublicSource(
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
     const hopCheck = validatePublicHttpUrl(currentUrl.toString(), options);
-    if (!hopCheck.ok) {
+    if ('error' in hopCheck) {
       lastError = hopCheck.error;
       break;
     }
     const dnsCheck = await verifyHostnameResolvesPublic(hopCheck.url, options);
-    if (!dnsCheck.ok) {
+    if ('error' in dnsCheck) {
       lastError = dnsCheck.error;
       break;
     }
