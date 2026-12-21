@@ -24,9 +24,11 @@ import type {
   GraphNode,
   GraphViewPayload,
   HybridRetrievalHit,
+  MemoryAccessAuditEntry,
   MemoryBackupInfo,
   MemoryCategory,
   MemoryContradiction,
+  MemoryExtractionJobStatus,
   MemoryItem,
   MemoryOverview,
   OpenJarvisState,
@@ -35,6 +37,7 @@ import type {
 } from '../shared/types';
 import { KnowledgeGraphCanvas } from './KnowledgeGraphCanvas';
 import { GlassSurface, SectionHeader } from './ui/GlassPrimitives';
+import { apiFetch } from '../utils/apiClient';
 
 interface MemoryViewProps {
   state: OpenJarvisState;
@@ -77,13 +80,18 @@ const REL_TYPES: RelationshipType[] = [
   'RELATED_TO',
   'USES',
   'BELONGS_TO',
+  'PART_OF',
   'DEVELOPS',
   'WORKS_ON',
   'CREATED',
+  'CREATED_BY',
+  'DECIDED',
+  'DERIVED_FROM',
   'INTEGRATES',
   'CONFIGURED_WITH',
   'DEPENDS_ON',
   'SUPPORTS',
+  'CONTRADICTS',
   'PREFERS',
   'RUNS',
   'OWNS',
@@ -181,6 +189,10 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
   const [restoreTarget, setRestoreTarget] = useState<string | null>(null);
   const [restoreConfirmText, setRestoreConfirmText] = useState('');
   const [creatingBackup, setCreatingBackup] = useState(false);
+  const [auditEntries, setAuditEntries] = useState<MemoryAccessAuditEntry[]>([]);
+  const [extractJobs, setExtractJobs] = useState<MemoryExtractionJobStatus[]>([]);
+  const [asyncExtractText, setAsyncExtractText] = useState('');
+  const [pruningExpired, setPruningExpired] = useState(false);
   const importRef = useRef<HTMLInputElement | null>(null);
 
   const loadGraphAndOverview = async () => {
@@ -196,9 +208,9 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
 
     try {
       const [ovRes, gRes, ctrRes] = await Promise.all([
-        fetch('/api/memory/overview'),
-        fetch(`/api/memory/graph?${params.toString()}`),
-        fetch('/api/memory/contradictions'),
+        apiFetch('/api/memory/overview'),
+        apiFetch(`/api/memory/graph?${params.toString()}`),
+        apiFetch('/api/memory/contradictions'),
       ]);
       if (ovRes.ok) setOverview((await ovRes.json()) as MemoryOverview);
       if (gRes.ok) setGraph((await gRes.json()) as GraphViewPayload);
@@ -210,10 +222,27 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
 
   const loadBackups = async () => {
     try {
-      const resp = await fetch('/api/backup/list');
+      const resp = await apiFetch('/api/backup/list');
       if (resp.ok) {
         const data = (await resp.json()) as { backups: MemoryBackupInfo[] };
         setBackups(data.backups ?? []);
+      }
+    } catch {
+      // Non-fatal
+    }
+  };
+
+  const loadMaintenanceExtras = async () => {
+    try {
+      const [audRes, jobRes] = await Promise.all([
+        apiFetch('/api/memory/audit'),
+        apiFetch('/api/memory/extract/jobs'),
+      ]);
+      if (audRes.ok) {
+        setAuditEntries((await audRes.json()) as MemoryAccessAuditEntry[]);
+      }
+      if (jobRes.ok) {
+        setExtractJobs((await jobRes.json()) as MemoryExtractionJobStatus[]);
       }
     } catch {
       // Non-fatal
@@ -228,6 +257,7 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
   useEffect(() => {
     if (tab === 'maintenance') {
       void loadBackups();
+      void loadMaintenanceExtras();
     }
   }, [tab]);
 
@@ -242,7 +272,7 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
         includeOutdated: includeOutdated ? 'true' : 'false',
       });
       if (projectFilter) params.set('projectKey', projectFilter);
-      const resp = await fetch(`/api/memory/retrieve?${params.toString()}`);
+      const resp = await apiFetch(`/api/memory/retrieve?${params.toString()}`);
       if (resp.ok) {
         const data = (await resp.json()) as { hits: HybridRetrievalHit[] };
         setHits(data.hits);
@@ -374,7 +404,7 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
   const handleCreateNode = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newNodeName.trim()) return;
-    const resp = await fetch('/api/memory/nodes', {
+    const resp = await apiFetch('/api/memory/nodes', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -400,7 +430,7 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
 
   const handleConnectEdge = async () => {
     if (!selectedNodeId || !edgeTargetId || selectedNodeId === edgeTargetId) return;
-    const resp = await fetch('/api/memory/edges', {
+    const resp = await apiFetch('/api/memory/edges', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -417,7 +447,7 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
   };
 
   const handleMarkNodeOutdated = async (node: GraphNode) => {
-    const resp = await fetch(`/api/memory/nodes/${encodeURIComponent(node.id)}`, {
+    const resp = await apiFetch(`/api/memory/nodes/${encodeURIComponent(node.id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ status: 'outdated', isCurrent: false }),
@@ -432,7 +462,7 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
     e.preventDefault();
     if (!selectedNode || !editNodeName.trim()) return;
     const parsedFreshness = editNodeFreshness.trim() ? Number(editNodeFreshness.trim()) : null;
-    const resp = await fetch(`/api/memory/nodes/${encodeURIComponent(selectedNode.id)}`, {
+    const resp = await apiFetch(`/api/memory/nodes/${encodeURIComponent(selectedNode.id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -478,7 +508,7 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
   };
 
   const handleSaveEdge = async (edgeId: string) => {
-    const resp = await fetch(`/api/memory/edges/${encodeURIComponent(edgeId)}`, {
+    const resp = await apiFetch(`/api/memory/edges/${encodeURIComponent(edgeId)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ type: editEdgeType, isCurrent: editEdgeCurrent }),
@@ -491,7 +521,7 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
   };
 
   const handleDeleteEdge = async (edgeId: string) => {
-    const resp = await fetch(`/api/memory/edges/${encodeURIComponent(edgeId)}`, {
+    const resp = await apiFetch(`/api/memory/edges/${encodeURIComponent(edgeId)}`, {
       method: 'DELETE',
     });
     if (resp.ok) {
@@ -502,7 +532,7 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
   };
 
   const handleDeleteNode = async (nodeId: string) => {
-    const resp = await fetch(`/api/memory/nodes/${encodeURIComponent(nodeId)}`, {
+    const resp = await apiFetch(`/api/memory/nodes/${encodeURIComponent(nodeId)}`, {
       method: 'DELETE',
     });
     if (resp.ok) {
@@ -516,7 +546,7 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
 
   const handleFindPath = async () => {
     if (!pathStartId || !pathEndId) return;
-    const resp = await fetch('/api/memory/graph/path', {
+    const resp = await apiFetch('/api/memory/graph/path', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sourceId: pathStartId, targetId: pathEndId }),
@@ -540,7 +570,7 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
     id: string,
     resolution: 'kept-existing' | 'accepted-new' | 'preserved-both'
   ) => {
-    const resp = await fetch(`/api/memory/contradictions/${encodeURIComponent(id)}/resolve`, {
+    const resp = await apiFetch(`/api/memory/contradictions/${encodeURIComponent(id)}/resolve`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ resolution }),
@@ -567,13 +597,13 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
     };
 
     if (editingId) {
-      await fetch(`/api/memory/${encodeURIComponent(editingId)}`, {
+      await apiFetch(`/api/memory/${encodeURIComponent(editingId)}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
     } else {
-      await fetch('/api/memory', {
+      await apiFetch('/api/memory', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -598,7 +628,7 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
   };
 
   const handleDeleteLegacy = async (id: string) => {
-    await fetch(`/api/memory/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    await apiFetch(`/api/memory/${encodeURIComponent(id)}`, { method: 'DELETE' });
     if (editingId === id) {
       setEditingId(null);
       setTitle('');
@@ -609,7 +639,7 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
   };
 
   const handleExportGraph = async () => {
-    const resp = await fetch('/api/memory/export');
+    const resp = await apiFetch('/api/memory/export');
     const data = resp.ok ? await resp.json() : { memories: state.memories };
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -628,14 +658,14 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
       try {
         const parsed = JSON.parse(String(reader.result || '{}')) as unknown;
         if (Array.isArray(parsed)) {
-          await fetch('/api/memory/import', {
+          await apiFetch('/api/memory/import', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ items: parsed }),
           });
           setFeedback({ text: 'Imported legacy memory entries.', tone: 'ok' });
         } else {
-          const resp = await fetch('/api/memory/import/graph', {
+          const resp = await apiFetch('/api/memory/import/graph', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(parsed),
@@ -659,7 +689,7 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
   };
 
   const handleConsolidate = async () => {
-    const resp = await fetch('/api/memory/consolidate', { method: 'POST' });
+    const resp = await apiFetch('/api/memory/consolidate', { method: 'POST' });
     if (resp.ok) {
       const r = (await resp.json()) as {
         duplicatesMerged: number;
@@ -676,7 +706,7 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
   };
 
   const handleIntegrityCheck = async () => {
-    const resp = await fetch('/api/memory/integrity');
+    const resp = await apiFetch('/api/memory/integrity');
     if (resp.ok) {
       const data = (await resp.json()) as { ok: boolean; detail: string };
       setFeedback({
@@ -689,7 +719,7 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
 
   const handleMergeNodes = async () => {
     if (!mergeKeepId || !mergeDropId || mergeKeepId === mergeDropId) return;
-    const resp = await fetch('/api/memory/nodes/merge', {
+    const resp = await apiFetch('/api/memory/nodes/merge', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ keepId: mergeKeepId, mergeId: mergeDropId }),
@@ -703,7 +733,7 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
 
   const handleDeleteProject = async () => {
     if (!deleteProjectKey.trim()) return;
-    const resp = await fetch(
+    const resp = await apiFetch(
       `/api/memory/projects/${encodeURIComponent(deleteProjectKey.trim())}`,
       { method: 'DELETE' }
     );
@@ -716,7 +746,7 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
   };
 
   const handleRebuildFts = async () => {
-    const resp = await fetch('/api/memory/rebuild-fts', { method: 'POST' });
+    const resp = await apiFetch('/api/memory/rebuild-fts', { method: 'POST' });
     if (resp.ok) {
       const data = (await resp.json()) as { indexed: number };
       setFeedback({ text: `Rebuilt search index across ${data.indexed} node(s).`, tone: 'ok' });
@@ -724,10 +754,67 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
     }
   };
 
+  const handlePruneExpired = async () => {
+    setPruningExpired(true);
+    try {
+      const resp = await apiFetch('/api/memory/prune', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ includeConfirmed: false }),
+      });
+      const data = (await resp.json()) as { removedCount?: number; error?: string };
+      if (resp.ok) {
+        setFeedback({
+          text: `Pruned ${data.removedCount ?? 0} expired non-confirmed memory node(s).`,
+          tone: 'ok',
+        });
+        await loadGraphAndOverview();
+        await loadMaintenanceExtras();
+      } else {
+        setFeedback({ text: String(data.error || 'Could not prune expired memories.'), tone: 'amber' });
+      }
+    } finally {
+      setPruningExpired(false);
+    }
+  };
+
+  const handleAsyncExtract = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = asyncExtractText.trim();
+    if (!trimmed) return;
+    const resp = await apiFetch('/api/memory/extract', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: trimmed, explicit: true, async: true }),
+    });
+    const data = (await resp.json()) as MemoryExtractionJobStatus & { error?: string };
+    if (resp.ok) {
+      setAsyncExtractText('');
+      setFeedback({ text: `Queued extraction job ${data.id}.`, tone: 'ok' });
+      await loadMaintenanceExtras();
+      window.setTimeout(() => {
+        void loadMaintenanceExtras();
+        void loadGraphAndOverview();
+      }, 600);
+    } else {
+      setFeedback({ text: String(data.error || 'Could not queue extraction job.'), tone: 'amber' });
+    }
+  };
+
+  const handleCancelExtractJob = async (jobId: string) => {
+    const resp = await apiFetch(`/api/memory/extract/jobs/${encodeURIComponent(jobId)}/cancel`, {
+      method: 'POST',
+    });
+    if (resp.ok) {
+      setFeedback({ text: `Cancelled extraction job ${jobId}.`, tone: 'amber' });
+      await loadMaintenanceExtras();
+    }
+  };
+
   const handleCreateBackup = async () => {
     setCreatingBackup(true);
     try {
-      const resp = await fetch('/api/backup', { method: 'POST' });
+      const resp = await apiFetch('/api/backup', { method: 'POST' });
       const data = await resp.json();
       if (resp.ok) {
         setFeedback({
@@ -746,7 +833,7 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
 
   const handleRestoreBackup = async () => {
     if (!restoreTarget) return;
-    const resp = await fetch('/api/backup/restore', {
+    const resp = await apiFetch('/api/backup/restore', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -771,7 +858,7 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
   };
 
   const handleClearAll = async () => {
-    const resp = await fetch('/api/memory/clear', {
+    const resp = await apiFetch('/api/memory/clear', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1589,10 +1676,68 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
                     <p className="mt-1.5 text-xs leading-relaxed text-slate-300">
                       {hit.node.description}
                     </p>
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-slate-400">
+                      <span
+                        className={`rounded border px-1.5 py-0.5 ${
+                          hit.node.status === 'confirmed'
+                            ? 'border-emerald-400/30 bg-emerald-500/10 text-emerald-200'
+                            : hit.node.status === 'external_research'
+                              ? 'border-sky-400/30 bg-sky-500/10 text-sky-200'
+                              : hit.node.status === 'outdated'
+                                ? 'border-amber-400/30 bg-amber-500/10 text-amber-200'
+                                : 'border-slate-600/40 bg-slate-800/40 text-slate-300'
+                        }`}
+                      >
+                        {hit.node.status}
+                      </span>
+                      {typeof hit.node.importance === 'number' && (
+                        <span>imp {Math.round(hit.node.importance * 100)}%</span>
+                      )}
+                      {hit.node.expiresAt && (
+                        <span className="text-amber-300/90">
+                          exp {hit.node.expiresAt.slice(0, 10)}
+                        </span>
+                      )}
+                    </div>
+                    {hit.scoreBreakdown && (
+                      <div className="mt-1.5 flex flex-wrap gap-1 font-mono text-[10px] text-slate-400">
+                        {hit.scoreBreakdown.fts > 0 && (
+                          <span className="rounded bg-slate-900/80 px-1.5 py-0.5">
+                            fts {hit.scoreBreakdown.fts.toFixed(2)}
+                          </span>
+                        )}
+                        {hit.scoreBreakdown.vector > 0 && (
+                          <span className="rounded bg-slate-900/80 px-1.5 py-0.5">
+                            vec {hit.scoreBreakdown.vector.toFixed(2)}
+                          </span>
+                        )}
+                        {hit.scoreBreakdown.embedding > 0 && (
+                          <span className="rounded bg-sky-950/70 px-1.5 py-0.5 text-sky-300">
+                            emb {hit.scoreBreakdown.embedding.toFixed(2)}
+                          </span>
+                        )}
+                        {hit.scoreBreakdown.alias > 0 && (
+                          <span className="rounded bg-slate-900/80 px-1.5 py-0.5">
+                            alias {hit.scoreBreakdown.alias.toFixed(2)}
+                          </span>
+                        )}
+                        {hit.scoreBreakdown.graph > 0 && (
+                          <span className="rounded bg-slate-900/80 px-1.5 py-0.5">
+                            graph {hit.scoreBreakdown.graph.toFixed(2)}
+                          </span>
+                        )}
+                        <span className="rounded bg-slate-900/80 px-1.5 py-0.5">
+                          conf {hit.scoreBreakdown.confidence.toFixed(2)}
+                        </span>
+                        <span className="rounded bg-slate-900/80 px-1.5 py-0.5">
+                          imp {hit.scoreBreakdown.importance.toFixed(2)}
+                        </span>
+                      </div>
+                    )}
                   </div>
                   <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-sky-200/8 pt-2 text-[11px] font-mono text-slate-400">
                     <span>
-                      {hit.node.entityType} · {hit.node.status} · {hit.node.privacy}
+                      {hit.node.entityType} · {hit.node.privacy}
                       {hit.hopDistance > 0 ? ` · ${hit.hopDistance}-hop` : ''}
                     </span>
                     <button
@@ -1861,11 +2006,125 @@ export function MemoryView({ state, onRefresh }: MemoryViewProps) {
                 <RefreshCw className="h-3.5 w-3.5" />
                 Rebuild Search Index
               </button>
+              <button
+                type="button"
+                onClick={() => void handlePruneExpired()}
+                disabled={pruningExpired}
+                className="flex items-center gap-1.5 rounded-xl border border-amber-400/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-200 hover:bg-amber-500/20 disabled:opacity-50"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {pruningExpired ? 'Pruning…' : 'Prune Expired'}
+              </button>
             </div>
-            {overview?.lastConsolidationAt && (
-              <p className="font-mono text-[11px] text-slate-400">
-                Last consolidation: {new Date(overview.lastConsolidationAt).toLocaleString('pt-PT')}
-              </p>
+            <div className="flex flex-wrap gap-x-5 gap-y-1 font-mono text-[11px] text-slate-400">
+              <span>Expired nodes: {overview?.expiredNodes ?? 0}</span>
+              <span>Dense embeddings: {overview?.embeddingsCount ?? 0}</span>
+              <span>Audit events: {overview?.auditEventsCount ?? auditEntries.length}</span>
+              {overview?.lastConsolidationAt && (
+                <span>
+                  Last consolidation: {new Date(overview.lastConsolidationAt).toLocaleString('pt-PT')}
+                </span>
+              )}
+            </div>
+          </GlassSurface>
+
+          <GlassSurface className="space-y-3 p-5">
+            <SectionHeader title="Async Memory Extraction" meta={`${extractJobs.length} recent job(s)`} />
+            <form onSubmit={handleAsyncExtract} className="flex gap-2">
+              <input
+                type="text"
+                value={asyncExtractText}
+                onChange={(e) => setAsyncExtractText(e.target.value)}
+                placeholder="Remember that I prefer concise TypeScript examples…"
+                aria-label="Async extract memory text"
+                className="min-w-0 flex-1 rounded-xl border border-sky-200/15 bg-slate-950/65 px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500"
+              />
+              <button
+                type="submit"
+                disabled={!asyncExtractText.trim()}
+                className="rounded-xl bg-sky-500/90 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+              >
+                Queue
+              </button>
+            </form>
+            {extractJobs.length === 0 ? (
+              <p className="text-xs text-slate-400">No background extraction jobs recorded yet.</p>
+            ) : (
+              <div className="max-h-48 space-y-1.5 overflow-y-auto pr-1">
+                {extractJobs.slice(0, 10).map((job) => (
+                  <div
+                    key={job.id}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-sky-200/10 bg-slate-950/45 px-3 py-2 text-[11px]"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 font-mono">
+                        <span className="truncate text-slate-200">{job.sourceRef}</span>
+                        <span
+                          className={
+                            job.status === 'completed'
+                              ? 'text-emerald-300'
+                              : job.status === 'failed'
+                                ? 'text-rose-300'
+                                : job.status === 'cancelled'
+                                  ? 'text-amber-300'
+                                  : 'text-sky-300'
+                          }
+                        >
+                          {job.status}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 font-mono text-[10px] text-slate-400">
+                        {job.savedNodeIds.length} saved · {job.linkedEdges} edge(s)
+                        {job.skippedReason ? ` · ${job.skippedReason}` : ''}
+                      </div>
+                    </div>
+                    {(job.status === 'queued' || job.status === 'running') && (
+                      <button
+                        type="button"
+                        onClick={() => void handleCancelExtractJob(job.id)}
+                        className="rounded border border-amber-400/35 px-2 py-0.5 text-[10px] text-amber-200 hover:bg-amber-500/15"
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </GlassSurface>
+
+          <GlassSurface className="space-y-3 p-5">
+            <div className="flex items-center justify-between gap-2">
+              <SectionHeader title="Memory Access Audit" meta={`${auditEntries.length} recent`} />
+              <button
+                type="button"
+                onClick={() => void loadMaintenanceExtras()}
+                className="rounded-lg border border-sky-200/15 px-2.5 py-1 text-[11px] text-slate-300 hover:border-sky-300/40"
+              >
+                Refresh
+              </button>
+            </div>
+            {auditEntries.length === 0 ? (
+              <p className="text-xs text-slate-400">No memory access audit events recorded yet.</p>
+            ) : (
+              <div className="max-h-56 space-y-1.5 overflow-y-auto pr-1">
+                {auditEntries.slice(0, 20).map((entry) => (
+                  <div
+                    key={entry.id}
+                    className="rounded-lg border border-sky-200/10 bg-slate-950/45 px-3 py-1.5 text-[11px]"
+                  >
+                    <div className="flex items-center justify-between gap-2 font-mono text-[10px] text-slate-300">
+                      <span className="truncate font-semibold text-sky-200">{entry.action}</span>
+                      <span className="shrink-0 text-slate-500">
+                        {new Date(entry.timestamp).toLocaleTimeString('pt-PT')}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 truncate text-[10px] text-slate-400">
+                      {entry.actor} — {entry.detail}
+                    </div>
+                  </div>
+                ))}
+              </div>
             )}
           </GlassSurface>
 

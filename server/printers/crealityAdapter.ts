@@ -43,6 +43,8 @@ const CREALITY_PHASE1_CAPABILITIES: PrinterCapabilities = {
   pauseResume: false,
   cancelPrint: false,
   orcaSlicerBridge: false,
+  emergencyStop: false,
+  emergencyStopSemantics: 'read-only-phase',
 };
 
 /**
@@ -432,6 +434,7 @@ export class CrealityStockAdapter implements PrinterAdapter {
       readOnlyPhase: this.readOnlyPhase,
       confirmed: options.confirmed,
       emergencyStop: options.emergencyStop,
+      capabilities: this.capabilities,
     });
     this.pushLog(auth.allowed ? 'info' : 'warn', `${command.type}: ${auth.reason}`);
     return auth;

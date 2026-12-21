@@ -1,8 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ClientConfigSnapshot, PrinterProtocolInfo } from '../shared/configTypes';
-import type { OpenJarvisState, PrinterRuntimeSnapshot, SystemMetrics } from '../shared/types';
+import type { AuthStatusInfo, ClientConfigSnapshot, PrinterProtocolInfo } from '../shared/configTypes';
+import type {
+  McpServerStatus,
+  OpenJarvisState,
+  OrchestratorTask,
+  PrinterRuntimeSnapshot,
+  SystemMetrics,
+  ToolCatalogEntry,
+} from '../shared/types';
+import { apiFetch, onUnauthorized } from '../utils/apiClient';
 
 export function useOpenJarvis() {
+  const [authStatus, setAuthStatus] = useState<AuthStatusInfo | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [state, setState] = useState<OpenJarvisState | null>(null);
   const [configSnapshot, setConfigSnapshot] = useState<ClientConfigSnapshot | null>(null);
   const [printerProtocols, setPrinterProtocols] = useState<PrinterProtocolInfo[]>([]);
@@ -13,9 +24,61 @@ export function useOpenJarvis() {
   const [sending, setSending] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
 
+  const isAuthenticated = Boolean(authStatus?.authenticated);
+
+  const clearProtectedState = useCallback(() => {
+    setState(null);
+    setConfigSnapshot(null);
+    setPrinterProtocols([]);
+    setMetrics(null);
+    setPrinters([]);
+    setWsConnected(false);
+    wsRef.current?.close();
+    wsRef.current = null;
+  }, []);
+
+  const refreshAuthStatus = useCallback(async (): Promise<AuthStatusInfo | null> => {
+    try {
+      const resp = await apiFetch('/api/auth/status');
+      if (!resp.ok) {
+        setError(`Auth check failed (HTTP ${resp.status})`);
+        return null;
+      }
+      const data = (await resp.json()) as AuthStatusInfo;
+      setAuthStatus(data);
+      if (!data.authenticated) {
+        clearProtectedState();
+      } else {
+        setError(null);
+      }
+      return data;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to reach Jarvis backend.');
+      return null;
+    } finally {
+      setAuthLoading(false);
+    }
+  }, [clearProtectedState]);
+
+  useEffect(() => {
+    void refreshAuthStatus();
+  }, [refreshAuthStatus]);
+
+  useEffect(() => {
+    return onUnauthorized((reason) => {
+      setAuthNotice(
+        reason === 'expired'
+          ? 'Your session expired. Sign in again to continue.'
+          : 'Authentication required. Please sign in.'
+      );
+      setAuthStatus((prev) => (prev ? { ...prev, authenticated: false, principal: null } : prev));
+      clearProtectedState();
+    });
+  }, [clearProtectedState]);
+
   const fetchConfig = useCallback(async () => {
     try {
-      const resp = await fetch('/api/config');
+      const resp = await apiFetch('/api/config');
       if (resp.ok) {
         const data = (await resp.json()) as ClientConfigSnapshot;
         setConfigSnapshot(data);
@@ -27,7 +90,7 @@ export function useOpenJarvis() {
 
   const fetchProtocols = useCallback(async () => {
     try {
-      const resp = await fetch('/api/printers/protocols');
+      const resp = await apiFetch('/api/printers/protocols');
       if (resp.ok) {
         const data = (await resp.json()) as { protocols?: PrinterProtocolInfo[] };
         if (Array.isArray(data.protocols)) setPrinterProtocols(data.protocols);
@@ -39,7 +102,8 @@ export function useOpenJarvis() {
 
   const fetchState = useCallback(async () => {
     try {
-      const resp = await fetch('/api/state');
+      const resp = await apiFetch('/api/state');
+      if (resp.status === 401) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = (await resp.json()) as OpenJarvisState;
       setState(data);
@@ -52,7 +116,7 @@ export function useOpenJarvis() {
 
   const fetchMetrics = useCallback(async () => {
     try {
-      const resp = await fetch('/api/system/metrics');
+      const resp = await apiFetch('/api/system/metrics');
       if (resp.ok) {
         const data = (await resp.json()) as SystemMetrics;
         setMetrics(data);
@@ -63,6 +127,7 @@ export function useOpenJarvis() {
   }, []);
 
   useEffect(() => {
+    if (!isAuthenticated) return;
     void fetchState();
     void fetchProtocols();
     void fetchMetrics();
@@ -70,9 +135,14 @@ export function useOpenJarvis() {
       void fetchMetrics();
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [fetchState, fetchProtocols, fetchMetrics]);
+  }, [isAuthenticated, fetchState, fetchProtocols, fetchMetrics]);
 
   useEffect(() => {
+    if (!isAuthenticated) {
+      setWsConnected(false);
+      return;
+    }
+
     let closed = false;
     let reconnectTimer: number | undefined;
 
@@ -94,17 +164,32 @@ export function useOpenJarvis() {
             setState(msg.payload as OpenJarvisState);
           } else if (msg.event === 'printer:sync' && Array.isArray(msg.payload)) {
             setPrinters(msg.payload as PrinterRuntimeSnapshot[]);
+          } else if (msg.event === 'orchestrator:update' && msg.payload) {
+            const updatedTask = msg.payload as OrchestratorTask;
+            setState((prev) => {
+              if (!prev) return prev;
+              const existing = prev.orchestratorTasks ?? [];
+              const rest = existing.filter((t) => t.id !== updatedTask.id);
+              return {
+                ...prev,
+                orchestratorTasks: [updatedTask, ...rest].slice(0, 20),
+              };
+            });
           }
         } catch {
           // Ignore malformed frame
         }
       };
 
-      socket.onclose = () => {
-        if (!closed) {
-          setWsConnected(false);
-          reconnectTimer = window.setTimeout(connect, 2500);
+      socket.onclose = (evt) => {
+        if (closed) return;
+        setWsConnected(false);
+        if (evt.code === 4401) {
+          setAuthNotice('Your session ended or was revoked. Please sign in again.');
+          void refreshAuthStatus();
+          return;
         }
+        reconnectTimer = window.setTimeout(connect, 2500);
       };
 
       socket.onerror = () => {
@@ -118,7 +203,88 @@ export function useOpenJarvis() {
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       wsRef.current?.close();
     };
-  }, []);
+  }, [isAuthenticated, refreshAuthStatus]);
+
+  const setupOwner = useCallback(
+    async (passphrase: string): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const resp = await apiFetch('/api/auth/setup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ passphrase }),
+        });
+        const data = (await resp.json()) as { error?: string };
+        if (!resp.ok) {
+          return { ok: false, error: data.error || `HTTP ${resp.status}` };
+        }
+        setAuthNotice(null);
+        await refreshAuthStatus();
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : 'Setup failed.' };
+      }
+    },
+    [refreshAuthStatus]
+  );
+
+  const login = useCallback(
+    async (passphrase: string): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const resp = await apiFetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ passphrase }),
+        });
+        const data = (await resp.json()) as { error?: string };
+        if (!resp.ok) {
+          return { ok: false, error: data.error || `HTTP ${resp.status}` };
+        }
+        setAuthNotice(null);
+        await refreshAuthStatus();
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : 'Sign-in failed.' };
+      }
+    },
+    [refreshAuthStatus]
+  );
+
+  const completeDevicePair = useCallback(
+    async (payload: {
+      code: string;
+      name: string;
+      model?: string;
+    }): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const resp = await apiFetch('/api/devices/pair/complete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = (await resp.json()) as { error?: string };
+        if (!resp.ok) {
+          return { ok: false, error: data.error || `HTTP ${resp.status}` };
+        }
+        setAuthNotice(null);
+        await refreshAuthStatus();
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : 'Pairing failed.' };
+      }
+    },
+    [refreshAuthStatus]
+  );
+
+  const logout = useCallback(async () => {
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // Proceed with local lock even if request fails
+    }
+    setAuthNotice(null);
+    clearProtectedState();
+    await refreshAuthStatus();
+  }, [clearProtectedState, refreshAuthStatus]);
 
   const sendCommand = useCallback(
     async (
@@ -126,7 +292,8 @@ export function useOpenJarvis() {
       options: {
         source?: 'desktop' | 'android' | 'voice';
         agentId?: string;
-        consentGranted?: boolean;
+        consentToken?: string;
+        consentDenied?: boolean;
         imageBase64?: string;
         imageMimeType?: string;
         attachmentName?: string;
@@ -135,14 +302,20 @@ export function useOpenJarvis() {
       setSending(true);
       setError(null);
       try {
-        const resp = await fetch('/api/chat', {
+        const resp = await apiFetch('/api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ text, ...options }),
         });
-        const data = (await resp.json()) as { state?: OpenJarvisState; error?: string; message?: { text?: string } };
+        const data = (await resp.json()) as {
+          state?: OpenJarvisState;
+          error?: string;
+          code?: string;
+          consentChallenge?: { consentToken: string; expiresAt: string; sensitiveCategories: string[]; reason: string };
+          message?: { text?: string };
+        };
         if (data.state) setState(data.state);
-        if (!resp.ok && data.error) {
+        if (!resp.ok && data.error && !data.consentChallenge) {
           setError(data.error);
         }
         return data;
@@ -158,35 +331,276 @@ export function useOpenJarvis() {
   );
 
   const decideApproval = useCallback(
-    async (id: string, decision: 'approved' | 'rejected', decidedBy: 'desktop' | 'android' = 'desktop') => {
-      const resp = await fetch(`/api/approvals/${encodeURIComponent(id)}/decide`, {
+    async (
+      id: string,
+      decision: 'approved' | 'rejected',
+      decidedBy: 'desktop' | 'android' = 'desktop',
+      expectedDigest?: string
+    ) => {
+      const resp = await apiFetch(`/api/approvals/${encodeURIComponent(id)}/decide`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ decision, decidedBy }),
+        body: JSON.stringify({
+          decision,
+          decidedBy,
+          ...(expectedDigest ? { expectedDigest } : {}),
+        }),
       });
-      if (resp.ok) {
-        const data = (await resp.json()) as { state: OpenJarvisState };
+      const data = (await resp.json()) as { state?: OpenJarvisState; error?: string };
+      if (data.state) {
         setState(data.state);
+      }
+      if (!resp.ok && data.error) {
+        setError(data.error);
       }
     },
     []
   );
 
-  const toggleEmergencyStop = useCallback(async (active?: boolean) => {
-    const resp = await fetch('/api/system/emergency-stop', {
+  const cancelApproval = useCallback(async (id: string) => {
+    const resp = await apiFetch(`/api/approvals/${encodeURIComponent(id)}/cancel`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(typeof active === 'boolean' ? { active } : {}),
     });
-    if (resp.ok) {
-      const data = (await resp.json()) as OpenJarvisState;
-      setState(data);
+    const data = (await resp.json()) as { state?: OpenJarvisState; error?: string };
+    if (data.state) {
+      setState(data.state);
+    }
+    if (!resp.ok && data.error) {
+      setError(data.error);
     }
   }, []);
+
+  const cancelAutomation = useCallback(async (id: string) => {
+    const resp = await apiFetch(`/api/automations/${encodeURIComponent(id)}/cancel`, {
+      method: 'POST',
+    });
+    const data = (await resp.json()) as { state?: OpenJarvisState; error?: string };
+    if (data.state) {
+      setState(data.state);
+    }
+    if (!resp.ok && data.error) {
+      setError(data.error);
+    }
+  }, []);
+
+  const toggleEmergencyStop = useCallback(
+    async (active?: boolean, confirmedRecovery?: boolean) => {
+      const nextActive = typeof active === 'boolean' ? active : undefined;
+      const body: { active?: boolean; confirmedRecovery?: boolean } = {};
+      if (typeof nextActive === 'boolean') {
+        body.active = nextActive;
+      }
+      if (nextActive === false || confirmedRecovery) {
+        body.confirmedRecovery = true;
+      }
+      const resp = await apiFetch('/api/system/emergency-stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = (await resp.json()) as OpenJarvisState & { error?: string };
+      if (resp.ok) {
+        setState(data);
+      } else if (data.error) {
+        setError(data.error);
+      }
+    },
+    []
+  );
+
+  const runOrchestration = useCallback(
+    async (
+      prompt: string,
+      options: {
+        preferredAgentId?: string;
+        source?: 'desktop' | 'android' | 'voice';
+      } = {}
+    ): Promise<{ task?: OrchestratorTask; error?: string }> => {
+      setError(null);
+      try {
+        const resp = await apiFetch('/api/orchestrator/run', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            prompt,
+            source: options.source ?? 'desktop',
+            ...(options.preferredAgentId ? { preferredAgentId: options.preferredAgentId } : {}),
+          }),
+        });
+        const data = (await resp.json()) as {
+          task?: OrchestratorTask;
+          state?: OpenJarvisState;
+          error?: string;
+        };
+        if (data.state) setState(data.state);
+        if (!resp.ok && data.error) setError(data.error);
+        return { task: data.task, error: data.error };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Orchestrator request failed.';
+        setError(msg);
+        return { error: msg };
+      }
+    },
+    []
+  );
+
+  const cancelOrchestration = useCallback(async (taskId: string) => {
+    const resp = await apiFetch(`/api/orchestrator/tasks/${encodeURIComponent(taskId)}/cancel`, {
+      method: 'POST',
+    });
+    const data = (await resp.json()) as { state?: OpenJarvisState; error?: string };
+    if (data.state) setState(data.state);
+    if (!resp.ok && data.error) setError(data.error);
+  }, []);
+
+  const resumeOrchestration = useCallback(async (taskId: string) => {
+    const resp = await apiFetch(`/api/orchestrator/tasks/${encodeURIComponent(taskId)}/resume`, {
+      method: 'POST',
+    });
+    const data = (await resp.json()) as {
+      ok?: boolean;
+      task?: OrchestratorTask;
+      state?: OpenJarvisState;
+      error?: string;
+    };
+    if (data.state) setState(data.state);
+    if (!resp.ok && data.error) setError(data.error);
+    return { ok: Boolean(data.ok), task: data.task, error: data.error };
+  }, []);
+
+  const refreshToolCatalog = useCallback(async (): Promise<ToolCatalogEntry[]> => {
+    const resp = await apiFetch('/api/tools/catalog');
+    if (!resp.ok) return [];
+    const data = (await resp.json()) as { tools?: ToolCatalogEntry[] };
+    const tools = Array.isArray(data.tools) ? data.tools : [];
+    setState((prev) => (prev ? { ...prev, toolCatalog: tools } : prev));
+    return tools;
+  }, []);
+
+  const resolveUncertainStep = useCallback(
+    async (
+      taskId: string,
+      stepId: string,
+      resolution: 'confirmed-applied' | 'confirmed-not-applied' | 'dismissed',
+      note?: string
+    ): Promise<{ ok: boolean; error?: string }> => {
+      const resp = await apiFetch(
+        `/api/orchestrator/tasks/${encodeURIComponent(taskId)}/steps/${encodeURIComponent(stepId)}/resolve-uncertain`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ resolution, ...(note ? { note } : {}) }),
+        }
+      );
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        state?: OpenJarvisState;
+        error?: string;
+      };
+      if (data.state) setState(data.state);
+      if (!resp.ok && data.error) setError(data.error);
+      return { ok: Boolean(resp.ok && data.ok !== false), error: data.error };
+    },
+    []
+  );
+
+  const createMcpServer = useCallback(
+    async (payload: {
+      id?: string;
+      name: string;
+      transport: 'http' | 'stdio';
+      endpoint?: string;
+      command?: string;
+      args?: string[];
+      envKeys?: string[];
+      bearerToken?: string;
+      timeoutMs?: number;
+      allowedToolNames?: string[];
+    }): Promise<{ ok: boolean; server?: McpServerStatus; error?: string }> => {
+      const resp = await apiFetch('/api/mcp/servers', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = (await resp.json()) as {
+        server?: McpServerStatus;
+        state?: OpenJarvisState;
+        error?: string;
+      };
+      if (data.state) setState(data.state);
+      if (!resp.ok && data.error) setError(data.error);
+      return { ok: resp.ok, server: data.server, error: data.error };
+    },
+    []
+  );
+
+  const discoverMcpServer = useCallback(
+    async (id: string): Promise<{ ok: boolean; server?: McpServerStatus; error?: string }> => {
+      const resp = await apiFetch(`/api/mcp/servers/${encodeURIComponent(id)}/discover`, {
+        method: 'POST',
+      });
+      const data = (await resp.json()) as {
+        server?: McpServerStatus;
+        state?: OpenJarvisState;
+        error?: string;
+      };
+      if (data.state) setState(data.state);
+      if (!resp.ok && data.error) setError(data.error);
+      return { ok: resp.ok, server: data.server, error: data.error };
+    },
+    []
+  );
+
+  const toggleMcpServer = useCallback(
+    async (
+      id: string,
+      enabled: boolean
+    ): Promise<{ ok: boolean; server?: McpServerStatus; error?: string }> => {
+      const resp = await apiFetch(`/api/mcp/servers/${encodeURIComponent(id)}/toggle`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      });
+      const data = (await resp.json()) as {
+        server?: McpServerStatus;
+        state?: OpenJarvisState;
+        error?: string;
+      };
+      if (data.state) setState(data.state);
+      if (!resp.ok && data.error) setError(data.error);
+      return { ok: resp.ok, server: data.server, error: data.error };
+    },
+    []
+  );
+
+  const revokeMcpServer = useCallback(
+    async (id: string): Promise<{ ok: boolean; error?: string }> => {
+      const resp = await apiFetch(`/api/mcp/servers/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        state?: OpenJarvisState;
+        error?: string;
+      };
+      if (data.state) setState(data.state);
+      if (!resp.ok && data.error) setError(data.error);
+      return { ok: resp.ok, error: data.error };
+    },
+    []
+  );
 
   const refreshState = fetchState;
 
   return {
+    authStatus,
+    authLoading,
+    authNotice,
+    setupOwner,
+    login,
+    completeDevicePair,
+    logout,
+    refreshAuthStatus,
     state,
     setState,
     configSnapshot,
@@ -202,6 +616,17 @@ export function useOpenJarvis() {
     sending,
     sendCommand,
     decideApproval,
+    cancelApproval,
+    cancelAutomation,
+    runOrchestration,
+    cancelOrchestration,
+    resumeOrchestration,
+    resolveUncertainStep,
+    refreshToolCatalog,
+    createMcpServer,
+    discoverMcpServer,
+    toggleMcpServer,
+    revokeMcpServer,
     toggleEmergencyStop,
     refreshState,
     fetchMetrics,

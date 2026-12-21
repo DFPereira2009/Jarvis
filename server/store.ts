@@ -55,8 +55,75 @@ function migrateLegacyStoreState(state: OpenJarvisState): boolean {
     return out;
   };
 
+  const defaultsByAgentId = new Map(createInitialState().agents.map((a) => [a.id, a]));
+  const legacyToolSet = new Set([
+    'task_manager',
+    'memory_store',
+    'delegation',
+    'system_metrics',
+    'routine_runner',
+    'web_search',
+    'document_reader',
+    'vscode_bridge',
+    'github_mcp',
+    'terminal_sandbox',
+    'file_editor',
+    'audit_log',
+    'permission_policy',
+    'network_check',
+    'app_launcher',
+    'window_control',
+    'audio_mixer',
+    'process_monitor',
+    'scheduler',
+    'home_assistant',
+    'csv_parser',
+    'chart_builder',
+    'calendar_sync',
+    'reminders',
+    'notes_editor',
+    'media_briefs',
+    'test_runner',
+    'screenshot_ocr',
+  ]);
+
   for (const agent of state.agents) {
     agent.name = mapName(agent.name);
+    const seedAgent = defaultsByAgentId.get(agent.id);
+    if (agent.enabled === undefined) {
+      agent.enabled = true;
+      changed = true;
+    }
+    if (seedAgent) {
+      if (!agent.specialization && seedAgent.specialization) {
+        agent.specialization = seedAgent.specialization;
+        changed = true;
+      }
+      if (!agent.systemPrompt && seedAgent.systemPrompt) {
+        agent.systemPrompt = seedAgent.systemPrompt;
+        changed = true;
+      }
+      if (agent.timeoutMs === undefined && seedAgent.timeoutMs !== undefined) {
+        agent.timeoutMs = seedAgent.timeoutMs;
+        changed = true;
+      }
+      if (agent.maxIterations === undefined && seedAgent.maxIterations !== undefined) {
+        agent.maxIterations = seedAgent.maxIterations;
+        changed = true;
+      }
+      if (agent.maxTokens === undefined && seedAgent.maxTokens !== undefined) {
+        agent.maxTokens = seedAgent.maxTokens;
+        changed = true;
+      }
+      if (agent.contextWindow === undefined && seedAgent.contextWindow !== undefined) {
+        agent.contextWindow = seedAgent.contextWindow;
+        changed = true;
+      }
+      if (agent.tools.length > 0 && agent.tools.every((t) => legacyToolSet.has(t))) {
+        agent.tools = [...seedAgent.tools];
+        changed = true;
+      }
+    }
   }
   for (const msg of state.messages) {
     if (msg.agentName) msg.agentName = mapName(msg.agentName);
@@ -243,9 +310,23 @@ export class LocalStore {
   public save(next?: OpenJarvisState): void {
     if (next) this.state = next;
     ensureDirs();
-    const tmp = `${STORE_PATH}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), 'utf-8');
-    fs.renameSync(tmp, STORE_PATH);
+    const tmp = `${STORE_PATH}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), { encoding: 'utf-8', mode: 0o600 });
+      fs.renameSync(tmp, STORE_PATH);
+      try {
+        fs.chmodSync(STORE_PATH, 0o600);
+      } catch {
+        // chmod may be a no-op on Windows NTFS
+      }
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      } catch {
+        // Ignore cleanup failure
+      }
+      throw err;
+    }
   }
 
   public update(mutator: (draft: OpenJarvisState) => void): OpenJarvisState {
@@ -284,7 +365,23 @@ export class LocalStore {
       throw new Error('Invalid backup path.');
     }
     const serialized = JSON.stringify(this.state, null, 2);
-    fs.writeFileSync(target, serialized, 'utf-8');
+    const tmp = `${target}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+    try {
+      fs.writeFileSync(tmp, serialized, { encoding: 'utf-8', mode: 0o600 });
+      fs.renameSync(tmp, target);
+      try {
+        fs.chmodSync(target, 0o600);
+      } catch {
+        // chmod may be a no-op on Windows NTFS
+      }
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      } catch {
+        // Ignore cleanup failure
+      }
+      throw err;
+    }
     const createdAt = new Date().toISOString();
     this.state.lastBackupAt = createdAt;
     this.save();

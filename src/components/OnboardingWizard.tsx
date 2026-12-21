@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type { ClientConfigSnapshot, SupportedLanguage } from '../shared/configTypes';
 import { GlassSurface } from './ui/GlassPrimitives';
+import { apiFetch } from '../utils/apiClient';
 
 interface OnboardingWizardProps {
   snapshot: ClientConfigSnapshot;
@@ -86,7 +87,7 @@ export function OnboardingWizard({
     setSubmitting(true);
     setError(null);
     try {
-      const resp = await fetch('/api/config/onboarding', {
+      const resp = await apiFetch('/api/config/onboarding', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

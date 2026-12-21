@@ -10,17 +10,20 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  Square,
   Trash2,
   Unlink,
 } from 'lucide-react';
 import type {
   ResearchDecision,
+  ResearchJobRecord,
   ResearchReport,
   ResearchSourceRecord,
   SearchProviderConfig,
   SearchProviderId,
 } from '../shared/types';
 import { GlassSurface, SectionHeader } from './ui/GlassPrimitives';
+import { apiFetch } from '../utils/apiClient';
 
 interface BrowserPolicyRule {
   action: string;
@@ -64,6 +67,9 @@ export function ResearchView() {
   const [unlinkMenuSourceId, setUnlinkMenuSourceId] = useState<string | null>(null);
   const [decision, setDecision] = useState<ResearchDecision | null>(null);
   const [running, setRunning] = useState(false);
+  const [jobs, setJobs] = useState<ResearchJobRecord[]>([]);
+  const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [savingFindings, setSavingFindings] = useState(false);
   const [activeReport, setActiveReport] = useState<ResearchReport | null>(null);
   const [reports, setReports] = useState<ResearchReport[]>([]);
   const [sources, setSources] = useState<ResearchSourceRecord[]>([]);
@@ -80,11 +86,12 @@ export function ResearchView() {
 
   const loadWorkspace = async () => {
     try {
-      const [provRes, repRes, srcRes, polRes] = await Promise.all([
-        fetch('/api/research/providers'),
-        fetch('/api/research/reports'),
-        fetch('/api/research/sources'),
-        fetch('/api/research/policy'),
+      const [provRes, repRes, srcRes, polRes, jobRes] = await Promise.all([
+        apiFetch('/api/research/providers'),
+        apiFetch('/api/research/reports'),
+        apiFetch('/api/research/sources'),
+        apiFetch('/api/research/policy'),
+        apiFetch('/api/research/jobs'),
       ]);
       if (provRes.ok) {
         const list = (await provRes.json()) as SearchProviderConfig[];
@@ -103,6 +110,15 @@ export function ResearchView() {
       if (polRes.ok) {
         setPolicy((await polRes.json()) as BrowserPolicyRule[]);
       }
+      if (jobRes.ok) {
+        const jobList = (await jobRes.json()) as ResearchJobRecord[];
+        setJobs(jobList);
+        const stillRunning = jobList.find((j) => j.status === 'queued' || j.status === 'running');
+        if (stillRunning) {
+          setActiveJobId(stillRunning.id);
+          setRunning(true);
+        }
+      }
     } catch {
       setFeedback({ text: 'Unable to load research configuration right now.', tone: 'rose' });
     }
@@ -113,6 +129,49 @@ export function ResearchView() {
   }, []);
 
   useEffect(() => {
+    if (!activeJobId) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const resp = await apiFetch('/api/research/jobs');
+        if (!resp.ok) return;
+        const jobList = (await resp.json()) as ResearchJobRecord[];
+        setJobs(jobList);
+        const current = jobList.find((j) => j.id === activeJobId);
+        if (!current) return;
+        if (current.status === 'completed' || current.status === 'cancelled' || current.status === 'failed') {
+          setActiveJobId(null);
+          setRunning(false);
+          const [repRes, srcRes] = await Promise.all([
+            apiFetch('/api/research/reports'),
+            apiFetch('/api/research/sources'),
+          ]);
+          if (repRes.ok) {
+            const list = (await repRes.json()) as ResearchReport[];
+            setReports(list);
+            if (current.reportId) {
+              const found = list.find((r) => r.id === current.reportId);
+              if (found) setActiveReport(found);
+            }
+          }
+          if (srcRes.ok) {
+            setSources((await srcRes.json()) as ResearchSourceRecord[]);
+          }
+          if (current.status === 'completed') {
+            setFeedback({ text: `Research job completed (${current.stage}).`, tone: 'ok' });
+          } else if (current.status === 'cancelled') {
+            setFeedback({ text: 'Research job cancelled.', tone: 'amber' });
+          } else {
+            setFeedback({ text: current.error || 'Research job failed.', tone: 'rose' });
+          }
+        }
+      } catch {
+        // Ignore transient poll errors
+      }
+    }, 800);
+    return () => window.clearInterval(timer);
+  }, [activeJobId]);
+
+  useEffect(() => {
     const trimmed = query.trim();
     if (trimmed.length < 4) {
       setDecision(null);
@@ -120,7 +179,7 @@ export function ResearchView() {
     }
     const timer = window.setTimeout(async () => {
       try {
-        const resp = await fetch('/api/research/classify', {
+        const resp = await apiFetch('/api/research/classify', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ query: trimmed }),
@@ -141,7 +200,7 @@ export function ResearchView() {
     setRunning(true);
     setFeedback(null);
     try {
-      const resp = await fetch('/api/research/run', {
+      const resp = await apiFetch('/api/research/jobs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -156,21 +215,62 @@ export function ResearchView() {
       const data = await resp.json();
       if (!resp.ok) {
         setFeedback({ text: String(data?.error || 'Research run failed.'), tone: 'rose' });
-      } else {
-        const rep = data as ResearchReport;
-        setActiveReport(rep);
-        setReports((prev) => [rep, ...prev.filter((r) => r.id !== rep.id)].slice(0, 20));
-        const srcRes = await fetch('/api/research/sources');
-        if (srcRes.ok) setSources((await srcRes.json()) as ResearchSourceRecord[]);
-        setFeedback({
-          text: `Completed via ${rep.decision.mode} (${rep.sources.length} source(s)).`,
-          tone: 'ok',
-        });
+        setRunning(false);
+        return;
       }
+      const job = data as ResearchJobRecord;
+      setJobs((prev) => [job, ...prev.filter((j) => j.id !== job.id)].slice(0, 20));
+      setActiveJobId(job.id);
     } catch {
-      setFeedback({ text: 'Network error while running research.', tone: 'rose' });
-    } finally {
+      setFeedback({ text: 'Network error while starting research job.', tone: 'rose' });
       setRunning(false);
+    }
+  };
+
+  const handleCancelActiveJob = async (jobId: string) => {
+    const resp = await apiFetch(`/api/research/jobs/${encodeURIComponent(jobId)}/cancel`, {
+      method: 'POST',
+    });
+    if (resp.ok) {
+      setFeedback({ text: 'Cancellation requested for active research job.', tone: 'amber' });
+    } else {
+      const data = (await resp.json().catch(() => ({}))) as { error?: string };
+      setFeedback({ text: data.error || 'Could not cancel research job.', tone: 'rose' });
+    }
+  };
+
+  const handleSaveReportFindings = async (reportId: string) => {
+    if (savingFindings) return;
+    setSavingFindings(true);
+    try {
+      const resp = await apiFetch(`/api/research/reports/${encodeURIComponent(reportId)}/save-findings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ projectKey: projectKey.trim() || null }),
+      });
+      const data = (await resp.json()) as {
+        savedFindings?: Array<{ nodeId: string; name: string; projectKey: string | null }>;
+        skipped?: number;
+        error?: string;
+      };
+      if (!resp.ok) {
+        setFeedback({ text: data.error || 'Could not save verified findings.', tone: 'rose' });
+        return;
+      }
+      const saved = data.savedFindings ?? [];
+      setFeedback({
+        text: `Saved ${saved.length} verified finding(s) to memory (skipped ${data.skipped ?? 0}).`,
+        tone: 'ok',
+      });
+      const repRes = await apiFetch('/api/research/reports');
+      if (repRes.ok) {
+        const list = (await repRes.json()) as ResearchReport[];
+        setReports(list);
+        const updated = list.find((r) => r.id === reportId);
+        if (updated) setActiveReport(updated);
+      }
+    } finally {
+      setSavingFindings(false);
     }
   };
 
@@ -180,7 +280,7 @@ export function ResearchView() {
     setFetchingUrl(true);
     setFeedback(null);
     try {
-      const resp = await fetch('/api/research/fetch', {
+      const resp = await apiFetch('/api/research/fetch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: directUrl.trim() }),
@@ -196,7 +296,7 @@ export function ResearchView() {
         setFeedback({ text: data.inaccessibleReason, tone: 'amber' });
       } else {
         setFeedback({ text: `Extracted structured content from ${data.domain}.`, tone: 'ok' });
-        const srcRes = await fetch('/api/research/sources');
+        const srcRes = await apiFetch('/api/research/sources');
         if (srcRes.ok) setSources((await srcRes.json()) as ResearchSourceRecord[]);
       }
     } catch {
@@ -207,7 +307,7 @@ export function ResearchView() {
   };
 
   const handleSaveSourceToMemory = async (sourceId: string) => {
-    const resp = await fetch(`/api/research/sources/${encodeURIComponent(sourceId)}/save-memory`, {
+    const resp = await apiFetch(`/api/research/sources/${encodeURIComponent(sourceId)}/save-memory`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ projectKey: projectKey.trim() || null }),
@@ -238,7 +338,7 @@ export function ResearchView() {
   };
 
   const handleUnlinkSource = async (sourceId: string, deleteNode: boolean) => {
-    const resp = await fetch(`/api/research/sources/${encodeURIComponent(sourceId)}/unlink-memory`, {
+    const resp = await apiFetch(`/api/research/sources/${encodeURIComponent(sourceId)}/unlink-memory`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ deleteNode }),
@@ -272,17 +372,17 @@ export function ResearchView() {
   };
 
   const handlePruneExpiredSources = async () => {
-    const resp = await fetch('/api/research/sources/prune', { method: 'POST' });
+    const resp = await apiFetch('/api/research/sources/prune', { method: 'POST' });
     if (resp.ok) {
       const data = (await resp.json()) as { pruned: number };
-      const srcRes = await fetch('/api/research/sources');
+      const srcRes = await apiFetch('/api/research/sources');
       if (srcRes.ok) setSources((await srcRes.json()) as ResearchSourceRecord[]);
       setFeedback({ text: `Pruned ${data.pruned} expired unsaved source(s).`, tone: 'ok' });
     }
   };
 
   const handlePruneCache = async () => {
-    const resp = await fetch('/api/research/cache/prune', { method: 'POST' });
+    const resp = await apiFetch('/api/research/cache/prune', { method: 'POST' });
     if (resp.ok) {
       const data = (await resp.json()) as { pruned: number };
       setFeedback({ text: `Cleared ${data.pruned} stale search cache entry/entries.`, tone: 'ok' });
@@ -290,7 +390,7 @@ export function ResearchView() {
   };
 
   const handleDeleteSource = async (sourceId: string) => {
-    const resp = await fetch(`/api/research/sources/${encodeURIComponent(sourceId)}`, {
+    const resp = await apiFetch(`/api/research/sources/${encodeURIComponent(sourceId)}`, {
       method: 'DELETE',
     });
     if (resp.ok) {
@@ -302,7 +402,7 @@ export function ResearchView() {
     id: SearchProviderId,
     patch: { enabled?: boolean; priority?: number; endpoint?: string }
   ) => {
-    const resp = await fetch(`/api/research/providers/${encodeURIComponent(id)}`, {
+    const resp = await apiFetch(`/api/research/providers/${encodeURIComponent(id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
@@ -323,7 +423,7 @@ export function ResearchView() {
   const handleCheckProvider = async (id: SearchProviderId) => {
     setCheckingProvider(id);
     try {
-      const resp = await fetch(`/api/research/providers/${encodeURIComponent(id)}/check`, {
+      const resp = await apiFetch(`/api/research/providers/${encodeURIComponent(id)}/check`, {
         method: 'POST',
       });
       if (resp.ok) {
@@ -441,6 +541,33 @@ export function ResearchView() {
               </div>
             )}
           </div>
+          {activeJobId && (() => {
+            const activeJob = jobs.find((j) => j.id === activeJobId);
+            if (!activeJob) return null;
+            return (
+              <div className="space-y-1.5 rounded-xl border border-sky-400/25 bg-sky-950/20 p-3 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-[11px] text-sky-200">
+                    Stage: {activeJob.stage} ({activeJob.progressPct}%)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleCancelActiveJob(activeJob.id)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-amber-400/35 bg-amber-500/12 px-2.5 py-1 text-[11px] text-amber-200 hover:bg-amber-500/20"
+                  >
+                    <Square className="h-3 w-3" />
+                    Cancel
+                  </button>
+                </div>
+                <progress
+                  max={100}
+                  value={Math.max(4, Math.min(100, activeJob.progressPct))}
+                  aria-label="Research job progress"
+                  className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800 accent-sky-400"
+                />
+              </div>
+            );
+          })()}
         </form>
       </GlassSurface>
 
@@ -466,10 +593,27 @@ export function ResearchView() {
               <div className="space-y-4">
                 <p className="text-sm leading-relaxed text-slate-200">{activeReport.summary}</p>
 
-                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-400 font-mono">
-                  <span>Mode: {activeReport.decision.mode}</span>
-                  <span>Providers: {activeReport.providersUsed.join(', ') || 'none'}</span>
-                  <span>Sources: {activeReport.sources.length}</span>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-400 font-mono">
+                    <span>Mode: {activeReport.decision.mode}</span>
+                    <span>Providers: {activeReport.providersUsed.join(', ') || 'none'}</span>
+                    <span>Sources: {activeReport.sources.length}</span>
+                    {(activeReport.duplicateSources?.length ?? 0) > 0 && (
+                      <span className="text-amber-300">
+                        Duplicates skipped: {activeReport.duplicateSources?.length}
+                      </span>
+                    )}
+                    {activeReport.status && <span>Status: {activeReport.status}</span>}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveReportFindings(activeReport.id)}
+                    disabled={savingFindings || activeReport.sources.length === 0}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/30 bg-emerald-500/12 px-3 py-1.5 text-[11px] font-medium text-emerald-200 transition-colors hover:bg-emerald-500/20 disabled:opacity-45"
+                  >
+                    <BookmarkPlus className="h-3.5 w-3.5" />
+                    {savingFindings ? 'Saving…' : 'Save Verified Findings'}
+                  </button>
                 </div>
 
                 {activeReport.verifiedFacts.length > 0 && (
@@ -562,6 +706,32 @@ export function ResearchView() {
                   </div>
                 )}
 
+                {(activeReport.unresolvedQuestions?.length ?? 0) > 0 && (
+                  <div className="space-y-1.5 border-t border-sky-200/10 pt-3">
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-sky-300/90">
+                      Unresolved Questions
+                    </h3>
+                    <ul className="list-disc space-y-1 pl-5 text-xs text-slate-300">
+                      {activeReport.unresolvedQuestions?.map((q, idx) => (
+                        <li key={idx}>{q}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {(activeReport.limitations?.length ?? 0) > 0 && (
+                  <div className="space-y-1.5 border-t border-sky-200/10 pt-3">
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-amber-300/90">
+                      Limitations
+                    </h3>
+                    <ul className="list-disc space-y-1 pl-5 text-xs text-amber-200/85">
+                      {activeReport.limitations?.map((l, idx) => (
+                        <li key={idx}>{l}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
                 {activeReport.memoryContextUsed.length > 0 && (
                   <div className="border-t border-sky-200/10 pt-3 text-xs text-slate-400">
                     <span className="font-semibold text-slate-300">Scoped memory consulted: </span>
@@ -645,6 +815,21 @@ export function ResearchView() {
                             >
                               {src.qualityTier}
                             </span>
+                            {src.snippetOnly && (
+                              <span className="rounded-md border border-slate-500/40 bg-slate-800/60 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                                snippet-only
+                              </span>
+                            )}
+                            {src.duplicateOfSourceId && (
+                              <span className="rounded-md border border-amber-400/35 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">
+                                duplicate
+                              </span>
+                            )}
+                            {src.outdatedWarning && (
+                              <span className="rounded-md border border-rose-400/35 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[10px] text-rose-200">
+                                outdated
+                              </span>
+                            )}
                             {src.projectKey && (
                               <span className="font-mono text-[10px] text-sky-300">
                                 #{src.projectKey}
@@ -738,9 +923,31 @@ export function ResearchView() {
                       ) : (
                         <p className="mt-2 text-xs leading-relaxed text-slate-300">{src.excerpt}</p>
                       )}
+                      {src.outdatedWarning && (
+                        <p className="mt-1.5 text-[11px] text-rose-200/90">
+                          {src.outdatedWarning}
+                        </p>
+                      )}
                       {src.injectionFlags.length > 0 && (
                         <p className="mt-2 text-[11px] text-amber-300">
                           Untrusted instruction pattern flagged ({src.injectionFlags.join(', ')}) — content isolated as data.
+                        </p>
+                      )}
+                      {(src.extractedClaims?.length ?? 0) > 0 && (
+                        <ul className="mt-2 space-y-1 border-t border-sky-200/8 pt-2 text-[11px] text-slate-300">
+                          {src.extractedClaims?.slice(0, 3).map((c, idx) => (
+                            <li key={idx} className="flex items-start gap-1.5">
+                              <span className="shrink-0 font-mono text-[10px] uppercase text-sky-300">
+                                [{c.category}]
+                              </span>
+                              <span className="line-clamp-2">{c.claim}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                      {(src.reliabilityNotes?.length ?? 0) > 0 && (
+                        <p className="mt-1.5 font-mono text-[10px] text-slate-400">
+                          {src.reliabilityNotes?.join(' · ')}
                         </p>
                       )}
                       {src.tables.length > 0 && (

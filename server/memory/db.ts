@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { DATA_DIR, STORAGE_LAYOUT } from '../store';
 import type { MemoryBackupInfo, OpenJarvisState } from '../../src/shared/types';
 
-export const CURRENT_SCHEMA_VERSION = 2;
+export const CURRENT_SCHEMA_VERSION = 6;
 
 export function normalizeAlias(value: string): string {
   return value
@@ -243,6 +243,22 @@ export class MemoryDatabase {
     if (current < 2) {
       this.applyMigrationV2();
     }
+
+    if (current < 3) {
+      this.applyMigrationV3();
+    }
+
+    if (current < 4) {
+      this.applyMigrationV4();
+    }
+
+    if (current < 5) {
+      this.applyMigrationV5();
+    }
+
+    if (current < 6) {
+      this.applyMigrationV6();
+    }
   }
 
   private hasColumn(table: string, column: string): boolean {
@@ -401,6 +417,269 @@ export class MemoryDatabase {
     }
   }
 
+  private applyMigrationV3(): void {
+    const now = new Date().toISOString();
+    this.transaction(() => {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS orchestrator_tasks (
+          id TEXT PRIMARY KEY,
+          correlation_id TEXT NOT NULL,
+          prompt TEXT NOT NULL,
+          source TEXT NOT NULL,
+          mode TEXT NOT NULL,
+          status TEXT NOT NULL,
+          coordinator_agent_id TEXT NOT NULL,
+          initiator_principal_id TEXT NOT NULL,
+          plan_reason TEXT NOT NULL DEFAULT '',
+          summary TEXT,
+          final_output TEXT,
+          validation_passed INTEGER,
+          validation_notes TEXT,
+          delegation_depth INTEGER NOT NULL DEFAULT 0,
+          max_delegation_depth INTEGER NOT NULL DEFAULT 3,
+          max_steps INTEGER NOT NULL DEFAULT 8,
+          approval_ids_json TEXT NOT NULL DEFAULT '[]',
+          created_at TEXT NOT NULL,
+          started_at TEXT,
+          finished_at TEXT,
+          duration_ms INTEGER,
+          cancelled_by TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_orch_tasks_created ON orchestrator_tasks(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_orch_tasks_status ON orchestrator_tasks(status);
+
+        CREATE TABLE IF NOT EXISTS orchestrator_steps (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL,
+          correlation_id TEXT NOT NULL,
+          order_index INTEGER NOT NULL,
+          group_index INTEGER NOT NULL,
+          agent_id TEXT NOT NULL,
+          agent_name TEXT NOT NULL,
+          title TEXT NOT NULL,
+          objective TEXT NOT NULL,
+          expected_output TEXT NOT NULL,
+          depends_on_json TEXT NOT NULL DEFAULT '[]',
+          requested_tools_json TEXT NOT NULL DEFAULT '[]',
+          status TEXT NOT NULL,
+          depth INTEGER NOT NULL DEFAULT 1,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          max_retries INTEGER NOT NULL DEFAULT 1,
+          assigned_model_id TEXT,
+          executed_model TEXT,
+          effective_max_permission_level INTEGER NOT NULL DEFAULT 1,
+          tool_calls_json TEXT NOT NULL DEFAULT '[]',
+          output TEXT,
+          error TEXT,
+          blocked_reason TEXT,
+          approval_id TEXT,
+          untrusted_warnings_json TEXT NOT NULL DEFAULT '[]',
+          started_at TEXT,
+          finished_at TEXT,
+          duration_ms INTEGER,
+          FOREIGN KEY (task_id) REFERENCES orchestrator_tasks(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_orch_steps_task ON orchestrator_steps(task_id, order_index);
+
+        CREATE TABLE IF NOT EXISTS orchestrator_messages (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL,
+          correlation_id TEXT NOT NULL,
+          step_id TEXT NOT NULL,
+          sender_agent_id TEXT NOT NULL,
+          recipient_agent_id TEXT NOT NULL,
+          message_type TEXT NOT NULL,
+          context TEXT NOT NULL,
+          expected_output TEXT NOT NULL,
+          constraints_json TEXT NOT NULL DEFAULT '[]',
+          timestamp TEXT NOT NULL,
+          FOREIGN KEY (task_id) REFERENCES orchestrator_tasks(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_orch_messages_task ON orchestrator_messages(task_id, timestamp);
+      `);
+
+      this.db
+        .prepare('INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?, ?)')
+        .run(3, now);
+    });
+  }
+
+  private applyMigrationV4(): void {
+    const now = new Date().toISOString();
+    this.transaction(() => {
+      this.addColumnIfMissing('orchestrator_tasks', 'planner_mode', 'TEXT');
+      this.addColumnIfMissing('orchestrator_tasks', 'complexity', 'TEXT');
+      this.addColumnIfMissing('orchestrator_tasks', 'project_key', 'TEXT');
+      this.addColumnIfMissing('orchestrator_tasks', 'plan_validated', 'INTEGER');
+      this.addColumnIfMissing(
+        'orchestrator_tasks',
+        'validation_warnings_json',
+        "TEXT NOT NULL DEFAULT '[]'"
+      );
+      this.addColumnIfMissing('orchestrator_tasks', 'resumed_from_step_id', 'TEXT');
+      this.addColumnIfMissing('orchestrator_tasks', 'resumed_at', 'TEXT');
+      this.addColumnIfMissing(
+        'orchestrator_tasks',
+        'recovery_status',
+        "TEXT NOT NULL DEFAULT 'none'"
+      );
+
+      this.addColumnIfMissing(
+        'orchestrator_steps',
+        'tool_requests_json',
+        "TEXT NOT NULL DEFAULT '[]'"
+      );
+      this.addColumnIfMissing(
+        'orchestrator_steps',
+        'completed_tool_count',
+        'INTEGER NOT NULL DEFAULT 0'
+      );
+      this.addColumnIfMissing('orchestrator_steps', 'paused_tool_index', 'INTEGER');
+      this.addColumnIfMissing('orchestrator_steps', 'approval_digest', 'TEXT');
+      this.addColumnIfMissing('orchestrator_steps', 'approval_action', 'TEXT');
+      this.addColumnIfMissing('orchestrator_steps', 'approval_target', 'TEXT');
+      this.addColumnIfMissing('orchestrator_steps', 'resumed_at', 'TEXT');
+      this.addColumnIfMissing('orchestrator_steps', 'checkpoint_at', 'TEXT');
+      this.addColumnIfMissing(
+        'orchestrator_steps',
+        'uncertain_outcome',
+        'INTEGER NOT NULL DEFAULT 0'
+      );
+      this.addColumnIfMissing('orchestrator_steps', 'uncertainty_reason', 'TEXT');
+
+      this.db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_orch_steps_approval ON orchestrator_steps(approval_id);
+      `);
+
+      this.db
+        .prepare('INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?, ?)')
+        .run(4, now);
+    });
+  }
+
+  private applyMigrationV5(): void {
+    const now = new Date().toISOString();
+    this.transaction(() => {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS tool_executions (
+          execution_id TEXT PRIMARY KEY,
+          idempotency_key TEXT NOT NULL,
+          task_id TEXT,
+          step_id TEXT,
+          tool_id TEXT NOT NULL,
+          agent_id TEXT,
+          status TEXT NOT NULL,
+          idempotent INTEGER NOT NULL DEFAULT 1,
+          uncertain_outcome INTEGER NOT NULL DEFAULT 0,
+          resolution TEXT,
+          resolved_by TEXT,
+          resolved_at TEXT,
+          resolution_note TEXT,
+          approval_id TEXT,
+          started_at TEXT NOT NULL,
+          completed_at TEXT NOT NULL,
+          duration_ms INTEGER NOT NULL DEFAULT 0,
+          result_json TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_tool_exec_idem ON tool_executions(idempotency_key, completed_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_tool_exec_uncertain ON tool_executions(uncertain_outcome, resolved_at);
+        CREATE INDEX IF NOT EXISTS idx_tool_exec_task ON tool_executions(task_id, completed_at DESC);
+
+        CREATE TABLE IF NOT EXISTS mcp_servers (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          transport TEXT NOT NULL,
+          endpoint TEXT,
+          command TEXT,
+          args_json TEXT NOT NULL DEFAULT '[]',
+          env_keys_json TEXT NOT NULL DEFAULT '[]',
+          enabled INTEGER NOT NULL DEFAULT 1,
+          revoked INTEGER NOT NULL DEFAULT 0,
+          health_status TEXT NOT NULL DEFAULT 'standby',
+          last_checked_at TEXT,
+          last_error TEXT,
+          timeout_ms INTEGER NOT NULL DEFAULT 8000,
+          allowed_tools_json TEXT NOT NULL DEFAULT '[]',
+          discovered_tools_json TEXT NOT NULL DEFAULT '[]',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      `);
+
+      this.db
+        .prepare('INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?, ?)')
+        .run(5, now);
+    });
+  }
+
+  private applyMigrationV6(): void {
+    const now = new Date().toISOString();
+    this.transaction(() => {
+      // Memory lifecycle: importance weighting & explicit expiration
+      this.addColumnIfMissing('memory_nodes', 'importance', 'REAL NOT NULL DEFAULT 0.6');
+      this.addColumnIfMissing('memory_nodes', 'expires_at', 'TEXT');
+      this.db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_nodes_expires ON memory_nodes(expires_at);
+
+        CREATE TABLE IF NOT EXISTS memory_access_audit (
+          id TEXT PRIMARY KEY,
+          actor TEXT NOT NULL,
+          agent_id TEXT,
+          action TEXT NOT NULL,
+          node_id TEXT,
+          detail TEXT NOT NULL,
+          timestamp TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_mem_audit_ts ON memory_access_audit(timestamp DESC);
+        CREATE INDEX IF NOT EXISTS idx_mem_audit_node ON memory_access_audit(node_id);
+
+        CREATE TABLE IF NOT EXISTS memory_embeddings (
+          node_id TEXT PRIMARY KEY,
+          provider TEXT NOT NULL,
+          dims INTEGER NOT NULL,
+          vector_json TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (node_id) REFERENCES memory_nodes(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS research_jobs (
+          id TEXT PRIMARY KEY,
+          query TEXT NOT NULL,
+          project_key TEXT,
+          status TEXT NOT NULL,
+          stage TEXT NOT NULL,
+          progress_pct INTEGER NOT NULL DEFAULT 0,
+          error TEXT,
+          report_id TEXT,
+          started_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          finished_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_research_jobs_started ON research_jobs(started_at DESC);
+      `);
+
+      // Research source provenance, duplicate detection, snippet-only & structured claims
+      this.addColumnIfMissing('research_sources', 'content_hash', 'TEXT');
+      this.addColumnIfMissing('research_sources', 'duplicate_of_source_id', 'TEXT');
+      this.addColumnIfMissing('research_sources', 'snippet_only', 'INTEGER NOT NULL DEFAULT 0');
+      this.addColumnIfMissing('research_sources', 'extracted_claims_json', "TEXT NOT NULL DEFAULT '[]'");
+      this.addColumnIfMissing('research_sources', 'reliability_notes_json', "TEXT NOT NULL DEFAULT '[]'");
+      this.db.exec('CREATE INDEX IF NOT EXISTS idx_research_sources_hash ON research_sources(content_hash);');
+
+      // Normalize legacy project_key from ender-3-v3-ke -> 3d-printers if any rows exist
+      this.db
+        .prepare("UPDATE memory_nodes SET project_key = '3d-printers' WHERE project_key = 'ender-3-v3-ke'")
+        .run();
+
+      this.db
+        .prepare('INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?, ?)')
+        .run(6, now);
+    });
+  }
+
   public rebuildFtsIndex(): number {
     let count = 0;
     this.transaction(() => {
@@ -531,10 +810,15 @@ export class MemoryDatabase {
     }
     const resolvedTarget = path.resolve(targetPath);
     const parent = path.dirname(resolvedTarget);
-    if (!fs.existsSync(parent)) fs.mkdirSync(parent, { recursive: true });
+    if (!fs.existsSync(parent)) fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
     // Flush WAL checkpoint before copying
     this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
     fs.copyFileSync(this.dbPath, resolvedTarget);
+    try {
+      fs.chmodSync(resolvedTarget, 0o600);
+    } catch {
+      // chmod may be a no-op on Windows NTFS
+    }
     return resolvedTarget;
   }
 
@@ -633,7 +917,19 @@ export class MemoryDatabase {
     if (!sourcePath.startsWith(resolvedDir + path.sep)) {
       throw new Error('Backup path escapes backup directory.');
     }
-    const verify = this.verifyBackupFile(sourcePath);
+    if (!fs.existsSync(sourcePath)) {
+      throw new Error('Backup verification failed: Backup file does not exist.');
+    }
+    const lstat = fs.lstatSync(sourcePath);
+    if (lstat.isSymbolicLink() || !lstat.isFile()) {
+      throw new Error('Backup symlinks and special files are not permitted.');
+    }
+    const realDir = fs.realpathSync(resolvedDir);
+    const realSource = fs.realpathSync(sourcePath);
+    if (!realSource.startsWith(realDir + path.sep)) {
+      throw new Error('Backup real path escapes backup directory.');
+    }
+    const verify = this.verifyBackupFile(realSource);
     if (!verify.valid) {
       throw new Error(`Backup verification failed: ${verify.detail}`);
     }
@@ -645,7 +941,7 @@ export class MemoryDatabase {
       this.backupTo(path.join(resolvedDir, safetyBackup));
     }
 
-    const srcDb = new DatabaseSync(sourcePath, { readOnly: true });
+    const srcDb = new DatabaseSync(realSource, { readOnly: true });
     let nodesRestored = 0;
     let edgesRestored = 0;
     try {
@@ -668,6 +964,7 @@ export class MemoryDatabase {
       this.db.exec('PRAGMA foreign_keys = OFF;');
       try {
         this.transaction(() => {
+          this.db.exec('DELETE FROM memory_embeddings;');
           this.db.exec('DELETE FROM memory_aliases;');
           this.db.exec('DELETE FROM memory_contradictions;');
           this.db.exec('DELETE FROM memory_edges;');
@@ -678,8 +975,9 @@ export class MemoryDatabase {
             INSERT INTO memory_nodes (
               id, entity_type, memory_kind, name, canonical_key, aliases_json, description, project_key,
               properties_json, status, privacy, confidence, sources_json, tags_json,
-              valid_from, valid_to, learned_at, updated_at, is_current, supersedes_id, evidence_count, freshness_days
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              valid_from, valid_to, learned_at, updated_at, is_current, supersedes_id, evidence_count, freshness_days,
+              importance, expires_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           `);
           const validNodeIds = new Set<string>();
           for (const n of srcNodes) {
@@ -708,7 +1006,11 @@ export class MemoryDatabase {
               n.is_current ? 1 : 0,
               n.supersedes_id ? String(n.supersedes_id) : null,
               Number(n.evidence_count ?? 1),
-              n.freshness_days === null || n.freshness_days === undefined ? null : Number(n.freshness_days)
+              n.freshness_days === null || n.freshness_days === undefined ? null : Number(n.freshness_days),
+              typeof n.importance === 'number' && Number.isFinite(n.importance)
+                ? Math.max(0, Math.min(1, n.importance))
+                : 0.6,
+              n.expires_at ? String(n.expires_at) : null
             );
             validNodeIds.add(id);
             nodesRestored += 1;
@@ -1045,7 +1347,7 @@ export function hydrateInitialGraphFromState(
         tags: mem.tags,
       });
       const parentId =
-        projectKey === 'ender-3-v3-ke'
+        projectKey === '3d-printers' || projectKey === 'ender-3-v3-ke'
           ? 'node-project-printer'
           : projectKey === 'jarvis-android'
             ? 'node-project-android'
@@ -1064,7 +1366,7 @@ export function hydrateInitialGraphFromState(
         memoryKind: 'project',
         name: printer.name,
         description: `Configured ${printer.provider} printer at ${printer.host}:${printer.wsPort} (HTTP :${printer.httpPort}). Camera ${printer.cameraEnabled ? 'enabled' : 'disabled'}.`,
-        projectKey: 'ender-3-v3-ke',
+        projectKey: '3d-printers',
         props: { host: printer.host, wsPort: printer.wsPort, provider: printer.provider },
         tags: ['printer', 'lan', printer.provider],
       });

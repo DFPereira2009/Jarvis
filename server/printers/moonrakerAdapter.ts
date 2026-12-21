@@ -88,6 +88,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       fanControl: allowWrites,
       motionControl: allowWrites,
       emergencyStop: allowWrites,
+      emergencyStopSemantics: allowWrites ? 'hardware-estop-endpoint' : 'read-only-phase',
     };
 
     this.capabilityDetails = {
@@ -453,6 +454,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       readOnlyPhase: this.readOnlyPhase,
       confirmed: options.confirmed,
       emergencyStop: options.emergencyStop,
+      capabilities: this.capabilities,
     });
     if (!auth.allowed) {
       this.pushLog('warn', `Blocked ${command.type}: ${auth.reason}`);
@@ -507,12 +509,18 @@ export class MoonrakerAdapter implements PrinterAdapter {
       return {
         ...auth,
         allowed: false,
+        code: 'UPSTREAM_ERROR',
         reason: res.error,
         upstreamError: res.error,
       };
     }
 
-    this.pushLog('info', `Executed Moonraker command: ${command.type}.`);
+    this.pushLog(
+      'info',
+      command.type === 'emergency_stop'
+        ? 'Sent Moonraker firmware emergency_stop (/printer/emergency_stop). Sending this command does not guarantee physical safety.'
+        : `Executed Moonraker command: ${command.type}.`
+    );
     void this.pollOnce();
     return { ...auth, executed: true };
   }

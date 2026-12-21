@@ -15,6 +15,9 @@ export interface SearchResultHit {
   publishedAt?: string | null;
 }
 
+export type ProviderSecretKey = 'braveApiKey' | 'tavilyApiKey' | 'searxngToken';
+export type ProviderSecretResolver = (key: ProviderSecretKey) => string | null;
+
 export interface SearchProviderAdapter {
   id: SearchProviderId;
   isConfigured: (provider: SearchProviderConfig) => boolean;
@@ -28,6 +31,8 @@ export interface SearchProviderAdapter {
     | { ok: false; error: string; status?: number; retryAfterSeconds?: number }
   >;
 }
+
+const MAX_PROVIDER_RESPONSE_BYTES = 512_000;
 
 function parseRetryAfterSeconds(header: string | null): number {
   if (!header) return 60;
@@ -47,155 +52,240 @@ function filterValidPublicHits(hits: SearchResultHit[]): SearchResultHit[] {
   return hits.filter((h) => validatePublicHttpUrl(h.url).ok);
 }
 
-const DEFAULT_ADAPTERS: SearchProviderAdapter[] = [
-  {
-    id: 'searxng',
-    isConfigured: (p) => Boolean((p.endpoint || process.env.SEARXNG_URL || '').trim()),
-    async search(provider, query, maxResults, signal) {
-      if (!provider.endpoint) {
-        return { ok: false, error: 'SearXNG endpoint not configured (set SEARXNG_URL or configure in UI).' };
+async function readJsonCapped<T>(
+  resp: Response,
+  maxBytes = MAX_PROVIDER_RESPONSE_BYTES
+): Promise<{ ok: true; data: T } | { ok: false; error: string }> {
+  const ct = (resp.headers.get('content-type') || '').toLowerCase();
+  if (ct && !ct.includes('application/json') && !ct.includes('+json')) {
+    return { ok: false, error: `Unexpected content-type from provider: ${ct.split(';')[0]}` };
+  }
+  if (!resp.body) {
+    const txt = await resp.text();
+    if (Buffer.byteLength(txt, 'utf8') > maxBytes) {
+      return { ok: false, error: 'Provider response exceeded maximum allowed size.' };
+    }
+    try {
+      return { ok: true, data: JSON.parse(txt) as T };
+    } catch {
+      return { ok: false, error: 'Provider returned invalid JSON.' };
+    }
+  }
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done || !value) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, error: 'Provider response exceeded maximum allowed size.' };
       }
-      const url = `${provider.endpoint}/search?q=${encodeURIComponent(query)}&format=json&safesearch=1`;
-      const resp = await fetch(url, { signal, redirect: 'error' });
-      if (!resp.ok) {
-        return {
-          ok: false,
-          status: resp.status,
-          retryAfterSeconds: resp.status === 429 ? parseRetryAfterSeconds(resp.headers.get('retry-after')) : undefined,
-          error: `SearXNG returned HTTP ${resp.status}.`,
-        };
-      }
-      const data = (await resp.json()) as {
-        results?: Array<{ url?: string; title?: string; content?: string; publishedDate?: string }>;
-      };
-      const rawHits: SearchResultHit[] = (data.results ?? [])
-        .filter((r) => typeof r.url === 'string')
-        .map((r) => ({
-          url: String(r.url),
-          title: String(r.title || r.url),
-          snippet: String(r.content || '').slice(0, 320),
-          provider: 'searxng' as const,
-          publishedAt: r.publishedDate ?? null,
-        }));
-      return { ok: true, hits: filterValidPublicHits(rawHits).slice(0, maxResults) };
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    return { ok: true, data: JSON.parse(new TextDecoder('utf-8').decode(merged)) as T };
+  } catch {
+    return { ok: false, error: 'Provider returned invalid JSON.' };
+  }
+}
+
+function resolveKey(
+  resolver: ProviderSecretResolver | undefined,
+  secretKey: ProviderSecretKey,
+  envVar: string
+): string | null {
+  const stored = resolver ? resolver(secretKey) : null;
+  if (stored && stored.trim()) return stored.trim();
+  const fromEnv = process.env[envVar];
+  return fromEnv && fromEnv.trim() ? fromEnv.trim() : null;
+}
+
+export function createDefaultAdapters(secretResolver?: ProviderSecretResolver): SearchProviderAdapter[] {
+  return [
+    {
+      id: 'searxng',
+      isConfigured: (p) => Boolean((p.endpoint || process.env.SEARXNG_URL || '').trim()),
+      async search(provider, query, maxResults, signal) {
+        if (!provider.endpoint) {
+          return { ok: false, error: 'SearXNG endpoint not configured (set SEARXNG_URL or configure in UI).' };
+        }
+        const endpointCheck = validateSearxngEndpoint(provider.endpoint);
+        if (!endpointCheck.ok) {
+          return { ok: false, error: endpointCheck.error };
+        }
+        const token = resolveKey(secretResolver, 'searxngToken', 'SEARXNG_TOKEN');
+        const headers: Record<string, string> = { Accept: 'application/json' };
+        if (token) headers.Authorization = `Bearer ${token}`;
+
+        const url = `${endpointCheck.endpoint}/search?q=${encodeURIComponent(query)}&format=json&safesearch=1`;
+        const resp = await fetch(url, { signal, redirect: 'error', headers });
+        if (!resp.ok) {
+          return {
+            ok: false,
+            status: resp.status,
+            retryAfterSeconds: resp.status === 429 ? parseRetryAfterSeconds(resp.headers.get('retry-after')) : undefined,
+            error: `SearXNG returned HTTP ${resp.status}.`,
+          };
+        }
+        const parsed = await readJsonCapped<{
+          results?: Array<{ url?: string; title?: string; content?: string; publishedDate?: string }>;
+        }>(resp);
+        if (!parsed.ok) return parsed;
+        const rawHits: SearchResultHit[] = (parsed.data.results ?? [])
+          .filter((r) => typeof r.url === 'string')
+          .map((r) => ({
+            url: String(r.url),
+            title: String(r.title || r.url),
+            snippet: String(r.content || '').slice(0, 320),
+            provider: 'searxng' as const,
+            publishedAt: r.publishedDate ?? null,
+          }));
+        return { ok: true, hits: filterValidPublicHits(rawHits).slice(0, maxResults) };
+      },
     },
-  },
-  {
-    id: 'wikipedia',
-    isConfigured: () => true,
-    async search(_provider, query, maxResults, signal) {
-      const api = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&srlimit=${maxResults}&format=json&utf8=1`;
-      const resp = await fetch(api, {
-        signal,
-        headers: { 'User-Agent': 'JarvisResearchBot/1.0 (local-first personal assistant)' },
-      });
-      if (!resp.ok) {
-        return {
-          ok: false,
-          status: resp.status,
-          retryAfterSeconds: resp.status === 429 ? parseRetryAfterSeconds(resp.headers.get('retry-after')) : undefined,
-          error: `Wikipedia API returned HTTP ${resp.status}.`,
-        };
-      }
-      const data = (await resp.json()) as {
-        query?: { search?: Array<{ title?: string; snippet?: string; timestamp?: string }> };
-      };
-      const rawHits: SearchResultHit[] = (data.query?.search ?? [])
-        .filter((r) => r.title)
-        .map((r) => ({
-          url: `https://en.wikipedia.org/wiki/${encodeURIComponent(String(r.title).replace(/ /g, '_'))}`,
-          title: String(r.title),
-          snippet: String(r.snippet || '').replace(/<[^>]+>/g, '').trim(),
-          provider: 'wikipedia' as const,
-          publishedAt: r.timestamp ?? null,
-        }));
-      return { ok: true, hits: filterValidPublicHits(rawHits).slice(0, maxResults) };
+    {
+      id: 'wikipedia',
+      isConfigured: () => true,
+      async search(_provider, query, maxResults, signal) {
+        const api = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&srlimit=${maxResults}&format=json&utf8=1`;
+        const resp = await fetch(api, {
+          signal,
+          redirect: 'error',
+          headers: {
+            Accept: 'application/json',
+            'User-Agent': 'JarvisResearchBot/1.0 (local-first personal assistant)',
+          },
+        });
+        if (!resp.ok) {
+          return {
+            ok: false,
+            status: resp.status,
+            retryAfterSeconds: resp.status === 429 ? parseRetryAfterSeconds(resp.headers.get('retry-after')) : undefined,
+            error: `Wikipedia API returned HTTP ${resp.status}.`,
+          };
+        }
+        const parsed = await readJsonCapped<{
+          query?: { search?: Array<{ title?: string; snippet?: string; timestamp?: string }> };
+        }>(resp);
+        if (!parsed.ok) return parsed;
+        const rawHits: SearchResultHit[] = (parsed.data.query?.search ?? [])
+          .filter((r) => r.title)
+          .map((r) => ({
+            url: `https://en.wikipedia.org/wiki/${encodeURIComponent(String(r.title).replace(/ /g, '_'))}`,
+            title: String(r.title),
+            snippet: String(r.snippet || '').replace(/<[^>]+>/g, '').trim(),
+            provider: 'wikipedia' as const,
+            publishedAt: r.timestamp ?? null,
+          }));
+        return { ok: true, hits: filterValidPublicHits(rawHits).slice(0, maxResults) };
+      },
     },
-  },
-  {
-    id: 'brave',
-    isConfigured: () => Boolean(process.env.BRAVE_SEARCH_API_KEY?.trim()),
-    async search(_provider, query, maxResults, signal) {
-      const key = process.env.BRAVE_SEARCH_API_KEY?.trim();
-      if (!key) return { ok: false, error: 'BRAVE_SEARCH_API_KEY is not configured on the server.' };
-      const url = `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=${maxResults}`;
-      const resp = await fetch(url, {
-        signal,
-        headers: { Accept: 'application/json', 'X-Subscription-Token': key },
-      });
-      if (!resp.ok) {
-        return {
-          ok: false,
-          status: resp.status,
-          retryAfterSeconds: resp.status === 429 ? parseRetryAfterSeconds(resp.headers.get('retry-after')) : undefined,
-          error: `Brave Search returned HTTP ${resp.status}.`,
-        };
-      }
-      const data = (await resp.json()) as {
-        web?: { results?: Array<{ url?: string; title?: string; description?: string; age?: string }> };
-      };
-      const rawHits: SearchResultHit[] = (data.web?.results ?? [])
-        .filter((r) => typeof r.url === 'string')
-        .map((r) => ({
-          url: String(r.url),
-          title: String(r.title || r.url),
-          snippet: String(r.description || '').slice(0, 320),
-          provider: 'brave' as const,
-          publishedAt: r.age ?? null,
-        }));
-      return { ok: true, hits: filterValidPublicHits(rawHits).slice(0, maxResults) };
+    {
+      id: 'brave',
+      isConfigured: () => Boolean(resolveKey(secretResolver, 'braveApiKey', 'BRAVE_SEARCH_API_KEY')),
+      async search(_provider, query, maxResults, signal) {
+        const key = resolveKey(secretResolver, 'braveApiKey', 'BRAVE_SEARCH_API_KEY');
+        if (!key) return { ok: false, error: 'Brave Search API key is not configured.' };
+        const url = `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=${maxResults}`;
+        const resp = await fetch(url, {
+          signal,
+          redirect: 'error',
+          headers: { Accept: 'application/json', 'X-Subscription-Token': key },
+        });
+        if (!resp.ok) {
+          return {
+            ok: false,
+            status: resp.status,
+            retryAfterSeconds: resp.status === 429 ? parseRetryAfterSeconds(resp.headers.get('retry-after')) : undefined,
+            error: `Brave Search returned HTTP ${resp.status}.`,
+          };
+        }
+        const parsed = await readJsonCapped<{
+          web?: { results?: Array<{ url?: string; title?: string; description?: string; age?: string }> };
+        }>(resp);
+        if (!parsed.ok) return parsed;
+        const rawHits: SearchResultHit[] = (parsed.data.web?.results ?? [])
+          .filter((r) => typeof r.url === 'string')
+          .map((r) => ({
+            url: String(r.url),
+            title: String(r.title || r.url),
+            snippet: String(r.description || '').slice(0, 320),
+            provider: 'brave' as const,
+            publishedAt: r.age ?? null,
+          }));
+        return { ok: true, hits: filterValidPublicHits(rawHits).slice(0, maxResults) };
+      },
     },
-  },
-  {
-    id: 'tavily',
-    isConfigured: () => Boolean(process.env.TAVILY_API_KEY?.trim()),
-    async search(_provider, query, maxResults, signal) {
-      const key = process.env.TAVILY_API_KEY?.trim();
-      if (!key) return { ok: false, error: 'TAVILY_API_KEY is not configured on the server.' };
-      const resp = await fetch('https://api.tavily.com/search', {
-        method: 'POST',
-        signal,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          api_key: key,
-          query,
-          max_results: maxResults,
-          search_depth: 'basic',
-        }),
-      });
-      if (!resp.ok) {
-        return {
-          ok: false,
-          status: resp.status,
-          retryAfterSeconds: resp.status === 429 ? parseRetryAfterSeconds(resp.headers.get('retry-after')) : undefined,
-          error: `Tavily returned HTTP ${resp.status}.`,
-        };
-      }
-      const data = (await resp.json()) as {
-        results?: Array<{ url?: string; title?: string; content?: string; published_date?: string }>;
-      };
-      const rawHits: SearchResultHit[] = (data.results ?? [])
-        .filter((r) => typeof r.url === 'string')
-        .map((r) => ({
-          url: String(r.url),
-          title: String(r.title || r.url),
-          snippet: String(r.content || '').slice(0, 320),
-          provider: 'tavily' as const,
-          publishedAt: r.published_date ?? null,
-        }));
-      return { ok: true, hits: filterValidPublicHits(rawHits).slice(0, maxResults) };
+    {
+      id: 'tavily',
+      isConfigured: () => Boolean(resolveKey(secretResolver, 'tavilyApiKey', 'TAVILY_API_KEY')),
+      async search(_provider, query, maxResults, signal) {
+        const key = resolveKey(secretResolver, 'tavilyApiKey', 'TAVILY_API_KEY');
+        if (!key) return { ok: false, error: 'Tavily API key is not configured.' };
+        const resp = await fetch('https://api.tavily.com/search', {
+          method: 'POST',
+          signal,
+          redirect: 'error',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({
+            api_key: key,
+            query,
+            max_results: maxResults,
+            search_depth: 'basic',
+          }),
+        });
+        if (!resp.ok) {
+          return {
+            ok: false,
+            status: resp.status,
+            retryAfterSeconds: resp.status === 429 ? parseRetryAfterSeconds(resp.headers.get('retry-after')) : undefined,
+            error: `Tavily returned HTTP ${resp.status}.`,
+          };
+        }
+        const parsed = await readJsonCapped<{
+          results?: Array<{ url?: string; title?: string; content?: string; published_date?: string }>;
+        }>(resp);
+        if (!parsed.ok) return parsed;
+        const rawHits: SearchResultHit[] = (parsed.data.results ?? [])
+          .filter((r) => typeof r.url === 'string')
+          .map((r) => ({
+            url: String(r.url),
+            title: String(r.title || r.url),
+            snippet: String(r.content || '').slice(0, 320),
+            provider: 'tavily' as const,
+            publishedAt: r.published_date ?? null,
+          }));
+        return { ok: true, hits: filterValidPublicHits(rawHits).slice(0, maxResults) };
+      },
     },
-  },
-];
+  ];
+}
 
 export class SearchProviderRegistry {
   private readonly memoryDb: MemoryDatabase;
   private readonly cacheTtlMs = 15 * 60 * 1000;
   private readonly adapters = new Map<SearchProviderId, SearchProviderAdapter>();
 
-  constructor(memoryDb: MemoryDatabase, adapters: SearchProviderAdapter[] = DEFAULT_ADAPTERS) {
+  constructor(
+    memoryDb: MemoryDatabase,
+    adapters?: SearchProviderAdapter[],
+    secretResolver?: ProviderSecretResolver
+  ) {
     this.memoryDb = memoryDb;
-    for (const adapter of adapters) {
+    const resolvedAdapters = adapters ?? createDefaultAdapters(secretResolver);
+    for (const adapter of resolvedAdapters) {
       this.registerAdapter(adapter);
     }
   }
@@ -347,11 +437,15 @@ export class SearchProviderRegistry {
   public async executeProvider(
     provider: SearchProviderConfig,
     query: string,
-    maxResults = 6
+    maxResults = 6,
+    externalSignal?: AbortSignal
   ): Promise<{ ok: true; hits: SearchResultHit[] } | { ok: false; error: string }> {
     const adapter = this.adapters.get(provider.id);
     if (!adapter) {
       return { ok: false, error: `Unsupported provider: ${provider.id}` };
+    }
+    if (externalSignal?.aborted) {
+      return { ok: false, error: 'Research search cancelled.' };
     }
     if (this.isCoolingDown(provider)) {
       return {
@@ -362,6 +456,10 @@ export class SearchProviderRegistry {
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5500);
+    const onExternalAbort = () => controller.abort(externalSignal?.reason);
+    if (externalSignal) {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
     try {
       const res = await adapter.search(provider, query, maxResults, controller.signal);
       if (!res.ok) {
@@ -382,10 +480,15 @@ export class SearchProviderRegistry {
       return { ok: true, hits: safeHits };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Provider request failed.';
-      this.setProviderHealth(provider.id, 'unavailable', msg);
+      if (!externalSignal?.aborted) {
+        this.setProviderHealth(provider.id, 'unavailable', msg);
+      }
       return { ok: false, error: msg };
     } finally {
       clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
     }
   }
 
@@ -397,7 +500,7 @@ export class SearchProviderRegistry {
         id,
         'unavailable',
         provider.envVarName
-          ? `Not configured (${provider.envVarName} unset).`
+          ? `Not configured (${provider.envVarName} unset or missing in SecretStore).`
           : 'Not configured.'
       );
       return this.listProviders().find((p) => p.id === id) ?? null;
@@ -423,7 +526,8 @@ export class SearchProviderRegistry {
    */
   public async searchWithFallback(
     query: string,
-    maxResults = 6
+    maxResults = 6,
+    signal?: AbortSignal
   ): Promise<{
     hits: SearchResultHit[];
     providersUsed: string[];
@@ -431,7 +535,7 @@ export class SearchProviderRegistry {
     fromCache: boolean;
   }> {
     const cleanQuery = query.trim();
-    if (!cleanQuery) return { hits: [], providersUsed: [], errors: [], fromCache: false };
+    if (!cleanQuery || signal?.aborted) return { hits: [], providersUsed: [], errors: [], fromCache: false };
 
     this.pruneExpiredCache();
 
@@ -453,6 +557,10 @@ export class SearchProviderRegistry {
     const providersUsed: string[] = [];
 
     for (const provider of providers) {
+      if (signal?.aborted) {
+        errors.push({ provider: 'search', error: 'Research search cancelled.' });
+        break;
+      }
       if (this.isCoolingDown(provider)) {
         errors.push({
           provider: provider.name,
@@ -460,7 +568,7 @@ export class SearchProviderRegistry {
         });
         continue;
       }
-      const res = await this.executeProvider(provider, cleanQuery, maxResults);
+      const res = await this.executeProvider(provider, cleanQuery, maxResults, signal);
       if (!res.ok) {
         errors.push({ provider: provider.name, error: res.error });
         continue;

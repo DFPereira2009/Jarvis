@@ -33,7 +33,13 @@ interface ConversationModalProps {
   onTriggerFile: () => void;
   onSubmit: (e: React.FormEvent) => Promise<void>;
   onSendConsent: (text: string) => Promise<void>;
-  onDecideApproval: (id: string, decision: 'approved' | 'rejected') => Promise<void>;
+  onDecideApproval: (
+    id: string,
+    decision: 'approved' | 'rejected',
+    decidedBy?: 'desktop' | 'android',
+    expectedDigest?: string
+  ) => Promise<void>;
+  onCancelApproval?: (id: string) => Promise<void>;
   onStartVoice: (mode: 'ptt' | 'continuous') => void;
   onStopVoice: () => void;
   onStopSpeaking: () => void;
@@ -57,6 +63,7 @@ export function ConversationModal({
   onSubmit,
   onSendConsent,
   onDecideApproval,
+  onCancelApproval,
   onStartVoice,
   onStopVoice,
   onStopSpeaking,
@@ -204,9 +211,25 @@ export function ConversationModal({
                         {approval.title}
                       </span>
                       <span className="font-mono text-[11px] font-medium text-amber-300">
-                        {formatPermissionLabel(approval.level)}
+                        {approval.riskLevel ?? formatPermissionLabel(approval.level)} · L{approval.level}
                       </span>
                     </div>
+                    <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-amber-100/80">
+                      <span>Source: {approval.agentId ?? approval.source}</span>
+                      <span>Action: {approval.action}</span>
+                      <span>Target: {approval.target}</span>
+                      {approval.expiresAt && (
+                        <span>Expires: {new Date(approval.expiresAt).toLocaleTimeString()}</span>
+                      )}
+                    </div>
+                    {approval.impact && (
+                      <p className="mt-1.5 text-[11px] text-amber-200/90">
+                        Impact: {approval.impact}
+                      </p>
+                    )}
+                    <p className="mt-1 text-[11px] text-slate-300">
+                      Why required: {approval.riskLevel ?? `Level ${approval.level}`} action requires explicit human authorization bound to this exact payload.
+                    </p>
                     <pre className="mt-2.5 overflow-x-auto rounded-xl border border-amber-400/20 bg-[#05080f]/80 p-3 font-mono text-xs text-slate-200 whitespace-pre-wrap">
                       {approval.preview}
                     </pre>
@@ -214,7 +237,14 @@ export function ConversationModal({
                       <div className="mt-3 flex flex-wrap gap-2">
                         <button
                           type="button"
-                          onClick={() => void onDecideApproval(approval.id, 'approved')}
+                          onClick={() =>
+                            void onDecideApproval(
+                              approval.id,
+                              'approved',
+                              'desktop',
+                              approval.digest
+                            )
+                          }
                           className="flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400"
                         >
                           <Check className="h-3.5 w-3.5" />
@@ -222,17 +252,42 @@ export function ConversationModal({
                         </button>
                         <button
                           type="button"
-                          onClick={() => void onDecideApproval(approval.id, 'rejected')}
+                          onClick={() =>
+                            void onDecideApproval(
+                              approval.id,
+                              'rejected',
+                              'desktop',
+                              approval.digest
+                            )
+                          }
                           className="flex items-center gap-1.5 rounded-xl border border-sky-200/15 bg-slate-950/70 px-4 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-rose-400/50 hover:text-rose-200"
                         >
                           <X className="h-3.5 w-3.5" />
                           Reject
                         </button>
+                        {onCancelApproval && (
+                          <button
+                            type="button"
+                            onClick={() => void onCancelApproval(approval.id)}
+                            className="rounded-xl border border-slate-700/80 bg-slate-950/60 px-3.5 py-2 text-xs font-medium text-slate-300 hover:text-white"
+                          >
+                            Cancel
+                          </button>
+                        )}
                       </div>
                     ) : (
-                      <div className="mt-2 text-xs text-amber-200/90">
-                        Decision: <span className="font-semibold capitalize">{approval.status}</span>
-                        {approval.decidedBy ? ` via ${approval.decidedBy}` : ''}
+                      <div className="mt-2 space-y-1 text-xs text-amber-200/90">
+                        <div>
+                          Decision: <span className="font-semibold capitalize">{approval.status}</span>
+                          {approval.decidedBy ? ` via ${approval.decidedBy}` : ''}
+                          {approval.executionStatus ? ` · Execution: ${approval.executionStatus}` : ''}
+                        </div>
+                        {approval.executionResult && (
+                          <div className="text-emerald-300">{approval.executionResult}</div>
+                        )}
+                        {approval.executionError && (
+                          <div className="text-rose-300">{approval.executionError}</div>
+                        )}
                       </div>
                     )}
                   </div>

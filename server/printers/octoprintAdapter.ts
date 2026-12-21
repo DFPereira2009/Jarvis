@@ -93,6 +93,7 @@ export class OctoPrintAdapter implements PrinterAdapter {
       fanControl: false,
       motionControl: allowWrites,
       emergencyStop: false,
+      emergencyStopSemantics: 'unsupported',
     };
 
     this.capabilityDetails = {
@@ -433,6 +434,7 @@ export class OctoPrintAdapter implements PrinterAdapter {
       readOnlyPhase: this.readOnlyPhase,
       confirmed: options.confirmed,
       emergencyStop: options.emergencyStop,
+      capabilities: this.capabilities,
     });
     if (!auth.allowed) {
       this.pushLog('warn', `Blocked ${command.type}: ${auth.reason}`);
@@ -488,6 +490,7 @@ export class OctoPrintAdapter implements PrinterAdapter {
       return {
         ...auth,
         allowed: false,
+        code: 'UPSTREAM_ERROR',
         reason: res.error,
         upstreamError: res.error,
       };

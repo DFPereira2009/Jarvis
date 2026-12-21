@@ -8,6 +8,7 @@
  */
 
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -147,6 +148,7 @@ async function main() {
   const preferredPort = Number(process.env.JARVIS_DEV_PORT || 5173);
   const port = await findFreePort(preferredPort, '127.0.0.1');
   const devUrl = `http://127.0.0.1:${port}`;
+  const desktopToken = crypto.randomBytes(32).toString('base64url');
 
   console.log(`[Jarvis Desktop] Starting backend + Vite HMR server on ${devUrl}...`);
   const backendProc = spawn(process.execPath, [tsxCli, path.join(ROOT_DIR, 'server.ts')], {
@@ -154,6 +156,8 @@ async function main() {
     env: {
       ...process.env,
       PORT: String(port),
+      JARVIS_HOST: '127.0.0.1',
+      JARVIS_DESKTOP_BOOTSTRAP_TOKEN: desktopToken,
       NODE_ENV: 'development',
       JARVIS_DESKTOP_DEV: '1',
       DISABLE_HMR: 'false',
@@ -186,6 +190,7 @@ async function main() {
         ...process.env,
         JARVIS_DESKTOP_DEV: '1',
         JARVIS_DEV_URL: devUrl,
+        JARVIS_DESKTOP_BOOTSTRAP_TOKEN: desktopToken,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });

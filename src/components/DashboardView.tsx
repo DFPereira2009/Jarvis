@@ -13,13 +13,20 @@ import {
 } from 'lucide-react';
 import type { OpenJarvisState, SystemMetrics } from '../shared/types';
 import { formatDuration } from '../shared/core';
+import { apiFetch } from '../utils/apiClient';
 
 interface DashboardViewProps {
   state: OpenJarvisState;
   metrics: SystemMetrics | null;
   onRefresh: () => Promise<void>;
   onNavigate: (tab: 'agents' | 'devices' | 'ai' | 'automation') => void;
-  onDecideApproval: (id: string, decision: 'approved' | 'rejected') => Promise<void>;
+  onDecideApproval: (
+    id: string,
+    decision: 'approved' | 'rejected',
+    decidedBy?: 'desktop' | 'android',
+    expectedDigest?: string
+  ) => Promise<void>;
+  onCancelApproval?: (id: string) => Promise<void>;
 }
 
 export function DashboardView({
@@ -28,6 +35,7 @@ export function DashboardView({
   onRefresh,
   onNavigate,
   onDecideApproval,
+  onCancelApproval,
 }: DashboardViewProps) {
   const [clock, setClock] = useState(new Date());
   const [newTask, setNewTask] = useState('');
@@ -44,7 +52,7 @@ export function DashboardView({
   const addTask = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newTask.trim()) return;
-    await fetch('/api/tasks', {
+    await apiFetch('/api/tasks', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ title: newTask.trim(), priority: newTaskPriority }),
@@ -54,7 +62,7 @@ export function DashboardView({
   };
 
   const toggleTask = async (id: string, completed: boolean) => {
-    await fetch(`/api/tasks/${encodeURIComponent(id)}`, {
+    await apiFetch(`/api/tasks/${encodeURIComponent(id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ completed: !completed }),
@@ -63,14 +71,14 @@ export function DashboardView({
   };
 
   const deleteTask = async (id: string) => {
-    await fetch(`/api/tasks/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    await apiFetch(`/api/tasks/${encodeURIComponent(id)}`, { method: 'DELETE' });
     await onRefresh();
   };
 
   const addNote = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newNoteTitle.trim() || !newNoteBody.trim()) return;
-    await fetch('/api/notes', {
+    await apiFetch('/api/notes', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ title: newNoteTitle.trim(), content: newNoteBody.trim() }),
@@ -81,12 +89,12 @@ export function DashboardView({
   };
 
   const deleteNote = async (id: string) => {
-    await fetch(`/api/notes/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    await apiFetch(`/api/notes/${encodeURIComponent(id)}`, { method: 'DELETE' });
     await onRefresh();
   };
 
   const updateMedia = async (patch: Record<string, unknown>) => {
-    await fetch('/api/media', {
+    await apiFetch('/api/media', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
@@ -359,27 +367,52 @@ export function DashboardView({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-sm font-medium text-amber-100">{apr.title}</span>
                       <span className="font-mono text-xs text-amber-300">
-                        Level {apr.level} · {apr.source}
+                        {apr.riskLevel ?? `Level ${apr.level}`} · {apr.agentId ?? apr.source}
                       </span>
                     </div>
+                    <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-slate-400">
+                      <span>Target: {apr.target}</span>
+                      {apr.expiresAt && (
+                        <span>Expires: {new Date(apr.expiresAt).toLocaleTimeString()}</span>
+                      )}
+                    </div>
+                    {apr.impact && (
+                      <p className="mt-1 text-[11px] text-amber-200/90">Impact: {apr.impact}</p>
+                    )}
+                    <p className="mt-1 text-[11px] text-slate-400">
+                      Why: {apr.riskLevel ?? `Level ${apr.level}`} action requires explicit approval bound to this payload.
+                    </p>
                     <p className="mt-1.5 text-xs text-slate-300 whitespace-pre-wrap">
                       {apr.preview}
                     </p>
-                    <div className="mt-3 flex gap-2">
+                    <div className="mt-3 flex flex-wrap gap-2">
                       <button
                         type="button"
-                        onClick={() => void onDecideApproval(apr.id, 'approved')}
+                        onClick={() =>
+                          void onDecideApproval(apr.id, 'approved', 'desktop', apr.digest)
+                        }
                         className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
                       >
                         Approve
                       </button>
                       <button
                         type="button"
-                        onClick={() => void onDecideApproval(apr.id, 'rejected')}
+                        onClick={() =>
+                          void onDecideApproval(apr.id, 'rejected', 'desktop', apr.digest)
+                        }
                         className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:border-rose-500/50"
                       >
                         Reject
                       </button>
+                      {onCancelApproval && (
+                        <button
+                          type="button"
+                          onClick={() => void onCancelApproval(apr.id)}
+                          className="rounded-lg border border-slate-700/80 px-3 py-1.5 text-xs text-slate-300 hover:text-white"
+                        >
+                          Cancel
+                        </button>
+                      )}
                     </div>
                   </div>
                 ))}

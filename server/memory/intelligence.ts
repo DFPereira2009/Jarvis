@@ -6,6 +6,7 @@ import type {
   GraphMemoryKind,
   GraphNode,
   MemoryContradiction,
+  MemoryExtractionJobStatus,
   RelationshipType,
 } from '../../src/shared/types';
 import { deriveProjectKey } from './db';
@@ -31,6 +32,8 @@ const TEMPORARY_MARKERS = /\b(hoje|agora|temporariamente|neste momento|today|rig
 const PREFERENCE_MARKERS = /\b(prefiro|gosto de|prefer|always use|usa sempre|em português|in portuguese|quero respostas|keep answers)\b/i;
 const DECISION_MARKERS = /\b(decidimos|decidi|escolhemos|escolhi|we decided|i chose|architecture|arquitetura|vamos usar|usamos)\b/i;
 const PROCEDURE_MARKERS = /\b(como iniciar|how to|passos:|steps:|prerequisites|pré-requisitos|para configurar|troubleshooting|resolver o erro)\b/i;
+const GOAL_MARKERS = /\b(meu objetivo|minha meta|plano de|planeio|my goal|i plan to|roadmap|milestone|objetivo é)\b/i;
+const EVENT_MARKERS = /\b(aconteceu|atualiz[aá]mos|conclu[ií]|migr[aá]mos|deployed|upgraded|completed|released|lan[cç]ado)\b/i;
 const EXPLICIT_REMEMBER = /\b(lembra-te|lembrar|guarda isto|guardar mem[oó]ria|remember this|remember that|save this to memory|add this to the project)\b/i;
 const FORGET_MARKER = /\b(esquece|esquecer|apaga essa mem[oó]ria|forget this|forget about)\b/i;
 
@@ -119,14 +122,16 @@ export function extractAndStoreMemory(
   const isPref = PREFERENCE_MARKERS.test(raw);
   const isDecision = DECISION_MARKERS.test(raw);
   const isProcedure = PROCEDURE_MARKERS.test(raw);
+  const isGoal = GOAL_MARKERS.test(raw);
+  const isEvent = EVENT_MARKERS.test(raw);
 
   // Don't blindly store ordinary transient questions/chatter
-  if (!explicit && !isPref && !isDecision && !isProcedure) {
+  if (!explicit && !isPref && !isDecision && !isProcedure && !isGoal && !isEvent) {
     return {
       savedNodes: [],
       linkedEdges: 0,
       contradictions: [],
-      skippedReason: 'No persistent preference, decision, procedure, or explicit remember request detected.',
+      skippedReason: 'No persistent preference, decision, goal, event, procedure, or explicit remember request detected.',
     };
   }
 
@@ -139,18 +144,22 @@ export function extractAndStoreMemory(
         ? 'preference'
         : isProcedure
           ? 'procedural'
-          : isDecision && projectKey
+          : isGoal || (isDecision && projectKey)
             ? 'project'
-            : 'episodic');
+            : isEvent
+              ? 'episodic'
+              : 'semantic');
 
   const entityType: GraphEntityType =
     kind === 'preference'
       ? 'preference'
       : kind === 'procedural'
         ? 'procedure'
-        : kind === 'project'
-          ? 'fact'
-          : 'event';
+        : isGoal
+          ? 'task'
+          : kind === 'project'
+            ? 'fact'
+            : 'event';
 
   // Inferred items are never silently promoted to confirmed fact
   const status: EpistemicStatus = isTemp
@@ -159,7 +168,16 @@ export function extractAndStoreMemory(
       ? 'confirmed'
       : 'inferred';
 
-  const confidence = explicit ? 0.92 : isDecision ? 0.72 : 0.62;
+  const confidence = explicit ? 0.92 : isDecision ? 0.72 : isGoal ? 0.7 : isEvent ? 0.68 : 0.62;
+  const importance = isTemp
+    ? 0.35
+    : explicit
+      ? 0.9
+      : isPref || isDecision
+        ? 0.8
+        : isGoal || isProcedure
+          ? 0.74
+          : 0.62;
   const cleanTitle = raw
     .replace(/^(lembra-te de|lembra-te que|guarda isto:|remember this:|remember that|save this:)\s*/i, '')
     .slice(0, 68)
@@ -405,15 +423,22 @@ export function extractAndStoreMemory(
     status,
     privacy: projectKey ? 'project' : 'personal',
     confidence,
+    importance,
     sources: [input.sourceRef],
-    tags: [kind, ...(projectKey ? [projectKey] : []), ...(isPref ? ['preference'] : [])],
+    tags: [
+      kind,
+      ...(projectKey ? [projectKey] : []),
+      ...(isPref ? ['preference'] : []),
+      ...(isDecision ? ['decision'] : []),
+      ...(isGoal ? ['goal'] : []),
+    ],
     freshnessDays: isTemp ? 1 : null,
   });
   savedNodes.push(node);
 
-  // Connect to relevant anchor entity in the knowledge graph
+  // Connect to relevant anchor entity in the knowledge graph (aligned with deriveProjectKey)
   const anchorId =
-    projectKey === 'ender-3-v3-ke'
+    projectKey === '3d-printers' || projectKey === 'ender-3-v3-ke'
       ? 'node-project-printer'
       : projectKey === 'jarvis-android'
         ? 'node-project-android'
@@ -422,26 +447,49 @@ export function extractAndStoreMemory(
           : 'node-user';
 
   if (graph.getNode(anchorId)) {
-    const rel: RelationshipType = kind === 'preference' ? 'PREFERS' : kind === 'procedural' ? 'DESCRIBES' : 'BELONGS_TO';
+    const rel: RelationshipType =
+      kind === 'preference'
+        ? 'PREFERS'
+        : kind === 'procedural'
+          ? 'DESCRIBES'
+          : isDecision
+            ? 'DECIDED'
+            : isGoal
+              ? 'PART_OF'
+              : 'BELONGS_TO';
     if (graph.createEdge({ sourceId: node.id, targetId: anchorId, type: rel, confidence, sourceRef: input.sourceRef })) {
       linkedEdges += 1;
     }
   }
 
+  // Record explicit authorship for decisions and user-requested memories
+  if ((isDecision || explicit) && anchorId !== 'node-user' && graph.getNode('node-user')) {
+    if (graph.createEdge({ sourceId: node.id, targetId: 'node-user', type: 'CREATED_BY', confidence: 0.9, sourceRef: input.sourceRef })) {
+      linkedEdges += 1;
+    }
+  }
+
   // Link to known tech/device entities mentioned in text
-  const mentions: Array<{ regex: RegExp; nodeId: string }> = [
-    { regex: /\bollama\b/i, nodeId: 'node-ollama' },
-    { regex: /\brtx\s*3060\b/i, nodeId: 'node-gpu' },
-    { regex: /\bandroid\b/i, nodeId: 'node-project-android' },
-    { regex: /\bender|creality|orcaslicer\b/i, nodeId: 'node-project-printer' },
+  const mentions: Array<{ regex: RegExp; nodeId: string; rel: RelationshipType }> = [
+    { regex: /\bollama\b/i, nodeId: 'node-ollama', rel: 'DEPENDS_ON' },
+    { regex: /\brtx\s*3060\b/i, nodeId: 'node-gpu', rel: 'RELATED_TO' },
+    { regex: /\bandroid\b/i, nodeId: 'node-project-android', rel: 'PART_OF' },
+    { regex: /\bender|creality|orcaslicer|klipper|moonraker|octoprint\b/i, nodeId: 'node-project-printer', rel: 'PART_OF' },
   ];
   for (const m of mentions) {
     if (m.regex.test(raw) && graph.getNode(m.nodeId) && m.nodeId !== anchorId) {
-      if (graph.createEdge({ sourceId: node.id, targetId: m.nodeId, type: 'RELATED_TO', confidence: 0.78, sourceRef: input.sourceRef })) {
+      if (graph.createEdge({ sourceId: node.id, targetId: m.nodeId, type: m.rel, confidence: 0.78, sourceRef: input.sourceRef })) {
         linkedEdges += 1;
       }
     }
   }
+
+  graph.logAccessAudit({
+    actor: input.sourceRef,
+    action: 'memory_extract',
+    nodeId: node.id,
+    detail: `Extracted ${kind}/${status} memory "${node.name}" (importance=${importance.toFixed(2)}).`,
+  });
 
   return { savedNodes, linkedEdges, contradictions, skippedReason: null };
 }
@@ -483,6 +531,13 @@ export function resolveContradiction(
         sourceId: ctr.proposedNodeId,
         targetId: ctr.existingNodeId,
         type: 'SUPERSEDES',
+        confidence: 0.95,
+        sourceRef: `contradiction:${ctr.id}`,
+      });
+      graph.createEdge({
+        sourceId: ctr.existingNodeId,
+        targetId: ctr.proposedNodeId,
+        type: 'REPLACED_BY',
         confidence: 0.95,
         sourceRef: `contradiction:${ctr.id}`,
       });
@@ -637,7 +692,7 @@ export function runMemoryConsolidation(graph: KnowledgeGraphStore): Consolidatio
     const edges = graph.listEdgesForNode(node.id);
     if (edges.length === 0) {
       const anchor =
-        node.projectKey === 'ender-3-v3-ke'
+        node.projectKey === '3d-printers' || node.projectKey === 'ender-3-v3-ke'
           ? 'node-project-printer'
           : node.projectKey === 'jarvis-android'
             ? 'node-project-android'
@@ -668,4 +723,145 @@ export function runMemoryConsolidation(graph: KnowledgeGraphStore): Consolidatio
     outdatedFlagged,
     contradictionsFound,
   };
+}
+
+interface QueuedExtractionJob {
+  record: MemoryExtractionJobStatus;
+  input: {
+    text: string;
+    sourceRef: string;
+    explicitUserRequest?: boolean;
+    allowSensitive?: boolean;
+    projectKey?: string | null;
+    forceKind?: GraphMemoryKind;
+  };
+  controller: AbortController;
+}
+
+/**
+ * Bounded, cancellable async extraction queue so memory extraction never blocks
+ * agent responses and never spawns unbounded background work.
+ */
+export class MemoryExtractionQueue {
+  private readonly graph: KnowledgeGraphStore;
+  private readonly maxConcurrency: number;
+  private readonly maxHistory: number;
+  private readonly queue: QueuedExtractionJob[] = [];
+  private readonly jobs = new Map<string, QueuedExtractionJob>();
+  private runningCount = 0;
+  private shuttingDown = false;
+
+  constructor(graph: KnowledgeGraphStore, options: { maxConcurrency?: number; maxHistory?: number } = {}) {
+    this.graph = graph;
+    this.maxConcurrency = Math.max(1, Math.min(2, options.maxConcurrency ?? 1));
+    this.maxHistory = Math.max(10, Math.min(200, options.maxHistory ?? 50));
+  }
+
+  public enqueue(input: QueuedExtractionJob['input']): MemoryExtractionJobStatus {
+    const id = `mext-${crypto.randomUUID().slice(0, 10)}`;
+    const record: MemoryExtractionJobStatus = {
+      id,
+      sourceRef: input.sourceRef,
+      status: this.shuttingDown ? 'cancelled' : 'queued',
+      savedNodeIds: [],
+      contradictionIds: [],
+      linkedEdges: 0,
+      skippedReason: this.shuttingDown ? 'Extraction queue is shutting down.' : null,
+      error: null,
+      createdAt: new Date().toISOString(),
+      finishedAt: this.shuttingDown ? new Date().toISOString() : null,
+    };
+    const job: QueuedExtractionJob = { record, input, controller: new AbortController() };
+    this.jobs.set(id, job);
+    this.pruneHistory();
+    if (!this.shuttingDown) {
+      this.queue.push(job);
+      queueMicrotask(() => this.drain());
+    }
+    return { ...record };
+  }
+
+  public cancel(jobId: string): boolean {
+    const job = this.jobs.get(jobId);
+    if (!job) return false;
+    if (job.record.status === 'completed' || job.record.status === 'failed' || job.record.status === 'cancelled') {
+      return false;
+    }
+    job.controller.abort();
+    job.record.status = 'cancelled';
+    job.record.skippedReason = 'Cancelled before completion.';
+    job.record.finishedAt = new Date().toISOString();
+    const idx = this.queue.indexOf(job);
+    if (idx >= 0) this.queue.splice(idx, 1);
+    return true;
+  }
+
+  public getJob(jobId: string): MemoryExtractionJobStatus | null {
+    const job = this.jobs.get(jobId);
+    return job ? { ...job.record } : null;
+  }
+
+  public listJobs(limit = 20): MemoryExtractionJobStatus[] {
+    return [...this.jobs.values()]
+      .sort((a, b) => b.record.createdAt.localeCompare(a.record.createdAt))
+      .slice(0, Math.max(1, Math.min(100, limit)))
+      .map((j) => ({ ...j.record }));
+  }
+
+  public async waitForIdle(timeoutMs = 3000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while ((this.runningCount > 0 || this.queue.length > 0) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+
+  public shutdown(): void {
+    this.shuttingDown = true;
+    while (this.queue.length > 0) {
+      const job = this.queue.shift();
+      if (job) {
+        job.controller.abort();
+        job.record.status = 'cancelled';
+        job.record.skippedReason = 'Shutdown requested.';
+        job.record.finishedAt = new Date().toISOString();
+      }
+    }
+  }
+
+  private pruneHistory(): void {
+    if (this.jobs.size <= this.maxHistory) return;
+    const sorted = [...this.jobs.entries()].sort((a, b) =>
+      a[1].record.createdAt.localeCompare(b[1].record.createdAt)
+    );
+    for (const [id, job] of sorted) {
+      if (this.jobs.size <= this.maxHistory) break;
+      if (job.record.status === 'running' || job.record.status === 'queued') continue;
+      this.jobs.delete(id);
+    }
+  }
+
+  private drain(): void {
+    if (this.shuttingDown) return;
+    while (this.runningCount < this.maxConcurrency && this.queue.length > 0) {
+      const job = this.queue.shift()!;
+      if (job.controller.signal.aborted || job.record.status === 'cancelled') continue;
+      this.runningCount += 1;
+      job.record.status = 'running';
+      try {
+        const res = extractAndStoreMemory(this.graph, job.input);
+        job.record.status = 'completed';
+        job.record.savedNodeIds = res.savedNodes.map((n) => n.id);
+        job.record.contradictionIds = res.contradictions.map((c) => c.id);
+        job.record.linkedEdges = res.linkedEdges;
+        job.record.skippedReason = res.skippedReason;
+        job.record.finishedAt = new Date().toISOString();
+      } catch (err) {
+        job.record.status = 'failed';
+        job.record.error = err instanceof Error ? err.message : 'Memory extraction failed.';
+        job.record.finishedAt = new Date().toISOString();
+      } finally {
+        this.runningCount -= 1;
+      }
+    }
+  }
 }

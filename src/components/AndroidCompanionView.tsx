@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import type { OpenJarvisState, SystemMetrics } from '../shared/types';
 import { GlassSurface, SectionHeader } from './ui/GlassPrimitives';
+import { apiFetch } from '../utils/apiClient';
 
 interface AndroidCompanionViewProps {
   state: OpenJarvisState;
@@ -21,7 +22,8 @@ interface AndroidCompanionViewProps {
   onDecideApproval: (
     id: string,
     decision: 'approved' | 'rejected',
-    decidedBy: 'android'
+    decidedBy: 'android',
+    expectedDigest?: string
   ) => Promise<void>;
   onRefresh: () => Promise<void>;
 }
@@ -52,7 +54,7 @@ export function AndroidCompanionView({
   };
 
   const triggerRoutine = async (id: string) => {
-    await fetch(`/api/automations/${encodeURIComponent(id)}/run`, { method: 'POST' });
+    await apiFetch(`/api/automations/${encodeURIComponent(id)}/run`, { method: 'POST' });
     await onRefresh();
   };
 
@@ -125,15 +127,27 @@ export function AndroidCompanionView({
           ) : (
             pending.map((apr) => (
               <div key={apr.id} className="glass-surface-amber p-3.5 space-y-2.5">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-200">
-                  <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
-                  <span>{apr.title}</span>
+                <div className="flex items-center justify-between gap-1.5 text-xs font-semibold text-amber-200">
+                  <span className="flex items-center gap-1.5 truncate">
+                    <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">{apr.title}</span>
+                  </span>
+                  <span className="shrink-0 font-mono text-[10px] text-amber-300">
+                    {apr.riskLevel ?? `L${apr.level}`}
+                  </span>
                 </div>
+                <div className="text-[10px] text-amber-100/80">
+                  {apr.agentId ?? apr.source} · {apr.target}
+                  {apr.expiresAt ? ` · exp ${new Date(apr.expiresAt).toLocaleTimeString()}` : ''}
+                </div>
+                {apr.impact && (
+                  <p className="text-[11px] text-amber-200/90">Impact: {apr.impact}</p>
+                )}
                 <p className="text-[11px] text-slate-200 whitespace-pre-wrap">{apr.preview}</p>
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
-                    onClick={() => void onDecideApproval(apr.id, 'approved', 'android')}
+                    onClick={() => void onDecideApproval(apr.id, 'approved', 'android', apr.digest)}
                     className="flex items-center justify-center gap-1 rounded-xl bg-emerald-500 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400"
                   >
                     <Check className="h-3.5 w-3.5" />
@@ -141,7 +155,7 @@ export function AndroidCompanionView({
                   </button>
                   <button
                     type="button"
-                    onClick={() => void onDecideApproval(apr.id, 'rejected', 'android')}
+                    onClick={() => void onDecideApproval(apr.id, 'rejected', 'android', apr.digest)}
                     className="flex items-center justify-center gap-1 rounded-xl border border-sky-200/15 bg-slate-950/75 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-rose-400/50"
                   >
                     <X className="h-3.5 w-3.5" />

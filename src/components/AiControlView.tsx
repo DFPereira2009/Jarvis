@@ -2,6 +2,7 @@ import React, { useRef, useState } from 'react';
 import { Eye, HardDrive, RefreshCw, UploadCloud } from 'lucide-react';
 import type { ClientConfigSnapshot } from '../shared/configTypes';
 import type { OpenJarvisState } from '../shared/types';
+import { apiFetch } from '../utils/apiClient';
 
 interface AiControlViewProps {
   state: OpenJarvisState;
@@ -27,7 +28,7 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   const updateConfig = async (patch: Record<string, unknown>) => {
-    await fetch('/api/models/config', {
+    await apiFetch('/api/models/config', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
@@ -38,7 +39,7 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
   const probeOllama = async () => {
     setProbing(true);
     try {
-      const resp = await fetch('/api/models/ollama/probe', {
+      const resp = await apiFetch('/api/models/ollama/probe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: ollamaUrl }),
@@ -63,12 +64,12 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
   };
 
   const toggleLoad = async (id: string) => {
-    await fetch(`/api/models/${encodeURIComponent(id)}/toggle-load`, { method: 'POST' });
+    await apiFetch(`/api/models/${encodeURIComponent(id)}/toggle-load`, { method: 'POST' });
     await onRefresh();
   };
 
   const markInstalled = async (id: string) => {
-    await fetch(`/api/models/${encodeURIComponent(id)}/install`, { method: 'POST' });
+    await apiFetch(`/api/models/${encodeURIComponent(id)}/install`, { method: 'POST' });
     await onRefresh();
   };
 
@@ -83,7 +84,7 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
       try {
         const str = String(reader.result || '');
         const base64 = str.includes(',') ? str.split(',')[1] : str;
-        const resp = await fetch('/api/vision/analyze', {
+        const resp = await apiFetch('/api/vision/analyze', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({

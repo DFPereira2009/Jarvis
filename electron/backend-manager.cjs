@@ -3,6 +3,7 @@ const { spawn } = require('node:child_process');
 const http = require('node:http');
 const https = require('node:https');
 const net = require('node:net');
+const crypto = require('node:crypto');
 const path = require('node:path');
 const fs = require('node:fs');
 
@@ -178,6 +179,7 @@ class BackendManager extends EventEmitter {
     this.stopping = false;
     this.activePort = null;
     this.activeUrl = null;
+    this.desktopAuthToken = null;
     this.externalMode = false;
     this.status = 'idle';
     this.lastError = null;
@@ -262,6 +264,10 @@ class BackendManager extends EventEmitter {
         const parsed = new URL(this.options.devUrl);
         this.activeUrl = parsed.origin;
         this.activePort = Number(parsed.port || 3000);
+        this.desktopAuthToken =
+          typeof this.options.desktopAuthToken === 'string' && this.options.desktopAuthToken.trim()
+            ? this.options.desktopAuthToken.trim()
+            : null;
         this.setStatus('probing', `Connecting to development server at ${this.activeUrl}...`);
         const health = await this.waitForReady(
           this.activeUrl,
@@ -278,6 +284,7 @@ class BackendManager extends EventEmitter {
       const port = await findFreePort(this.options.preferredPort || 3000, '127.0.0.1');
       this.activePort = port;
       this.activeUrl = `http://127.0.0.1:${port}`;
+      this.desktopAuthToken = crypto.randomBytes(32).toString('base64url');
 
       let command;
       let args;
@@ -288,6 +295,7 @@ class BackendManager extends EventEmitter {
         JARVIS_DATA_DIR: dataDir,
         OPENJARVIS_DATA_DIR: dataDir,
         JARVIS_INSTALL_MODE: this.options.installMode || 'installed',
+        JARVIS_DESKTOP_BOOTSTRAP_TOKEN: this.desktopAuthToken,
       };
       if (this.options.portableFallback) {
         env.JARVIS_PORTABLE_FALLBACK = '1';
@@ -389,6 +397,7 @@ class BackendManager extends EventEmitter {
     const child = this.process;
     this.process = null;
     this.externalMode = false;
+    this.desktopAuthToken = null;
 
     if (!child || child.exitCode !== null) {
       this.setStatus('stopped', 'Backend stopped.');

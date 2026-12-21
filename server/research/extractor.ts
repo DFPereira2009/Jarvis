@@ -1,15 +1,33 @@
 import crypto from 'node:crypto';
+import http from 'node:http';
+import https from 'node:https';
+import net, { type LookupFunction } from 'node:net';
 import type { ResearchSourceRecord, SearchProviderId } from '../../src/shared/types';
 import {
   classifySourceQuality,
   detectPromptInjection,
+  resolveAndValidatePublicHost,
   validatePublicHttpUrl,
-  verifyHostnameResolvesPublic,
+  type ResolvedPublicAddress,
   type UrlValidationOptions,
 } from './security';
 
 const MAX_RESPONSE_BYTES = 1_500_000;
 const MAX_REDIRECTS = 3;
+
+const ALLOWED_CONTENT_TYPES = [
+  'text/html',
+  'application/xhtml+xml',
+  'text/plain',
+  'application/json',
+  'application/pdf',
+];
+
+function isAllowedContentType(rawHeader: string): boolean {
+  const mime = rawHeader.split(';')[0]?.trim().toLowerCase() ?? '';
+  if (!mime) return false;
+  return ALLOWED_CONTENT_TYPES.includes(mime);
+}
 
 function decodeHtmlEntities(input: string): string {
   return input
@@ -78,37 +96,174 @@ function extractJsonLdMetadata(html: string): {
   return result;
 }
 
-async function readResponseBodyCapped(resp: Response, maxBytes: number): Promise<string> {
-  if (!resp.body) {
-    return (await resp.text()).slice(0, maxBytes);
-  }
-  const reader = resp.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (total < maxBytes) {
-      const { value, done } = await reader.read();
-      if (done || !value) break;
-      const remaining = maxBytes - total;
-      if (value.byteLength > remaining) {
-        chunks.push(value.subarray(0, remaining));
-        total += remaining;
-        await reader.cancel().catch(() => {});
-        break;
-      }
-      chunks.push(value);
-      total += value.byteLength;
+interface PinnedHttpResponse {
+  statusCode: number;
+  headers: http.IncomingHttpHeaders;
+  body: string;
+}
+
+/**
+ * Performs an HTTP(S) GET pinned to previously validated DNS address(es) via a custom
+ * socket `lookup` function, preserving the Host header and TLS SNI while eliminating
+ * DNS-rebinding TOCTOU windows between validation and connection.
+ */
+export function fetchWithPinnedLookup(
+  url: URL,
+  addresses: ResolvedPublicAddress[],
+  timeoutMs: number,
+  maxBytes = MAX_RESPONSE_BYTES,
+  signal?: AbortSignal
+): Promise<PinnedHttpResponse> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('Research fetch cancelled.'));
+      return;
     }
-  } finally {
-    reader.releaseLock();
-  }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder('utf-8', { fatal: false }).decode(merged);
+    const isHttps = url.protocol === 'https:';
+    const pinned = addresses[0];
+    if (!pinned) {
+      reject(new Error('No validated IP address available for request.'));
+      return;
+    }
+
+    const customLookup: LookupFunction = (_hostname, options, callback) => {
+      if (typeof options === 'object' && options?.all) {
+        callback(
+          null,
+          addresses.map((a) => ({ address: a.address, family: a.family }))
+        );
+        return;
+      }
+      callback(null, pinned.address, pinned.family);
+    };
+
+    const transport = isHttps ? https : http;
+    const cleanHost = url.hostname.replace(/^\[|\]$/g, '');
+    const reqOptions: https.RequestOptions = {
+      protocol: url.protocol,
+      hostname: cleanHost,
+      port: url.port ? Number(url.port) : isHttps ? 443 : 80,
+      path: `${url.pathname}${url.search}`,
+      method: 'GET',
+      timeout: timeoutMs,
+      lookup: customLookup,
+      headers: {
+        Host: url.host,
+        'User-Agent': 'JarvisResearchBot/1.0 (+local-first personal assistant)',
+        Accept: 'text/html,application/xhtml+xml,text/plain,application/json;q=0.9',
+      },
+      ...(isHttps && !net.isIP(cleanHost) ? { servername: cleanHost } : {}),
+    };
+
+    let settled = false;
+    let onAbort: (() => void) | null = null;
+    const cleanupAbort = () => {
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+        onAbort = null;
+      }
+    };
+    const finishErr = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanupAbort();
+      reject(err);
+    };
+
+    const req = transport.request(reqOptions, (res) => {
+      const statusCode = res.statusCode ?? 0;
+
+      // Redirects do not need body reading
+      if (statusCode >= 300 && statusCode < 400) {
+        res.resume();
+        if (!settled) {
+          settled = true;
+          cleanupAbort();
+          resolve({ statusCode, headers: res.headers, body: '' });
+        }
+        return;
+      }
+
+      const contentType = String(res.headers['content-type'] ?? '').toLowerCase();
+      // Skip reading body for PDFs or disallowed content types
+      if (
+        statusCode >= 200 &&
+        statusCode < 300 &&
+        (contentType.includes('application/pdf') || !isAllowedContentType(contentType))
+      ) {
+        res.destroy();
+        if (!settled) {
+          settled = true;
+          resolve({ statusCode, headers: res.headers, body: '' });
+        }
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      let total = 0;
+
+      res.on('data', (chunk: Buffer) => {
+        if (settled) return;
+        const remaining = maxBytes - total;
+        if (remaining <= 0) {
+          res.destroy();
+          settled = true;
+          resolve({
+            statusCode,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+          return;
+        }
+        if (chunk.byteLength > remaining) {
+          chunks.push(chunk.subarray(0, remaining));
+          total += remaining;
+          res.destroy();
+          settled = true;
+          resolve({
+            statusCode,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
+          return;
+        }
+        chunks.push(chunk);
+        total += chunk.byteLength;
+      });
+
+      res.on('end', () => {
+        if (settled) return;
+        settled = true;
+        cleanupAbort();
+        resolve({
+          statusCode,
+          headers: res.headers,
+          body: Buffer.concat(chunks).toString('utf8'),
+        });
+      });
+
+      res.on('error', (err) => {
+        finishErr(err instanceof Error ? err : new Error('Response stream error.'));
+      });
+    });
+
+    if (signal) {
+      onAbort = () => {
+        req.destroy(new Error('Research fetch cancelled.'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    req.on('timeout', () => {
+      req.destroy(new Error('Request timed out.'));
+    });
+
+    req.on('error', (err) => {
+      finishErr(err instanceof Error ? err : new Error('Network request failed.'));
+    });
+
+    req.end();
+  });
 }
 
 export function extractStructuredContent(html: string, url: string): {
@@ -219,7 +374,14 @@ export function extractStructuredContent(html: string, url: string): {
 export async function safeFetchPublicSource(
   rawUrl: string,
   provider: SearchProviderId | 'direct-fetch',
-  options: UrlValidationOptions & { timeoutMs?: number } = {}
+  options: UrlValidationOptions & {
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    dnsResolver?: (
+      url: URL,
+      opts: UrlValidationOptions
+    ) => Promise<{ ok: true; addresses: ResolvedPublicAddress[] } | { ok: false; error: string }>;
+  } = {}
 ): Promise<ResearchSourceRecord> {
   const retrievedAt = new Date().toISOString();
   const initialCheck = validatePublicHttpUrl(rawUrl, options);
@@ -247,6 +409,7 @@ export async function safeFetchPublicSource(
 
   let currentUrl = initialCheck.url;
   const timeoutMs = options.timeoutMs ?? 6500;
+  const resolver = options.dnsResolver ?? resolveAndValidatePublicHost;
   let lastError: string | null = null;
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
@@ -255,41 +418,56 @@ export async function safeFetchPublicSource(
       lastError = hopCheck.error;
       break;
     }
-    const dnsCheck = await verifyHostnameResolvesPublic(hopCheck.url, options);
+    const dnsCheck = await resolver(hopCheck.url, options);
     if (!dnsCheck.ok) {
       lastError = dnsCheck.error;
       break;
     }
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      const resp = await fetch(currentUrl.toString(), {
-        method: 'GET',
-        redirect: 'manual',
-        signal: controller.signal,
-        headers: {
-          'User-Agent': 'JarvisResearchBot/1.0 (+local-first personal assistant)',
-          Accept: 'text/html,text/plain,application/json;q=0.9,*/*;q=0.5',
-        },
-      });
+    if (options.signal?.aborted) {
+      lastError = 'Research fetch cancelled.';
+      break;
+    }
 
-      if (resp.status >= 300 && resp.status < 400) {
-        const location = resp.headers.get('location');
+    try {
+      const resp = await fetchWithPinnedLookup(
+        hopCheck.url,
+        dnsCheck.addresses,
+        timeoutMs,
+        MAX_RESPONSE_BYTES,
+        options.signal
+      );
+
+      if (resp.statusCode >= 300 && resp.statusCode < 400) {
+        const locationHeader = resp.headers.location;
+        const location = Array.isArray(locationHeader) ? locationHeader[0] : locationHeader;
         if (!location) {
-          lastError = `HTTP ${resp.status} redirect without location header.`;
+          lastError = `HTTP ${resp.statusCode} redirect without location header.`;
+          break;
+        }
+        if (hop === MAX_REDIRECTS) {
+          lastError = 'Exceeded maximum allowed redirects.';
           break;
         }
         currentUrl = new URL(location, currentUrl);
         continue;
       }
 
-      if (!resp.ok) {
-        lastError = `Source returned HTTP ${resp.status}.`;
+      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        lastError = `Source returned HTTP ${resp.statusCode}.`;
         break;
       }
 
-      const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+      const contentTypeHeader = resp.headers['content-type'];
+      const contentType = String(Array.isArray(contentTypeHeader) ? contentTypeHeader[0] : contentTypeHeader ?? '').toLowerCase();
+      const lastModifiedHeader = resp.headers['last-modified'];
+      const lastModified = typeof lastModifiedHeader === 'string' ? lastModifiedHeader : null;
+
+      if (!isAllowedContentType(contentType)) {
+        lastError = `Blocked unsupported content-type: ${contentType.split(';')[0] || 'missing'}.`;
+        break;
+      }
+
       if (contentType.includes('application/pdf')) {
         const quality = classifySourceQuality(currentUrl.toString());
         return {
@@ -299,7 +477,7 @@ export async function safeFetchPublicSource(
           domain: quality.domain,
           publisher: quality.publisher,
           publishedAt: null,
-          updatedAt: resp.headers.get('last-modified'),
+          updatedAt: lastModified,
           retrievedAt,
           provider,
           qualityTier: quality.tier,
@@ -313,7 +491,7 @@ export async function safeFetchPublicSource(
         };
       }
 
-      const rawText = await readResponseBodyCapped(resp, MAX_RESPONSE_BYTES);
+      const rawText = resp.body;
       const quality = classifySourceQuality(currentUrl.toString());
 
       if (contentType.includes('application/json') || contentType.includes('text/plain')) {
@@ -325,7 +503,7 @@ export async function safeFetchPublicSource(
           domain: quality.domain,
           publisher: quality.publisher,
           publishedAt: null,
-          updatedAt: resp.headers.get('last-modified'),
+          updatedAt: lastModified,
           retrievedAt,
           provider,
           qualityTier: quality.tier,
@@ -347,7 +525,7 @@ export async function safeFetchPublicSource(
         domain: quality.domain,
         publisher: quality.publisher,
         publishedAt: extracted.publishedAt,
-        updatedAt: extracted.updatedAt ?? resp.headers.get('last-modified'),
+        updatedAt: extracted.updatedAt ?? lastModified,
         retrievedAt,
         provider,
         qualityTier: quality.tier,
@@ -362,8 +540,6 @@ export async function safeFetchPublicSource(
     } catch (err) {
       lastError = err instanceof Error ? err.message : 'Network request failed.';
       break;
-    } finally {
-      clearTimeout(timer);
     }
   }
 

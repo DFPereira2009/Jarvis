@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Eye,
+  EyeOff,
   Printer,
   QrCode,
   Send,
@@ -7,6 +9,7 @@ import {
   Trash2,
   Wifi,
 } from 'lucide-react';
+import { apiFetch } from '../utils/apiClient';
 import type {
   NetworkMode,
   OpenJarvisState,
@@ -35,24 +38,42 @@ export function DevicesView({
   const [networkMode, setNetworkMode] = useState<NetworkMode>('local-wifi');
   const [hostHint, setHostHint] = useState('127.0.0.1:3000');
   const [lanInterfaces, setLanInterfaces] = useState<string[]>([]);
+  const [effectiveBindHost, setEffectiveBindHost] = useState<string>('127.0.0.1');
+  const [effectivePort, setEffectivePort] = useState<number>(3000);
+  const [bindScope, setBindScope] = useState<'loopback' | 'lan'>('loopback');
+  const [bindWarning, setBindWarning] = useState<string | null>(null);
   const [session, setSession] = useState<PairingSession | null>(null);
-  const [manualCode, setManualCode] = useState('');
-  const [deviceName, setDeviceName] = useState('Mobile Companion');
+  const [revealCode, setRevealCode] = useState(false);
   const [pairNotice, setPairNotice] = useState<string | null>(null);
 
   const [pushTitle, setPushTitle] = useState('Jarvis Reminder');
   const [pushBody, setPushBody] = useState('');
 
   useEffect(() => {
-    fetch('/api/system/lan')
+    apiFetch('/api/system/lan')
       .then((r) => (r.ok ? r.json() : null))
-      .then((data: { primaryHostHint?: string; interfaces?: Array<{ address: string }> } | null) => {
-        if (!data) return;
-        if (data.primaryHostHint) setHostHint(data.primaryHostHint);
-        if (Array.isArray(data.interfaces)) {
-          setLanInterfaces(data.interfaces.map((i) => i.address));
+      .then(
+        (
+          data: {
+            primaryHostHint?: string;
+            interfaces?: Array<{ address: string }>;
+            effectiveBindHost?: string;
+            effectivePort?: number;
+            bindScope?: 'loopback' | 'lan';
+            bindWarning?: string | null;
+          } | null
+        ) => {
+          if (!data) return;
+          if (data.primaryHostHint) setHostHint(data.primaryHostHint);
+          if (Array.isArray(data.interfaces)) {
+            setLanInterfaces(data.interfaces.map((i) => i.address));
+          }
+          if (data.effectiveBindHost) setEffectiveBindHost(data.effectiveBindHost);
+          if (typeof data.effectivePort === 'number') setEffectivePort(data.effectivePort);
+          if (data.bindScope) setBindScope(data.bindScope);
+          setBindWarning(data.bindWarning ?? null);
         }
-      })
+      )
       .catch(() => {
         // Ignore non-fatal LAN interface hint lookup failure
       });
@@ -60,7 +81,8 @@ export function DevicesView({
 
   const generatePairingQr = async () => {
     setPairNotice(null);
-    const resp = await fetch('/api/devices/pair/init', {
+    setRevealCode(false);
+    const resp = await apiFetch('/api/devices/pair/init', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ networkMode, hostHint }),
@@ -68,33 +90,10 @@ export function DevicesView({
     if (resp.ok) {
       const data = (await resp.json()) as PairingSession;
       setSession(data);
-      setManualCode(data.code);
+    } else {
+      const err = (await resp.json().catch(() => ({}))) as { error?: string };
+      setPairNotice(err.error || 'Could not generate pairing QR session.');
     }
-  };
-
-  const completePairing = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setPairNotice(null);
-    const resp = await fetch('/api/devices/pair/complete', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        code: manualCode.trim(),
-        token: session?.token,
-        name: deviceName.trim() || 'Mobile Companion',
-        ipAddress: 'LAN Device',
-        networkMode,
-      }),
-    });
-    const data = (await resp.json()) as { error?: string };
-    if (!resp.ok) {
-      setPairNotice(data.error || 'Pairing failed.');
-      return;
-    }
-    setPairNotice('Companion device authenticated and paired directly via local protocol.');
-    setSession(null);
-    setManualCode('');
-    await onRefresh();
   };
 
   const togglePermission = async (
@@ -102,7 +101,7 @@ export function DevicesView({
     key: keyof OpenJarvisState['devices'][number]['permissions'],
     value: boolean
   ) => {
-    await fetch(`/api/devices/${encodeURIComponent(deviceId)}`, {
+    await apiFetch(`/api/devices/${encodeURIComponent(deviceId)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ permissions: { [key]: value } }),
@@ -111,7 +110,7 @@ export function DevicesView({
   };
 
   const toggleConnection = async (deviceId: string, nextStatus: 'connected' | 'disconnected') => {
-    await fetch(`/api/devices/${encodeURIComponent(deviceId)}`, {
+    await apiFetch(`/api/devices/${encodeURIComponent(deviceId)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ status: nextStatus }),
@@ -120,13 +119,13 @@ export function DevicesView({
   };
 
   const revokeDevice = async (deviceId: string) => {
-    await fetch(`/api/devices/${encodeURIComponent(deviceId)}`, { method: 'DELETE' });
+    await apiFetch(`/api/devices/${encodeURIComponent(deviceId)}`, { method: 'DELETE' });
     await onRefresh();
   };
 
   const togglePrinterEnable = async (printer: PrinterRuntimeSnapshot) => {
     const enabled = printer.profile.enabled === false;
-    await fetch(`/api/printers/${encodeURIComponent(printer.profile.id)}`, {
+    await apiFetch(`/api/printers/${encodeURIComponent(printer.profile.id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ enabled }),
@@ -138,7 +137,7 @@ export function DevicesView({
     const isActive =
       printer.telemetry.connectionState === 'connected' ||
       printer.telemetry.connectionState === 'connecting';
-    await fetch(
+    await apiFetch(
       `/api/printers/${encodeURIComponent(printer.profile.id)}/${isActive ? 'disconnect' : 'connect'}`,
       { method: 'POST' }
     );
@@ -146,14 +145,14 @@ export function DevicesView({
   };
 
   const removePrinter = async (id: string) => {
-    await fetch(`/api/printers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    await apiFetch(`/api/printers/${encodeURIComponent(id)}`, { method: 'DELETE' });
     await onRefresh();
   };
 
   const sendPushNotification = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!pushBody.trim()) return;
-    await fetch('/api/devices/push', {
+    await apiFetch('/api/devices/push', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -223,11 +222,13 @@ export function DevicesView({
           ))}
         </div>
 
-        {lanInterfaces.length > 0 && (
-          <div className="font-mono text-[11px] text-slate-400">
-            Host LAN IPs: {lanInterfaces.join(', ')}
-          </div>
-        )}
+        <div className="font-mono text-[11px] text-slate-400">
+          Bind: <span className={bindScope === 'lan' ? 'text-amber-300' : 'text-emerald-300'}>
+            {effectiveBindHost}:{effectivePort}
+          </span>
+          {bindScope === 'loopback' ? ' (local only)' : ' (LAN enabled)'}
+          {lanInterfaces.length > 0 ? ` · Host LAN IPs: ${lanInterfaces.join(', ')}` : ''}
+        </div>
       </div>
 
       {/* Unified Device Inventory */}
@@ -444,6 +445,18 @@ export function DevicesView({
             Generate Pairing QR
           </button>
 
+          {bindScope === 'loopback' && (
+            <div className="rounded-lg border border-amber-500/30 bg-amber-950/25 px-3 py-2 text-xs text-amber-200">
+              Jarvis is bound to <span className="font-mono">{effectiveBindHost}:{effectivePort}</span> (loopback only). Remote phones cannot connect until you explicitly enable LAN Companion binding in Settings and restart.
+            </div>
+          )}
+
+          {bindWarning && (
+            <div className="rounded-lg border border-amber-500/30 bg-amber-950/25 px-3 py-2 text-xs text-amber-200">
+              {bindWarning}
+            </div>
+          )}
+
           {pairNotice && (
             <p className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-cyan-200">
               {pairNotice}
@@ -458,44 +471,51 @@ export function DevicesView({
                 className="h-40 w-40 rounded-lg border border-slate-700 bg-slate-100 p-1"
               />
               <div className="space-y-2 text-xs text-slate-300">
-                <div>
-                  One-time pairing code:{' '}
-                  <span className="font-mono text-lg font-semibold text-cyan-300 tabular-nums">
-                    {session.code}
+                <div className="flex items-center gap-2">
+                  <span>One-time pairing code:</span>
+                  <span className="font-mono text-base font-semibold text-cyan-300 tabular-nums tracking-widest">
+                    {revealCode ? session.code : '••••••'}
                   </span>
+                  <button
+                    type="button"
+                    onClick={() => setRevealCode((v) => !v)}
+                    aria-label={revealCode ? 'Hide pairing code' : 'Reveal pairing code'}
+                    className="rounded border border-slate-700 p-1 text-slate-300 hover:border-cyan-400/50 hover:text-white"
+                  >
+                    {revealCode ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  </button>
                 </div>
                 <div className="text-slate-400">
                   Endpoint:{' '}
-                  <span className="font-mono text-slate-200">ws://{session.hostHint}/ws</span>
+                  <span className="font-mono text-slate-200">
+                    {typeof window !== 'undefined' && window.location.protocol === 'https:' ? 'wss://' : 'ws://'}
+                    {session.hostHint}/ws
+                  </span>
                 </div>
+                {typeof window !== 'undefined' && window.location.protocol !== 'https:' && (
+                  <div className="text-[11px] text-amber-300">
+                    Local HTTP/WS is unencrypted; use only on trusted networks or VPN (WireGuard/Tailscale).
+                  </div>
+                )}
                 <div className="text-slate-400">
-                  Expires at{' '}
+                  Single-use · Expires at{' '}
                   <span className="font-mono tabular-nums">
                     {new Date(session.expiresAt).toLocaleTimeString()}
                   </span>
                 </div>
-                <form
-                  onSubmit={completePairing}
-                  className="mt-2 space-y-2 border-t border-slate-800 pt-2.5"
+                <p className="text-[11px] text-slate-500">
+                  Scan this QR code or enter the revealed code on the companion device sign-in screen. Repeated invalid attempts trigger lockout.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSession(null);
+                    setRevealCode(false);
+                  }}
+                  className="rounded-lg border border-slate-700 px-3 py-1 text-[11px] text-slate-300 hover:text-white"
                 >
-                  <label className="block text-[11px] text-slate-400">
-                    Device Label
-                    <input
-                      type="text"
-                      value={deviceName}
-                      onChange={(e) => setDeviceName(e.target.value)}
-                      placeholder="Device label"
-                      aria-label="Companion device name"
-                      className="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100"
-                    />
-                  </label>
-                  <button
-                    type="submit"
-                    className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
-                  >
-                    Confirm Pair with Code {manualCode}
-                  </button>
-                </form>
+                  Dismiss Session
+                </button>
               </div>
             </div>
           )}

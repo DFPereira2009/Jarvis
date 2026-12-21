@@ -38,6 +38,7 @@ import type {
 } from '../shared/types';
 import { PrinterTempChart } from './PrinterTempChart';
 import { GlassSurface, ProgressRail, SectionHeader } from './ui/GlassPrimitives';
+import { apiFetch } from '../utils/apiClient';
 
 interface PrintersViewProps {
   printers: PrinterRuntimeSnapshot[];
@@ -204,7 +205,7 @@ export function PrintersView({
 
   const refreshPrinters = async () => {
     try {
-      const resp = await fetch('/api/printers');
+      const resp = await apiFetch('/api/printers');
       if (resp.ok) {
         const data = (await resp.json()) as { printers: PrinterRuntimeSnapshot[] };
         onPrintersChange(data.printers);
@@ -233,7 +234,7 @@ export function PrintersView({
     setTestingConn(true);
     setTestResult(null);
     try {
-      const resp = await fetch('/api/printers/test', {
+      const resp = await apiFetch('/api/printers/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -279,7 +280,7 @@ export function PrintersView({
     setScanning(true);
     setFeedback(null);
     try {
-      const resp = await fetch('/api/printers/discover', {
+      const resp = await apiFetch('/api/printers/discover', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ authorized: explicitAuthorized || lanAuthorized }),
@@ -337,7 +338,7 @@ export function PrintersView({
     setBusyId('add');
     setFeedback(null);
     try {
-      const resp = await fetch('/api/printers', {
+      const resp = await apiFetch('/api/printers', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -394,7 +395,7 @@ export function PrintersView({
     if (!active) return;
     setBusyId(`edit:${active.profile.id}`);
     try {
-      const resp = await fetch(`/api/printers/${encodeURIComponent(active.profile.id)}`, {
+      const resp = await apiFetch(`/api/printers/${encodeURIComponent(active.profile.id)}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -432,7 +433,7 @@ export function PrintersView({
     setBusyId(id);
     setFeedback(null);
     try {
-      const resp = await fetch(
+      const resp = await apiFetch(
         `/api/printers/${encodeURIComponent(id)}/${isActive ? 'disconnect' : 'connect'}`,
         { method: 'POST' }
       );
@@ -458,7 +459,7 @@ export function PrintersView({
     setFeedback(null);
     try {
       const nextEnabled = !snapshot.profile.cameraEnabled;
-      const resp = await fetch(`/api/printers/${encodeURIComponent(id)}`, {
+      const resp = await apiFetch(`/api/printers/${encodeURIComponent(id)}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -488,7 +489,7 @@ export function PrintersView({
     setBusyId(`del:${id}`);
     setFeedback(null);
     try {
-      const resp = await fetch(`/api/printers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      const resp = await apiFetch(`/api/printers/${encodeURIComponent(id)}`, { method: 'DELETE' });
       const data = (await resp.json()) as { printers?: PrinterRuntimeSnapshot[]; error?: string };
       if (!resp.ok) throw new Error(data.error || 'Failed to remove printer.');
       if (data.printers) onPrintersChange(data.printers);
@@ -506,7 +507,7 @@ export function PrintersView({
   const handleFetchFiles = async (id: string) => {
     setLoadingFiles(true);
     try {
-      const resp = await fetch(`/api/printers/${encodeURIComponent(id)}/files`);
+      const resp = await apiFetch(`/api/printers/${encodeURIComponent(id)}/files`);
       if (resp.ok) {
         const data = (await resp.json()) as { files?: PrinterFileEntry[] };
         setFiles(data.files ?? []);
@@ -517,11 +518,33 @@ export function PrintersView({
   };
 
   const handleFetchLogs = async (id: string) => {
-    const resp = await fetch(`/api/printers/${encodeURIComponent(id)}/logs`);
+    const resp = await apiFetch(`/api/printers/${encodeURIComponent(id)}/logs`);
     if (resp.ok) {
       const data = (await resp.json()) as { logs?: PrinterDeviceLogEntry[] };
       setLogs(data.logs ?? []);
       setShowLogs(true);
+    }
+  };
+
+  const executeEmergencyStop = async (printerId: string) => {
+    setBusyId(`estop:${printerId}`);
+    try {
+      const resp = await apiFetch(`/api/printers/${encodeURIComponent(printerId)}/command`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: { type: 'emergency_stop' }, confirmed: true }),
+      });
+      const data = (await resp.json()) as { allowed?: boolean; reason?: string; error?: string };
+      setFeedback({
+        text:
+          data.reason ||
+          data.error ||
+          (resp.ok ? 'Hardware E-Stop command dispatched.' : 'Hardware E-Stop blocked.'),
+        tone: resp.ok && data.allowed ? 'ok' : 'rose',
+      });
+      await refreshPrinters();
+    } finally {
+      setBusyId(null);
     }
   };
 
@@ -530,7 +553,7 @@ export function PrintersView({
     const id = active.profile.id;
     setBusyId(`cmd:${id}`);
     try {
-      const resp = await fetch(`/api/printers/${encodeURIComponent(id)}/command`, {
+      const resp = await apiFetch(`/api/printers/${encodeURIComponent(id)}/command`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ command: pendingCmd.command, confirmed: true }),
@@ -1243,20 +1266,26 @@ export function PrintersView({
                         {capabilities.emergencyStop && (
                           <button
                             type="button"
-                            onClick={() =>
-                              setPendingCmd({
-                                label: `Trigger EMERGENCY STOP on ${profile.name}`,
-                                command: { type: 'emergency_stop' },
-                              })
-                            }
-                            className="ml-auto flex items-center gap-1.5 rounded-xl border border-rose-500/50 bg-rose-600/25 px-3 py-1.5 text-xs font-semibold text-rose-100"
+                            disabled={busyId === `estop:${profile.id}`}
+                            onClick={() => void executeEmergencyStop(profile.id)}
+                            title="Dispatches firmware E-Stop immediately even during software Emergency Stop lock. Does not guarantee physical safety."
+                            className="ml-auto flex items-center gap-1.5 rounded-xl border border-rose-500/50 bg-rose-600/25 px-3 py-1.5 text-xs font-semibold text-rose-100 hover:bg-rose-600/40 disabled:opacity-50"
                           >
                             <OctagonAlert className="h-3.5 w-3.5" />
-                            E-Stop
+                            {busyId === `estop:${profile.id}` ? 'Sending E-Stop…' : 'Hardware E-Stop'}
                           </button>
                         )}
                       </div>
                     )}
+
+                    <p className="font-mono text-[11px] text-slate-400">
+                      E-Stop semantics:{' '}
+                      {capabilities.emergencyStopSemantics === 'hardware-estop-endpoint'
+                        ? 'Firmware emergency-stop endpoint supported (available even during software lock; software cannot guarantee physical safety).'
+                        : capabilities.emergencyStopSemantics === 'unsupported'
+                          ? 'Unsupported by this protocol adapter.'
+                          : 'Read-only integration phase (no control commands emitted).'}
+                    </p>
 
                     {pendingCmd && (
                       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-400/40 bg-amber-950/35 px-4 py-2.5 text-xs text-amber-100">

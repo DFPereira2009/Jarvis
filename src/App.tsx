@@ -7,6 +7,7 @@ import {
   Gauge,
   Globe,
   LayoutDashboard,
+  LogOut,
   Mic,
   MicOff,
   OctagonAlert,
@@ -18,6 +19,8 @@ import {
 import { useOpenJarvis } from './hooks/useOpenJarvis';
 import { useVoiceEngine } from './hooks/useVoiceEngine';
 import { useDesktopBridge } from './hooks/useDesktopBridge';
+import { apiFetch } from './utils/apiClient';
+import { AuthGate } from './components/AuthGate';
 import { JarvisHud } from './components/JarvisHud';
 import { DashboardView } from './components/DashboardView';
 import { AgentsView } from './components/AgentsView';
@@ -54,6 +57,13 @@ const NAV_ITEMS: Array<{
 
 export default function App() {
   const {
+    authStatus,
+    authLoading,
+    authNotice,
+    setupOwner,
+    login,
+    completeDevicePair,
+    logout,
     state,
     configSnapshot,
     setConfigSnapshot,
@@ -68,6 +78,17 @@ export default function App() {
     sending,
     sendCommand,
     decideApproval,
+    cancelApproval,
+    cancelAutomation,
+    runOrchestration,
+    cancelOrchestration,
+    resumeOrchestration,
+    resolveUncertainStep,
+    refreshToolCatalog,
+    createMcpServer,
+    discoverMcpServer,
+    toggleMcpServer,
+    revokeMcpServer,
     toggleEmergencyStop,
     refreshState,
   } = useOpenJarvis();
@@ -115,7 +136,8 @@ export default function App() {
       text: string,
       opts?: {
         agentId?: string;
-        consentGranted?: boolean;
+        consentToken?: string;
+        consentDenied?: boolean;
         imageBase64?: string;
         imageMimeType?: string;
         attachmentName?: string;
@@ -130,12 +152,13 @@ export default function App() {
       ) {
         voice.speak(res.message.text);
       }
+      return res;
     },
     [sendCommand, state?.voiceSettings.spokenConfirmations, voice]
   );
 
   const handleToggleMode = async (mode: 'standard' | 'compact' | 'fullscreen') => {
-    await fetch('/api/settings/appearance', {
+    await apiFetch('/api/settings/appearance', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ mode }),
@@ -145,7 +168,7 @@ export default function App() {
 
   const handleToggleMicKill = async () => {
     if (!state) return;
-    await fetch('/api/settings/voice', {
+    await apiFetch('/api/settings/voice', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ micKilled: !state.voiceSettings.micKilled }),
@@ -154,7 +177,7 @@ export default function App() {
   };
 
   const handleRunRoutine = async (id: string) => {
-    await fetch(`/api/automations/${encodeURIComponent(id)}/run`, { method: 'POST' });
+    await apiFetch(`/api/automations/${encodeURIComponent(id)}/run`, { method: 'POST' });
     await refreshState();
   };
 
@@ -163,6 +186,31 @@ export default function App() {
       ? 'emergency-stop'
       : state?.jarvisState ?? 'loading';
   }, [state?.emergencyStop, state?.jarvisState]);
+
+  if (authLoading) {
+    return (
+      <div className="spatial-canvas flex min-h-screen items-center justify-center px-6 text-slate-200">
+        <div className="text-center space-y-3">
+          <div className="font-display text-2xl font-semibold tracking-[0.2em] text-sky-100 glass-glow-text">
+            JARVIS
+          </div>
+          <p className="text-xs text-slate-400">Verifying local security session…</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (authStatus && !authStatus.authenticated) {
+    return (
+      <AuthGate
+        authStatus={authStatus}
+        notice={authNotice}
+        onSetupOwner={setupOwner}
+        onLogin={login}
+        onPairDevice={completeDevicePair}
+      />
+    );
+  }
 
   if (!state) {
     return (
@@ -195,7 +243,9 @@ export default function App() {
         metrics={metrics}
         wsConnected={wsConnected}
         onBack={() => setAndroidMode(false)}
-        onSend={handleSend}
+        onSend={async (text, opts) => {
+          await handleSend(text, opts);
+        }}
         onDecideApproval={decideApproval}
         onRefresh={refreshState}
       />
@@ -226,6 +276,20 @@ export default function App() {
           >
             {state.emergencyStop ? 'Stopped' : wsConnected ? 'Online' : 'Syncing'}
           </span>
+          {authStatus && (
+            <>
+              <span className="hidden text-slate-700 lg:inline" aria-hidden="true">
+                ·
+              </span>
+              <span
+                className={`hidden font-mono text-[11px] whitespace-nowrap lg:inline ${
+                  authStatus.bindScope === 'lan' ? 'text-amber-300' : 'text-slate-400'
+                }`}
+              >
+                {authStatus.effectiveHost}:{authStatus.effectivePort}
+              </span>
+            </>
+          )}
         </div>
 
         <div className="hidden items-center gap-3 font-mono text-xs text-slate-400 md:flex tabular-nums">
@@ -258,7 +322,7 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => void toggleEmergencyStop()}
+            onClick={() => void toggleEmergencyStop(!state.emergencyStop, state.emergencyStop)}
             className={`flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
               state.emergencyStop
                 ? 'border-emerald-400/60 bg-emerald-500 text-slate-950 hover:bg-emerald-400'
@@ -266,8 +330,20 @@ export default function App() {
             }`}
           >
             <OctagonAlert className="h-3.5 w-3.5" />
-            <span>{state.emergencyStop ? 'Resume Systems' : 'Emergency Stop'}</span>
+            <span>{state.emergencyStop ? 'Confirm Recovery' : 'Emergency Stop'}</span>
           </button>
+
+          {authStatus?.principal?.kind !== 'desktop' && (
+            <button
+              type="button"
+              onClick={() => void logout()}
+              aria-label="Lock session"
+              title="Lock session"
+              className="flex items-center justify-center rounded-xl border border-sky-200/15 bg-slate-900/50 p-1.5 text-slate-300 hover:border-sky-300/40 hover:text-white"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
       </header>
 
@@ -278,14 +354,14 @@ export default function App() {
           className="flex flex-wrap items-center justify-between gap-2 border-b border-rose-500/35 bg-rose-950/55 px-6 py-2.5 text-xs text-rose-100"
         >
           <span>
-            Emergency Stop active: all automations are paused and new tool executions are blocked.
+            Software Emergency Stop active: active ops were signalled to cancel, automations and normal tool/printer jobs are locked. Authorized hardware printer E-Stop remains available on capable printers. Software lock does not guarantee physical safety.
           </span>
           <button
             type="button"
-            onClick={() => void toggleEmergencyStop(false)}
+            onClick={() => void toggleEmergencyStop(false, true)}
             className="rounded-xl bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400"
           >
-            Resume Systems
+            Confirm Recovery &amp; Release
           </button>
         </div>
       )}
@@ -321,6 +397,7 @@ export default function App() {
             onStopSpeaking={voice.stopSpeaking}
             onSend={handleSend}
             onDecideApproval={decideApproval}
+            onCancelApproval={cancelApproval}
             onToggleMode={handleToggleMode}
             onToggleMicKill={handleToggleMicKill}
             onNavigate={setActiveTab}
@@ -334,11 +411,31 @@ export default function App() {
             onRefresh={refreshState}
             onNavigate={(tab) => setActiveTab(tab)}
             onDecideApproval={decideApproval}
+            onCancelApproval={cancelApproval}
           />
         )}
-        {activeTab === 'agents' && <AgentsView state={state} onRefresh={refreshState} />}
+        {activeTab === 'agents' && (
+          <AgentsView
+            state={state}
+            onRefresh={refreshState}
+            onRunOrchestration={runOrchestration}
+            onCancelOrchestration={cancelOrchestration}
+            onResumeOrchestration={resumeOrchestration}
+            onDecideApproval={decideApproval}
+            onResolveUncertainStep={resolveUncertainStep}
+            onRefreshToolCatalog={refreshToolCatalog}
+            onCreateMcpServer={createMcpServer}
+            onDiscoverMcpServer={discoverMcpServer}
+            onToggleMcpServer={toggleMcpServer}
+            onRevokeMcpServer={revokeMcpServer}
+          />
+        )}
         {activeTab === 'automation' && (
-          <AutomationView state={state} onRefresh={refreshState} />
+          <AutomationView
+            state={state}
+            onRefresh={refreshState}
+            onCancelAutomation={cancelAutomation}
+          />
         )}
         {activeTab === 'memory' && <MemoryView state={state} onRefresh={refreshState} />}
         {activeTab === 'ai' && (
@@ -392,7 +489,7 @@ export default function App() {
               void refreshState();
             }}
             onRefreshDetection={async () => {
-              const resp = await fetch('/api/system/detect', { method: 'POST' });
+              const resp = await apiFetch('/api/system/detect', { method: 'POST' });
               if (resp.ok) {
                 const next = await resp.json();
                 setConfigSnapshot(next);

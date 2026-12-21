@@ -65,10 +65,28 @@ export function selectModelRoute(
   text: string,
   models: ModelInfo[],
   config: AiRoutingConfig,
-  options: { hasImage?: boolean; consentGranted?: boolean; preferredModelId?: string } = {}
+  options: {
+    hasImage?: boolean;
+    hasAttachment?: boolean;
+    extraContext?: string;
+    consentGranted?: boolean;
+    preferredModelId?: string;
+  } = {}
 ): RoutingDecision {
   const complexity = classifyTaskComplexity(text, Boolean(options.hasImage));
-  const sensitiveDetected = detectSensitiveData(text);
+  const sensitiveSet = new Set(detectSensitiveData(text));
+  if (options.extraContext) {
+    for (const label of detectSensitiveData(options.extraContext)) {
+      sensitiveSet.add(label);
+    }
+  }
+  if (options.hasImage) {
+    sensitiveSet.add('image attachment');
+  }
+  if (options.hasAttachment) {
+    sensitiveSet.add('file attachment');
+  }
+  const sensitiveDetected = [...sensitiveSet];
   const vramBudget = config.hardwareProfile.vramGb;
   const ramBudget = config.hardwareProfile.ramGb;
 
@@ -221,15 +239,15 @@ export function classifyActionRisk(
     reason: string
   ): ClassificationResult => {
     const rule = ruleMap.get(actionKey);
-    const level = rule ? rule.level : fallbackLevel;
-    const auto = rule ? rule.autoExecute : level <= 1;
+    const level = rule ? (Math.max(fallbackLevel, rule.level) as PermissionLevel) : fallbackLevel;
+    const auto = rule ? rule.autoExecute && fallbackLevel < 2 : level <= 1;
     return {
       action: actionKey,
       level,
       reason,
       preview: commandText.trim(),
       target,
-      requiresApproval: level >= 2 || !auto,
+      requiresApproval: fallbackLevel >= 2 || level >= 2 || !auto,
     };
   };
 

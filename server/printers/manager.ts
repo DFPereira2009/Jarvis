@@ -449,14 +449,15 @@ export class PrinterManager {
   public async executeCommand(
     id: string,
     command: PrinterWriteCommand,
-    confirmed: boolean
+    confirmed: boolean,
+    options: { emergencyStop?: boolean } = {}
   ): Promise<CommandAuthResult | null> {
     const profile = this.getProfile(id);
     if (!profile) return null;
     const adapter = this.ensureAdapter(profile);
     const auth = await adapter.executeCommand(command, {
       confirmed,
-      emergencyStop: this.store.getState().emergencyStop,
+      emergencyStop: options.emergencyStop ?? this.store.getState().emergencyStop,
     });
     this.store.addAudit(
       'Printer Service',

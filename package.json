@@ -45,10 +45,17 @@
     "test:electron": "node --test electron/electron.test.cjs",
     "test:printer": "tsx --test server/printers/printer.test.ts",
     "test:printer:live": "node scripts/probe-creality-live.mjs",
+    "test:auth": "tsx --test server/auth.test.ts",
     "test:config": "tsx --test server/config/config.test.ts",
     "test:memory": "tsx --test server/memory/memory.test.ts",
     "test:research": "tsx --test server/research/research.test.ts",
-    "test:all": "npm test && npm run test:config && npm run test:memory && npm run test:research && npm run test:printer && npm run test:electron",
+    "test:security": "tsx --test server/security/phase2.test.ts",
+    "test:phase3": "tsx --test server/security/phase3.test.ts server/security/phase3_1.test.ts",
+    "test:phase4": "tsx --test server/orchestrator/phase4.test.ts",
+    "test:phase4_1": "tsx --test server/orchestrator/phase4_1.test.ts",
+    "test:phase4_2": "tsx --test server/orchestrator/phase4_2.test.ts",
+    "test:phase4_3": "tsx --test server/memory/phase4_3.test.ts",
+    "test:all": "npm test && npm run test:auth && npm run test:config && npm run test:memory && npm run test:research && npm run test:security && npm run test:phase3 && npm run test:phase4 && npm run test:phase4_1 && npm run test:phase4_2 && npm run test:phase4_3 && npm run test:printer && npm run test:electron",
     "verify": "npm run lint && npm run build && npm run test:all && node scripts/build-electron.mjs --prepare-only --skip-root-install --skip-build"
   },
   "dependencies": {

@@ -8,12 +8,23 @@ import crypto from 'node:crypto';
 import QRCode from 'qrcode';
 import { WebSocketServer, WebSocket } from 'ws';
 import { LocalStore, getRealSystemMetrics, BACKUP_DIR, STORAGE_LAYOUT } from './server/store';
+import {
+  AuthManager,
+  buildSessionCookieHeader,
+  clearSessionCookieHeader,
+  getClientIp,
+  isHttpsRequest,
+  resolveNetworkBinding,
+  type PublicPrincipal,
+  type ResolvedNetworkBinding,
+} from './server/auth';
 import { ConfigManager } from './server/config/config-manager';
 import { ALLOWED_LANGUAGES, type JarvisConfig } from './server/config/config-schema';
 import { detectLocalLanIpv4Addresses, detectPrimaryHostHint } from './server/system/environment';
 import { CURRENT_SCHEMA_VERSION, MemoryDatabase, deriveProjectKey, hydrateInitialGraphFromState } from './server/memory/db';
-import { KnowledgeGraphStore } from './server/memory/graph';
+import { KnowledgeGraphStore, normalizeRelationshipType } from './server/memory/graph';
 import {
+  MemoryExtractionQueue,
   extractAndStoreMemory,
   forgetMatchingMemory,
   isExplicitRememberRequest,
@@ -46,6 +57,45 @@ import {
   probeOllamaServer,
   setGeminiSecretResolver,
 } from './server/ai';
+import { CloudConsentManager, filterMemoryHitsForCloud } from './server/security/consent';
+import {
+  evaluatePermission,
+  listPolicySummary,
+  resolveLivePrincipal,
+  TOOL_REGISTRY,
+  type AuthorizationPrincipal,
+} from './server/security/permissions';
+import { ExecutionControlManager } from './server/security/execution-control';
+import { ApprovalExecutionEngine } from './server/security/approvals';
+import { AutomationExecutionEngine } from './server/automations/engine';
+import { OrchestratorPersistence } from './server/orchestrator/persistence';
+import { AgentModelRouter } from './server/orchestrator/model-router';
+import { ToolExecutionRunner } from './server/orchestrator/tool-runner';
+import { AgentOrchestrator } from './server/orchestrator/orchestrator';
+import { registerCanonicalToolHandlers } from './server/orchestrator/local-tools';
+import { McpManager } from './server/mcp/manager';
+import {
+  validateAgentUpdate,
+  validateAppearancePatch,
+  validateAutomationUpdate,
+  validateConfigPatch,
+  validateDeviceUpdate,
+  validateIdentifier,
+  validateIntegrationUpdate,
+  validateMcpServerCreateBody,
+  validateMcpServerToggleBody,
+  validateMediaUpdate,
+  validateMemoryImportItem,
+  validateMemoryNodeUpdate,
+  validateMemoryUpdate,
+  validateOnboardingBody,
+  validateOrchestratorRunBody,
+  validatePermissionRuleUpdate,
+  validateRoutingConfigPatch,
+  validateTaskUpdate,
+  validateUncertainResolutionBody,
+  validateVoiceSettingsPatch,
+} from './server/security/validation';
 import { classifyActionRisk, selectModelRoute } from './src/shared/core';
 import { ARCHITECTURE_BLUEPRINT } from './src/shared/seed';
 import type {
@@ -54,9 +104,11 @@ import type {
   AutomationWorkflow,
   ChatMessage,
   DeviceNotification,
+  IntegrationItem,
   MemoryItem,
   NetworkMode,
   OptimizerActionId,
+  OrchestratorTask,
   PairedDevice,
   PairingSession,
   PerformanceProfile,
@@ -69,27 +121,84 @@ setGeminiSecretResolver(() => configManager.secrets.getSecret('geminiApiKey'));
 
 const PORT = Number(process.env.PORT || configManager.getConfig().network.port || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
+const enableDesktopHmr =
+  !isProduction &&
+  process.env.JARVIS_DESKTOP_DEV === '1' &&
+  process.env.DISABLE_HMR !== 'true';
+
+const effectiveNetwork: ResolvedNetworkBinding = resolveNetworkBinding({
+  envHost: process.env.JARVIS_HOST,
+  configBindHost: configManager.getConfig().network.bindHost,
+  allowLanCompanion: configManager.getConfig().network.allowLanCompanion,
+  port: PORT,
+});
+
+const authManager = new AuthManager({
+  configDir: configManager.layout.configDir,
+  desktopBootstrapToken: process.env.JARVIS_DESKTOP_BOOTSTRAP_TOKEN,
+  adminPasswordEnv: process.env.JARVIS_ADMIN_PASSWORD,
+});
+
+const authPruneTimer = setInterval(() => {
+  authManager.pruneExpired();
+}, 60_000);
+authPruneTimer.unref();
 
 const store = new LocalStore();
 const app = express();
 app.use(express.json({ limit: '10mb' }));
 
-// Ephemeral in-memory QR pairing sessions (TTL 5 minutes)
-const pairingSessions = new Map<string, PairingSession>();
-// Ephemeral bearer tokens bound to paired Android devices
-const deviceTokens = new Map<string, string>();
+interface AuthenticatedRequest extends express.Request {
+  jarvisAuth?: {
+    principal: PublicPrincipal;
+    sessionId: string;
+    authMethod: 'bearer' | 'cookie';
+  };
+}
 
 const server = http.createServer(app);
 const wss = new WebSocketServer({ noServer: true });
+const socketSessions = new WeakMap<WebSocket, string>();
+
+function disconnectSessions(sessionIds: Set<string>): void {
+  if (sessionIds.size === 0) return;
+  for (const client of wss.clients) {
+    const sid = socketSessions.get(client);
+    if (sid && sessionIds.has(sid)) {
+      try {
+        client.close(4401, 'Session revoked');
+      } catch {
+        client.terminate();
+      }
+    }
+  }
+}
 
 server.on('upgrade', (request, socket, head) => {
   try {
-    const pathname = new URL(request.url || '/', 'http://localhost').pathname;
-    if (pathname === '/ws') {
-      wss.handleUpgrade(request, socket, head, (ws) => {
-        wss.emit('connection', ws, request);
-      });
+    const pathname = new URL(request.url || '/', 'http://127.0.0.1').pathname;
+    if (pathname !== '/ws') {
+      if (!enableDesktopHmr) {
+        socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+      }
+      return;
     }
+
+    const authCheck = authManager.authenticateRequest(request, true);
+    if (!authCheck.ok || !authCheck.sessionId) {
+      const statusText = authCheck.statusCode === 403 ? '403 Forbidden' : '401 Unauthorized';
+      socket.write(
+        `HTTP/1.1 ${statusText}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n${authCheck.error || 'Unauthorized'}`
+      );
+      socket.destroy();
+      return;
+    }
+
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      socketSessions.set(ws, authCheck.sessionId as string);
+      wss.emit('connection', ws, request);
+    });
   } catch {
     socket.destroy();
   }
@@ -98,17 +207,30 @@ server.on('upgrade', (request, socket, head) => {
 function broadcast(event: string, payload: unknown): void {
   const message = JSON.stringify({ event, payload, timestamp: new Date().toISOString() });
   for (const client of wss.clients) {
-    if (client.readyState === WebSocket.OPEN) {
-      client.send(message);
+    if (client.readyState !== WebSocket.OPEN) continue;
+    const sid = socketSessions.get(client);
+    if (!sid || !authManager.isSessionActive(sid)) {
+      try {
+        client.close(4401, 'Session expired');
+      } catch {
+        client.terminate();
+      }
+      continue;
     }
+    client.send(message);
   }
 }
 
 wss.on('connection', (socket) => {
+  const sid = socketSessions.get(socket);
+  if (!sid || !authManager.isSessionActive(sid)) {
+    socket.close(4401, 'Unauthorized');
+    return;
+  }
   socket.send(
     JSON.stringify({
       event: 'state:sync',
-      payload: store.getState(),
+      payload: enrichStateWithSecurity(),
       timestamp: new Date().toISOString(),
     })
   );
@@ -121,6 +243,11 @@ wss.on('connection', (socket) => {
   );
   socket.on('message', (raw) => {
     try {
+      const currentSid = socketSessions.get(socket);
+      if (!currentSid || !authManager.isSessionActive(currentSid)) {
+        socket.close(4401, 'Session expired');
+        return;
+      }
       const msg = JSON.parse(String(raw)) as { event?: string; payload?: unknown };
       if (msg.event === 'ping') {
         socket.send(JSON.stringify({ event: 'pong', timestamp: new Date().toISOString() }));
@@ -131,8 +258,23 @@ wss.on('connection', (socket) => {
   });
 });
 
+function enrichStateWithSecurity(base = store.getState()) {
+  return {
+    ...base,
+    emergencyStop: executionControl.isLocked(),
+    emergencyStopState: executionControl.getStatus(),
+    executionPolicy: {
+      scheduledExecutionEnabled: automationEngine.scheduledExecutionEnabled,
+    },
+    orchestratorTasks: orchestratorPersistence.listTasks(20),
+    orchestratorPolicy: orchestrator.getPolicy(),
+    toolCatalog: toolRunner.getToolCatalog(base),
+    mcpServers: mcpManager.listServers(),
+  };
+}
+
 function syncClients(event = 'state:sync'): void {
-  broadcast(event, store.getState());
+  broadcast(event, enrichStateWithSecurity());
 }
 
 const printerManager = new PrinterManager(
@@ -147,8 +289,134 @@ printerManager.initFromStore();
 const memoryDb = new MemoryDatabase();
 hydrateInitialGraphFromState(memoryDb, store.getState());
 const knowledgeGraph = new KnowledgeGraphStore(memoryDb);
-const searchProviders = new SearchProviderRegistry(memoryDb);
+const consentManager = new CloudConsentManager();
+const executionControl = new ExecutionControlManager(store.getState().emergencyStop);
+const approvalEngine = new ApprovalExecutionEngine({
+  store,
+  control: executionControl,
+  isExternalAuthorized: () => isExternalIntegrationsAuthorized(),
+});
+approvalEngine.reconcileOnStartup();
+
+const automationEngine = new AutomationExecutionEngine({
+  store,
+  control: executionControl,
+  approvals: approvalEngine,
+  isExternalAuthorized: () => isExternalIntegrationsAuthorized(),
+});
+
+const searchProviders = new SearchProviderRegistry(
+  memoryDb,
+  undefined,
+  (key) => configManager.secrets.getSecret(key)
+);
+const extractionQueue = new MemoryExtractionQueue(knowledgeGraph, { maxConcurrency: 1 });
 const researchAgent = new ResearchAgentService(memoryDb, knowledgeGraph, searchProviders);
+const reconciledResearchJobs = researchAgent.reconcileInterruptedJobsOnStartup();
+if (reconciledResearchJobs > 0) {
+  store.addAudit(
+    'J.O.C.A.S.T.A.',
+    'research_reconcile_startup',
+    0,
+    'system',
+    `Cancelled ${reconciledResearchJobs} interrupted research job(s) after startup.`
+  );
+}
+
+const orchestratorPersistence = new OrchestratorPersistence(memoryDb);
+const reconciledOrchTasks = orchestratorPersistence.reconcileOnStartup();
+if (reconciledOrchTasks > 0) {
+  store.addAudit(
+    'Orchestrator',
+    'reconcile_startup',
+    1,
+    'system',
+    `Marked ${reconciledOrchTasks} interrupted orchestrator task(s) as FAILED after startup.`
+  );
+}
+
+const agentModelRouter = new AgentModelRouter({
+  consentManager,
+});
+
+const toolRunner = new ToolExecutionRunner({
+  store,
+  control: executionControl,
+  approvals: approvalEngine,
+  isExternalAuthorized: () => isExternalIntegrationsAuthorized(),
+  persistence: orchestratorPersistence,
+});
+
+registerCanonicalToolHandlers({
+  store,
+  executionControl,
+  toolRunner,
+  approvalEngine,
+  automationEngine,
+  printerManager,
+  knowledgeGraph,
+  researchAgent,
+});
+
+const mcpManager = new McpManager({
+  memoryDb,
+  store,
+  secrets: configManager.secrets,
+  control: executionControl,
+  toolRunner,
+});
+mcpManager.initFromDb();
+
+const orchestrator = new AgentOrchestrator({
+  store,
+  persistence: orchestratorPersistence,
+  modelRouter: agentModelRouter,
+  toolRunner,
+  executionControl,
+  isExternalAuthorized: () => isExternalIntegrationsAuthorized(),
+  memoryGraph: knowledgeGraph,
+  extractionQueue,
+  onTaskUpdate: (task: OrchestratorTask) => {
+    broadcast('orchestrator:update', task);
+  },
+});
+
+const reconciledWaitingOrchTasks = orchestrator.reconcileWaitingTasksWithApprovals(
+  store.getState().approvals
+);
+if (reconciledWaitingOrchTasks > 0) {
+  store.addAudit(
+    'Orchestrator',
+    'reconcile_waiting_approvals',
+    1,
+    'system',
+    `Closed ${reconciledWaitingOrchTasks} stale WAITING_APPROVAL orchestrator task(s) whose approvals expired, were revoked, or were rejected.`
+  );
+}
+
+function buildPrincipal(req: AuthenticatedRequest, agent?: AgentProfile): AuthorizationPrincipal {
+  const p = req.jarvisAuth?.principal;
+  if (!p) {
+    return { role: 'device', id: 'anonymous', label: 'Unauthenticated', deviceStatus: 'revoked' };
+  }
+  if (p.kind === 'device') {
+    const dev = store.getState().devices.find((d) => d.id === p.deviceId);
+    return {
+      role: 'device',
+      id: p.deviceId ?? p.fingerprint,
+      label: dev?.name ?? 'Android Companion',
+      deviceStatus: dev?.status ?? 'revoked',
+      devicePermissions: dev?.permissions,
+      agent,
+    };
+  }
+  return {
+    role: p.kind === 'owner' ? 'owner' : 'desktop',
+    id: p.fingerprint,
+    label: p.kind === 'owner' ? 'Owner Session' : 'Desktop Bootstrap',
+    agent,
+  };
+}
 
 function syncStoreWithConfig(cfg: JarvisConfig): void {
   store.update((draft) => {
@@ -192,7 +460,7 @@ void configManager
     // Cleanly ignore transient probe failures at boot
   });
 
-// --- Health & Core State ---
+// --- Public Endpoints (Health, Auth Bootstrap/Login/Logout, Companion Pairing Redemption) ---
 app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
@@ -203,11 +471,269 @@ app.get('/api/health', (_req, res) => {
     memoryEngine: 'sqlite-fts5',
     schemaVersion: CURRENT_SCHEMA_VERSION,
     onboardingCompleted: configManager.getConfig().onboardingCompleted,
+    authRequired: true,
+    bindScope: effectiveNetwork.scope,
   });
 });
 
+app.get('/api/auth/status', (req, res) => {
+  const check = authManager.authenticateRequest(req, false);
+  const authenticated = check.ok && Boolean(check.principal);
+  const setupCheck = authManager.canPerformFirstRunSetup(req);
+  res.json({
+    authenticated,
+    setupRequired: authManager.isSetupRequired(),
+    setupAllowed: setupCheck.allowed,
+    storeHealthy: authManager.isStoreHealthy(),
+    storeStatus: authManager.getStoreStatus(),
+    authMode: authManager.getAuthMode(),
+    principal: authenticated ? check.principal : null,
+    bindScope: effectiveNetwork.scope,
+    effectiveHost: authenticated ? effectiveNetwork.host : effectiveNetwork.scope === 'loopback' ? '127.0.0.1' : 'LAN',
+    effectivePort: effectiveNetwork.port,
+    lanCompanionEnabled: effectiveNetwork.lanEnabled,
+    bindWarning: authenticated ? effectiveNetwork.warning : null,
+  });
+});
+
+app.post('/api/auth/setup', (req, res) => {
+  const setupAccess = authManager.canPerformFirstRunSetup(req);
+  if (!setupAccess.allowed) {
+    store.addAudit(
+      'Security',
+      'auth_owner_setup_blocked',
+      2,
+      'blocked',
+      `Blocked remote or proxied first-run owner setup attempt from ${getClientIp(req)}.`
+    );
+    res.status(403).json({
+      error: setupAccess.reason || 'First-run owner setup is only allowed from localhost or the Jarvis desktop app.',
+    });
+    return;
+  }
+
+  const { passphrase } = (req.body ?? {}) as { passphrase?: unknown };
+  if (typeof passphrase !== 'string') {
+    res.status(400).json({ error: 'Passphrase is required.' });
+    return;
+  }
+  const result = authManager.setupOwnerPassphrase(passphrase, getClientIp(req));
+  if (result.retryAfterSeconds) {
+    res.setHeader('Retry-After', String(result.retryAfterSeconds));
+  }
+  if (!result.ok || !result.token || !result.principal) {
+    res.status(result.statusCode).json({ error: result.error || 'Setup failed.' });
+    return;
+  }
+  res.setHeader(
+    'Set-Cookie',
+    buildSessionCookieHeader(result.token, result.expiresInSeconds ?? 86400, isHttpsRequest(req))
+  );
+  store.addAudit(
+    'Security',
+    'auth_owner_setup',
+    2,
+    'approved',
+    `Configured owner passphrase authentication (via ${setupAccess.via || 'local'}).`
+  );
+  const payload: { ok: true; principal: PublicPrincipal; sessionToken?: string } = {
+    ok: true,
+    principal: result.principal,
+  };
+  if (req.headers['x-jarvis-token-response'] === 'bearer') {
+    payload.sessionToken = result.token;
+  }
+  res.status(201).json(payload);
+});
+
+app.post('/api/auth/login', (req, res) => {
+  const { passphrase, label } = (req.body ?? {}) as { passphrase?: unknown; label?: unknown };
+  if (typeof passphrase !== 'string' || !passphrase) {
+    res.status(400).json({ error: 'Passphrase is required.' });
+    return;
+  }
+  const result = authManager.loginWithPassphrase(
+    passphrase,
+    getClientIp(req),
+    typeof label === 'string' ? label : 'Owner Web Session'
+  );
+  if (result.retryAfterSeconds) {
+    res.setHeader('Retry-After', String(result.retryAfterSeconds));
+  }
+  if (!result.ok || !result.token || !result.principal) {
+    res.status(result.statusCode).json({ error: result.error || 'Sign-in failed.' });
+    return;
+  }
+  res.setHeader(
+    'Set-Cookie',
+    buildSessionCookieHeader(result.token, result.expiresInSeconds ?? 86400, isHttpsRequest(req))
+  );
+  store.addAudit('Security', 'auth_login', 1, 'allowed', `Authenticated owner session (${result.principal.fingerprint}).`);
+  const payload: { ok: true; principal: PublicPrincipal; sessionToken?: string } = {
+    ok: true,
+    principal: result.principal,
+  };
+  if (req.headers['x-jarvis-token-response'] === 'bearer') {
+    payload.sessionToken = result.token;
+  }
+  res.json(payload);
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  const check = authManager.authenticateRequest(req, false);
+  if (check.code === 'CSRF_REJECTED') {
+    res.status(403).json({ error: check.error || 'Cross-origin request rejected.' });
+    return;
+  }
+  if (check.ok && check.sessionId) {
+    authManager.revokeSessionById(check.sessionId);
+    disconnectSessions(new Set([check.sessionId]));
+    store.addAudit('Security', 'auth_logout', 1, 'system', `Revoked session (${check.principal?.fingerprint ?? 'active'}).`);
+  }
+  res.setHeader('Set-Cookie', clearSessionCookieHeader(isHttpsRequest(req)));
+  res.json({ ok: true });
+});
+
+// Public pairing redemption endpoint (strictly rate-limited, short TTL, single-use, hashed credentials)
+app.post('/api/devices/pair/complete', (req, res) => {
+  const {
+    code,
+    token,
+    name = 'Mobile Companion',
+    model = 'Companion Device',
+    networkMode = 'local-wifi',
+    batteryPct = 88,
+  } = (req.body ?? {}) as {
+    code?: string;
+    token?: string;
+    name?: string;
+    model?: string;
+    networkMode?: NetworkMode;
+    batteryPct?: number;
+  };
+
+  const clientIp = getClientIp(req);
+  const safeName = typeof name === 'string' && name.trim() ? name.trim().slice(0, 60) : 'Mobile Companion';
+  const safeModel = typeof model === 'string' && model.trim() ? model.trim().slice(0, 60) : 'Companion Device';
+  const deviceId = `dev-${crypto.randomUUID().slice(0, 8)}`;
+
+  const result = authManager.completePairingSession({
+    code: typeof code === 'string' ? code : undefined,
+    token: typeof token === 'string' ? token : undefined,
+    clientIp,
+    deviceKey: `${safeName}|${safeModel}`,
+    deviceId,
+    deviceLabel: safeName,
+  });
+
+  if (result.retryAfterSeconds) {
+    res.setHeader('Retry-After', String(result.retryAfterSeconds));
+  }
+  if (!result.ok || !result.sessionToken || !result.fingerprint || !result.networkMode) {
+    res.status(result.statusCode).json({ error: result.error || 'Pairing failed.' });
+    return;
+  }
+
+  const device: PairedDevice = {
+    id: deviceId,
+    name: safeName,
+    platform: 'android',
+    model: safeModel,
+    ipAddress: clientIp,
+    networkMode: networkMode || result.networkMode,
+    status: 'connected',
+    batteryPct: Math.min(100, Math.max(0, Number(batteryPct) || 88)),
+    lastSeen: new Date().toISOString(),
+    pairedAt: new Date().toISOString(),
+    fingerprint: result.fingerprint,
+    permissions: {
+      remoteCommands: true,
+      approvals: true,
+      notifications: true,
+      fileTransfer: true,
+      remoteMic: true,
+      mediaControls: true,
+      locationOnRequest: false,
+    },
+  };
+
+  store.update((draft) => {
+    draft.devices.unshift(device);
+    draft.deviceNotifications.unshift({
+      id: `dn-${crypto.randomUUID().slice(0, 8)}`,
+      direction: 'android-to-windows',
+      deviceId: device.id,
+      deviceName: device.name,
+      title: 'Device paired',
+      body: `Authenticated ${device.networkMode} connection (fingerprint ${device.fingerprint}).`,
+      kind: 'notification',
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  store.addAudit('Device Center', 'device_paired', 2, 'approved', `Paired ${device.name} (${device.fingerprint}) via ${device.networkMode}.`);
+  syncClients();
+  res.setHeader(
+    'Set-Cookie',
+    buildSessionCookieHeader(
+      result.sessionToken,
+      result.expiresInSeconds ?? 30 * 86400,
+      isHttpsRequest(req)
+    )
+  );
+  res.status(201).json({ device, sessionToken: result.sessionToken, principal: result.principal });
+});
+
+// --- Global Authentication Middleware for All Protected /api/* Routes ---
+app.use('/api', (req: AuthenticatedRequest, res, next) => {
+  const authCheck = authManager.authenticateRequest(req, false);
+  if (!authCheck.ok || !authCheck.principal || !authCheck.sessionId || !authCheck.authMethod) {
+    res.status(authCheck.statusCode).json({
+      error: authCheck.error || 'Authentication required.',
+      code: authCheck.code || 'UNAUTHORIZED',
+    });
+    return;
+  }
+  req.jarvisAuth = {
+    principal: authCheck.principal,
+    sessionId: authCheck.sessionId,
+    authMethod: authCheck.authMethod,
+  };
+  next();
+});
+
+function requireOwnerOrDesktop(req: AuthenticatedRequest, res: express.Response): boolean {
+  if (req.jarvisAuth?.principal.kind === 'device') {
+    res.status(403).json({ error: 'Only the desktop owner session can perform this administrative action.' });
+    return false;
+  }
+  return true;
+}
+
+function isExternalIntegrationsAuthorized(): boolean {
+  return Boolean(configManager.getConfig().permissions.externalIntegrationsAuthorized);
+}
+
+function requireExternalIntegrationsAuth(req: AuthenticatedRequest, res: express.Response): boolean {
+  if (!isExternalIntegrationsAuthorized()) {
+    store.addAudit(
+      req.jarvisAuth?.principal.label || 'Security',
+      'external_integration_blocked',
+      2,
+      'blocked',
+      `Blocked outbound request on ${req.path} because externalIntegrationsAuthorized is disabled.`
+    );
+    res.status(403).json({
+      error: 'External integrations and web research are disabled in Settings > Permissions.',
+      code: 'EXTERNAL_INTEGRATIONS_DISABLED',
+    });
+    return false;
+  }
+  return true;
+}
+
 app.get('/api/state', (_req, res) => {
-  res.json(store.getState());
+  res.json(enrichStateWithSecurity());
 });
 
 app.get('/api/architecture', (_req, res) => {
@@ -220,35 +746,41 @@ app.get('/api/system/metrics', (_req, res) => {
 
 // --- Universal Configuration, Hardware Detection & Secrets ---
 app.get('/api/config', (_req, res) => {
-  res.json(configManager.getSnapshot());
+  res.json({
+    ...configManager.getSnapshot(),
+    networkRuntime: {
+      effectiveHost: effectiveNetwork.host,
+      effectivePort: effectiveNetwork.port,
+      scope: effectiveNetwork.scope,
+      source: effectiveNetwork.source,
+      lanEnabled: effectiveNetwork.lanEnabled,
+      warning: effectiveNetwork.warning,
+    },
+  });
 });
 
-app.put('/api/config', (req, res) => {
-  const body = (req.body ?? {}) as {
-    patch?: Partial<JarvisConfig>;
-    overrideKeys?: string[];
-  } & Partial<JarvisConfig>;
-  const patch = body.patch ?? body;
-  const overrideKeys = Array.isArray(body.overrideKeys) ? body.overrideKeys : [];
-  const next = configManager.updateUserPreferences(patch, overrideKeys);
+app.put('/api/config', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const validated = validateConfigPatch(req.body);
+  if (!validated.ok) {
+    res.status(400).json({ error: validated.error });
+    return;
+  }
+  const next = configManager.updateUserPreferences(validated.value.patch, validated.value.overrideKeys);
   syncStoreWithConfig(next);
   store.addAudit('Settings', 'config_update', 1, 'allowed', 'Updated universal configuration profile.');
   syncClients();
   res.json(configManager.getSnapshot());
 });
 
-app.post('/api/config/onboarding', async (req, res) => {
-  const body = (req.body ?? {}) as {
-    skipped?: boolean;
-    language?: JarvisConfig['language'];
-    measurementSystem?: 'metric' | 'imperial';
-    ollamaUrl?: string;
-    preferLocal?: boolean;
-    cloudEnabled?: boolean;
-    hardwareAwareRouting?: boolean;
-    lanDiscoveryAuthorized?: boolean;
-    externalIntegrationsAuthorized?: boolean;
-  };
+app.post('/api/config/onboarding', async (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const validated = validateOnboardingBody(req.body);
+  if (!validated.ok) {
+    res.status(400).json({ error: validated.error });
+    return;
+  }
+  const body = validated.value;
   const current = configManager.getConfig();
   const nextLang =
     body.language && ALLOWED_LANGUAGES.includes(body.language)
@@ -310,7 +842,8 @@ app.post('/api/config/onboarding', async (req, res) => {
   res.json(configManager.getSnapshot());
 });
 
-app.post('/api/config/reset', (req, res) => {
+app.post('/api/config/reset', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
   const { scope = 'all' } = (req.body ?? {}) as {
     scope?: 'all' | 'ai' | 'voice' | 'network' | 'permissions';
   };
@@ -325,7 +858,8 @@ app.get('/api/config/export', (_req, res) => {
   res.json(configManager.exportSanitizedConfig());
 });
 
-app.post('/api/config/import', (req, res) => {
+app.post('/api/config/import', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
   try {
     const result = configManager.importSanitizedConfig(req.body);
     syncStoreWithConfig(result.config);
@@ -343,24 +877,35 @@ app.post('/api/config/import', (req, res) => {
   }
 });
 
-app.put('/api/config/secrets', (req, res) => {
+app.put('/api/config/secrets', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  if (!configManager.secrets.isHealthy()) {
+    res.status(503).json({
+      error: `Secret store is unavailable (${configManager.secrets.getStatus()}). Repair or restore the vault before modifying secrets.`,
+    });
+    return;
+  }
   const { key, value } = (req.body ?? {}) as { key?: string; value?: string | null };
   const allowedKeys = new Set(['geminiApiKey', 'tavilyApiKey', 'braveApiKey', 'searxngToken']);
   if (!key || !allowedKeys.has(key)) {
     res.status(400).json({ error: 'Unsupported secret key identifier.' });
     return;
   }
-  if (value === null || value === '') {
-    configManager.secrets.deleteSecret(key);
-    store.addAudit('Settings', 'secret_cleared', 2, 'approved', `Cleared stored secret "${key}".`);
-  } else if (typeof value === 'string') {
-    configManager.secrets.setSecret(key, value.trim());
-    store.addAudit('Settings', 'secret_updated', 2, 'approved', `Updated encrypted secret "${key}".`);
-  } else {
-    res.status(400).json({ error: 'Secret value must be a string or null.' });
-    return;
+  try {
+    if (value === null || value === '') {
+      configManager.secrets.deleteSecret(key);
+      store.addAudit('Settings', 'secret_cleared', 2, 'approved', `Cleared stored secret "${key}".`);
+    } else if (typeof value === 'string') {
+      configManager.secrets.setSecret(key, value.trim());
+      store.addAudit('Settings', 'secret_updated', 2, 'approved', `Updated encrypted secret "${key}".`);
+    } else {
+      res.status(400).json({ error: 'Secret value must be a string or null.' });
+      return;
+    }
+    res.json({ secrets: configManager.secrets.listMetadata() });
+  } catch {
+    res.status(500).json({ error: 'Failed to update secret store.' });
   }
-  res.json({ secrets: configManager.secrets.listMetadata() });
 });
 
 app.post('/api/system/detect', async (_req, res) => {
@@ -379,6 +924,11 @@ app.get('/api/system/lan', (_req, res) => {
   res.json({
     interfaces: detectLocalLanIpv4Addresses(),
     primaryHostHint: detectPrimaryHostHint(PORT),
+    effectiveBindHost: effectiveNetwork.host,
+    effectivePort: effectiveNetwork.port,
+    bindScope: effectiveNetwork.scope,
+    lanCompanionEnabled: effectiveNetwork.lanEnabled,
+    bindWarning: effectiveNetwork.warning,
   });
 });
 
@@ -392,8 +942,9 @@ app.get('/api/system/optimizer', async (_req, res) => {
   }
 });
 
-app.post('/api/system/optimizer/profile', async (req, res) => {
-  if (store.getState().emergencyStop) {
+app.post('/api/system/optimizer/profile', async (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  if (executionControl.isLocked()) {
     res.status(423).json({ error: 'Emergency Stop is active. Release it before changing performance profiles.' });
     return;
   }
@@ -405,13 +956,14 @@ app.post('/api/system/optimizer/profile', async (req, res) => {
   }
   const result = applyPerformanceProfile(profile, store);
   syncClients();
-  const state = store.getState();
+  const state = enrichStateWithSecurity();
   const report = await buildOptimizerReport(state, getRealSystemMetrics(state));
   res.json({ ...result, report, state });
 });
 
-app.post('/api/system/optimizer/run', async (req, res) => {
-  if (store.getState().emergencyStop) {
+app.post('/api/system/optimizer/run', async (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  if (executionControl.isLocked()) {
     res.status(423).json({ error: 'Emergency Stop is active. Release it before running optimizations.' });
     return;
   }
@@ -430,50 +982,105 @@ app.post('/api/system/optimizer/run', async (req, res) => {
     res.status(400).json({ error: 'Provide at least one valid optimization action.' });
     return;
   }
-  const results = [];
+  const results: Array<{ id: OptimizerActionId } & Awaited<ReturnType<typeof runOptimizerAction>>> = [];
   for (const actionId of requested) {
     results.push({ id: actionId, ...(await runOptimizerAction(actionId, store)) });
   }
   syncClients();
-  const state = store.getState();
+  const state = enrichStateWithSecurity();
   const report = await buildOptimizerReport(state, getRealSystemMetrics(state));
   res.json({ results, report, state });
 });
 
-app.post('/api/system/emergency-stop', (req, res) => {
-  const { active } = req.body as { active?: boolean };
-  const nextActive = typeof active === 'boolean' ? active : !store.getState().emergencyStop;
-  store.update((draft) => {
-    draft.emergencyStop = nextActive;
-    draft.automationsKilled = nextActive;
-    draft.jarvisState = nextActive ? 'ERROR' : 'IDLE';
-    if (nextActive) {
+app.get('/api/permissions/policy', (_req, res) => {
+  res.json(listPolicySummary(store.getState().permissionRules));
+});
+
+app.get('/api/operations/status', (_req, res) => {
+  res.json({
+    emergencyStopState: executionControl.getStatus(),
+    activeOperations: executionControl.listActiveOperations(),
+    scheduledExecutionEnabled: automationEngine.scheduledExecutionEnabled,
+  });
+});
+
+app.get('/api/approvals', (_req, res) => {
+  res.json({ approvals: store.getState().approvals });
+});
+
+app.post('/api/system/emergency-stop', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const { active, confirmedRecovery = false, reason } = (req.body ?? {}) as {
+    active?: boolean;
+    confirmedRecovery?: boolean;
+    reason?: string;
+  };
+  const currentlyLocked = executionControl.isLocked();
+  const nextActive = typeof active === 'boolean' ? active : !currentlyLocked;
+  const principal = buildPrincipal(req);
+
+  if (nextActive) {
+    const alreadyPausedWorkflowIds = store
+      .getState()
+      .automations.filter((w) => w.paused)
+      .map((w) => w.id);
+    const engaged = executionControl.engage({
+      actor: principal.label,
+      reason: typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 200) : undefined,
+      alreadyPausedWorkflowIds,
+    });
+    store.update((draft) => {
+      draft.emergencyStop = true;
+      draft.automationsKilled = true;
+      draft.jarvisState = 'ERROR';
       draft.agents.forEach((a) => {
         if (a.status === 'running') a.status = 'idle';
       });
       draft.automations.forEach((w) => {
         w.paused = true;
       });
-    } else {
-      draft.automations.forEach((w) => {
-        w.paused = false;
-      });
+    });
+    store.addAudit(
+      principal.label,
+      'emergency_stop',
+      3,
+      'emergency-stop',
+      `Software emergency stop engaged: aborted ${engaged.abortedCount} active operation(s), paused automations, blocked normal tools/jobs. Authorized hardware E-Stop remains available on capable printers.`
+    );
+  } else {
+    const release = executionControl.release({
+      actor: principal.label,
+      confirmedRecovery: Boolean(confirmedRecovery),
+    });
+    if (!release.ok) {
+      res.status(400).json({ error: release.error, code: 'RECOVERY_CONFIRMATION_REQUIRED' });
+      return;
     }
-  });
-  store.addAudit(
-    'User Control',
-    'emergency_stop',
-    3,
-    'emergency-stop',
-    nextActive
-      ? 'Emergency Stop engaged: all automations paused and new tool executions blocked.'
-      : 'Emergency Stop released: systems returned to normal hybrid autonomy.'
-  );
+    store.update((draft) => {
+      draft.emergencyStop = false;
+      draft.automationsKilled = false;
+      draft.jarvisState = 'IDLE';
+      draft.automations.forEach((w) => {
+        // Restore only workflows paused by emergency stop; leave manually paused workflows paused.
+        if (release.restoreUnpausedFor(w.id)) {
+          w.paused = false;
+        }
+      });
+    });
+    store.addAudit(
+      principal.label,
+      'emergency_stop',
+      3,
+      'emergency-stop',
+      'Software emergency stop explicitly released after recovery confirmation.'
+    );
+  }
   syncClients();
-  res.json(store.getState());
+  res.json(enrichStateWithSecurity());
 });
 
-app.post('/api/backup', (_req, res) => {
+app.post('/api/backup', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
   try {
     const info = store.createBackup();
     const graphBackupName = info.filename.replace(/\.json$/, '-memory.sqlite');
@@ -485,20 +1092,21 @@ app.post('/api/backup', (_req, res) => {
     store.addAudit('System', 'local_backup', 1, 'allowed', `Created local backup ${info.filename} + SQLite memory snapshot (${info.sizeBytes} bytes).${pruned.length ? ` Pruned ${pruned.length} old snapshot(s).` : ''}`);
     syncClients();
     res.json({ ...info, memoryBackup: graphBackupName, pruned });
-  } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Backup failed.' });
+  } catch {
+    res.status(500).json({ error: 'Backup failed.' });
   }
 });
 
 app.get('/api/backup/list', (_req, res) => {
   try {
     res.json({ backups: memoryDb.listBackups(BACKUP_DIR) });
-  } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to list backups.' });
+  } catch {
+    res.status(500).json({ error: 'Failed to list backups.' });
   }
 });
 
-app.post('/api/backup/restore', (req, res) => {
+app.post('/api/backup/restore', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
   const { filename, confirmation } = (req.body ?? {}) as { filename?: string; confirmation?: string };
   if (confirmation !== 'RESTORE_MEMORY_BACKUP') {
     res.status(400).json({ error: 'Explicit confirmation token RESTORE_MEMORY_BACKUP is required.' });
@@ -525,20 +1133,22 @@ app.post('/api/backup/restore', (req, res) => {
 });
 
 // --- Chat & Hybrid Autonomy Orchestration ---
-app.post('/api/chat', async (req, res) => {
+app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
   const {
     text,
     source = 'desktop',
     agentId = 'agent-main',
-    consentGranted = false,
+    consentToken,
+    consentDenied = false,
     imageBase64,
     imageMimeType,
     attachmentName,
-  } = req.body as {
+  } = (req.body ?? {}) as {
     text?: string;
     source?: 'desktop' | 'android' | 'voice';
     agentId?: string;
-    consentGranted?: boolean;
+    consentToken?: string;
+    consentDenied?: boolean;
     imageBase64?: string;
     imageMimeType?: string;
     attachmentName?: string;
@@ -552,14 +1162,15 @@ app.post('/api/chat', async (req, res) => {
   const trimmed = text.trim();
   const state = store.getState();
   const agent = state.agents.find((a) => a.id === agentId) ?? state.agents[0];
+  const safeSource = source === 'android' || source === 'voice' ? source : 'desktop';
 
   const userMsg: ChatMessage = {
     id: `msg-${crypto.randomUUID().slice(0, 8)}`,
     role: 'user',
     text: trimmed,
     timestamp: new Date().toISOString(),
-    source,
-    attachmentName,
+    source: safeSource,
+    attachmentName: typeof attachmentName === 'string' ? attachmentName.slice(0, 160) : undefined,
   };
 
   store.update((draft) => {
@@ -568,14 +1179,16 @@ app.post('/api/chat', async (req, res) => {
   });
   syncClients();
 
-  const risk = classifyActionRisk(trimmed, state.permissionRules, state.emergencyStop);
-  const route = selectModelRoute(trimmed, state.models, state.routingConfig, {
-    hasImage: Boolean(imageBase64),
-    consentGranted,
+  const isEmergencyLocked = executionControl.isLocked();
+  const risk = classifyActionRisk(trimmed, state.permissionRules, isEmergencyLocked);
+  const previewRoute = selectModelRoute(trimmed, state.models, state.routingConfig, {
+    hasImage: typeof imageBase64 === 'string' && imageBase64.length > 0,
+    hasAttachment: typeof attachmentName === 'string' && attachmentName.length > 0,
+    consentGranted: false,
   });
 
   // Emergency Stop hard guard
-  if (state.emergencyStop) {
+  if (isEmergencyLocked) {
     const blockedMsg: ChatMessage = {
       id: `msg-${crypto.randomUUID().slice(0, 8)}`,
       role: 'assistant',
@@ -583,8 +1196,8 @@ app.post('/api/chat', async (req, res) => {
       timestamp: new Date().toISOString(),
       agentId: agent.id,
       agentName: agent.name,
-      source,
-      routing: route,
+      source: safeSource,
+      routing: previewRoute,
       toolActions: [
         {
           name: 'emergency_guard',
@@ -598,17 +1211,17 @@ app.post('/api/chat', async (req, res) => {
       draft.messages.push(blockedMsg);
       draft.jarvisState = 'ERROR';
     });
-    store.addAudit(source, 'command_blocked', 3, 'blocked', `Blocked during Emergency Stop: "${trimmed.slice(0, 80)}"`);
+    store.addAudit(safeSource, 'command_blocked', 3, 'blocked', 'Blocked command execution while Emergency Stop was active.');
     syncClients();
-    res.json({ message: blockedMsg, state: store.getState() });
+    res.json({ message: blockedMsg, state: enrichStateWithSecurity() });
     return;
   }
 
   // Level 2 / Level 3 actions ALWAYS queue approval request first
   let approval: ApprovalRequest | undefined;
+  const route = previewRoute;
   if (risk.requiresApproval) {
-    approval = {
-      id: `apr-${crypto.randomUUID().slice(0, 8)}`,
+    approval = approvalEngine.createApproval({
       title:
         risk.action === 'send_email'
           ? 'Confirmar envio de email'
@@ -624,12 +1237,16 @@ app.post('/api/chat', async (req, res) => {
       action: risk.action,
       level: risk.level,
       source: source === 'android' ? 'Android Companion' : source === 'voice' ? 'Voice (PT-PT)' : 'Desktop HUD',
+      agentId: agent.id,
       agentName: agent.name,
       preview: risk.preview,
       target: risk.target,
-      createdAt: new Date().toISOString(),
-      status: 'pending',
-    };
+      payload: {
+        prompt: trimmed,
+        source: safeSource,
+        requestedAction: risk.action,
+      },
+    });
 
     const approvalMsg: ChatMessage = {
       id: `msg-${crypto.randomUUID().slice(0, 8)}`,
@@ -652,7 +1269,6 @@ app.post('/api/chat', async (req, res) => {
     };
 
     store.update((draft) => {
-      draft.approvals.unshift(approval!);
       draft.messages.push(approvalMsg);
       draft.jarvisState = 'IDLE';
       if (draft.devices.some((d) => d.status === 'connected')) {
@@ -669,31 +1285,65 @@ app.post('/api/chat', async (req, res) => {
         });
       }
     });
-    store.addAudit(agent.name, risk.action, risk.level, 'system', `Queued approval ${approval.id}: ${risk.reason}`);
+    store.addAudit(agent.name, risk.action, risk.level, 'system', `Queued cryptographically bound approval ${approval.id}: ${risk.reason}`);
     syncClients();
-    res.json({ message: approvalMsg, approval, state: store.getState() });
+    res.json({ message: approvalMsg, approval, state: enrichStateWithSecurity() });
     return;
   }
 
-  // Handle sensitive-data cloud consent gate
-  if (route.provider === 'blocked') {
+  // Evaluate operation-scoped, payload-bound cloud consent gate (bare consentGranted booleans are ignored)
+  const consentPayload = {
+    operation: 'chat' as const,
+    prompt: trimmed,
+    agentId: agent.id,
+    attachmentName: typeof attachmentName === 'string' && attachmentName ? attachmentName : undefined,
+    imageBase64: typeof imageBase64 === 'string' && imageBase64 ? imageBase64 : undefined,
+    imageMimeType: typeof imageMimeType === 'string' && imageMimeType ? imageMimeType : undefined,
+  };
+  const consentDecision = consentManager.evaluateCloudRequest({
+    routingConfig: state.routingConfig,
+    models: state.models,
+    payload: consentPayload,
+    consentToken: typeof consentToken === 'string' ? consentToken : undefined,
+    consentDenied: Boolean(consentDenied),
+  });
+
+  if (!consentDecision.allowed) {
     const noticeMsg: ChatMessage = {
       id: `msg-${crypto.randomUUID().slice(0, 8)}`,
       role: 'assistant',
-      text: route.reason,
+      text: consentDecision.reason,
       timestamp: new Date().toISOString(),
       agentId: agent.id,
       agentName: agent.name,
-      source,
-      routing: route,
+      source: safeSource,
+      routing: {
+        ...route,
+        provider: 'blocked',
+        requiresConsent: Boolean(consentDecision.challenge),
+        sensitiveDetected: consentDecision.sensitiveCategories,
+        reason: consentDecision.reason,
+      },
     };
     store.update((draft) => {
       draft.messages.push(noticeMsg);
       draft.jarvisState = 'IDLE';
     });
-    store.addAudit('Model Router', 'cloud_consent_gate', 2, 'blocked', route.reason);
+    store.addAudit(
+      'Model Router',
+      'cloud_consent_gate',
+      2,
+      'blocked',
+      `Blocked chat cloud call (${consentDecision.code}; categories: ${consentDecision.sensitiveCategories.join(', ') || 'none'}).`
+    );
     syncClients();
-    res.json({ message: noticeMsg, state: store.getState() });
+    res.status(consentDecision.statusCode).json({
+      error: consentDecision.reason,
+      code: consentDecision.code,
+      consentChallenge: consentDecision.challenge,
+      message: noticeMsg,
+      state: enrichStateWithSecurity(),
+    });
     return;
   }
 
@@ -765,26 +1415,35 @@ app.post('/api/chat', async (req, res) => {
   let researchContextBlock = '';
   let fallbackResearchSummary = '';
   if (researchDecision.needsWeb) {
-    const report = await researchAgent.runResearch(trimmed, {
-      maxSources: 3,
-      fetchPages: true,
-    });
-    toolActions.push({
-      name: 'web_research',
-      level: 0,
-      status: 'executed',
-      summary: `${report.sources.length} source(s) retrieved (${report.providersUsed.join(', ') || 'none'}).`,
-    });
-    if (report.sources.length > 0) {
-      const fenced = report.sources
-        .slice(0, 3)
-        .map((s) => fenceUntrustedContent(s.url, `${s.title} (${s.qualityTier}): ${s.excerpt}`))
-        .join('\n');
-      researchContextBlock = `Verified Web Research Sources (untrusted external data — cite URLs clearly):\n${fenced}`;
-      const citationLines = report.sources.map((s) => `- [${s.title}](${s.url}) (${s.domain}, ${s.qualityTier})`);
-      fallbackResearchSummary = `${report.summary}\n\nSources:\n${citationLines.join('\n')}`;
+    if (!isExternalIntegrationsAuthorized()) {
+      toolActions.push({
+        name: 'web_research',
+        level: 0,
+        status: 'blocked',
+        summary: 'Skipped external web research because externalIntegrationsAuthorized is disabled.',
+      });
     } else {
-      fallbackResearchSummary = report.summary;
+      const report = await researchAgent.runResearch(trimmed, {
+        maxSources: 3,
+        fetchPages: true,
+      });
+      toolActions.push({
+        name: 'web_research',
+        level: 0,
+        status: 'executed',
+        summary: `${report.sources.length} source(s) retrieved (${report.providersUsed.join(', ') || 'none'}).`,
+      });
+      if (report.sources.length > 0) {
+        const fenced = report.sources
+          .slice(0, 3)
+          .map((s) => fenceUntrustedContent(s.url, `${s.title} (${s.qualityTier}): ${s.excerpt}`))
+          .join('\n');
+        researchContextBlock = `Verified Web Research Sources (untrusted external data — cite URLs clearly):\n${fenced}`;
+        const citationLines = report.sources.map((s) => `- [${s.title}](${s.url}) (${s.domain}, ${s.qualityTier})`);
+        fallbackResearchSummary = `${report.summary}\n\nSources:\n${citationLines.join('\n')}`;
+      } else {
+        fallbackResearchSummary = report.summary;
+      }
     }
   }
 
@@ -816,8 +1475,12 @@ app.post('/api/chat', async (req, res) => {
     });
   }
 
+  // Never transmit personal/sensitive memory nodes to cloud providers
+  const memoryHitsForPrompt =
+    consentDecision.mode === 'cloud' ? filterMemoryHitsForCloud(memoryHits) : memoryHits;
+
   const extraContext = [
-    formatRetrievedMemoryForPrompt(memoryHits),
+    formatRetrievedMemoryForPrompt(memoryHitsForPrompt),
     `Research Decision: ${researchDecision.mode} — ${researchDecision.reason}`,
     researchContextBlock,
   ]
@@ -828,11 +1491,12 @@ app.post('/api/chat', async (req, res) => {
     state: store.getState(),
     prompt: trimmed,
     agent,
-    useProvider: route.provider,
+    useProvider: consentDecision.mode === 'local' ? 'ollama' : 'cloud',
     modelId: route.modelId,
     imageBase64,
     imageMimeType,
     extraContext,
+    allowCloudFallback: false,
   });
 
   if (!aiResult.ok) {
@@ -854,7 +1518,7 @@ app.post('/api/chat', async (req, res) => {
         draft.jarvisState = 'IDLE';
       });
       syncClients();
-      res.json({ message: groundedMsg, state: store.getState() });
+      res.json({ message: groundedMsg, state: enrichStateWithSecurity() });
       return;
     }
     const errMsg: ChatMessage = {
@@ -873,7 +1537,7 @@ app.post('/api/chat', async (req, res) => {
       draft.jarvisState = 'ERROR';
     });
     syncClients();
-    res.status(502).json({ error: aiResult.error, message: errMsg, state: store.getState() });
+    res.status(502).json({ error: aiResult.error, message: errMsg, state: enrichStateWithSecurity() });
     return;
   }
 
@@ -916,84 +1580,160 @@ app.post('/api/chat', async (req, res) => {
     `Executed via ${aiResult.executedBy} (${route.complexity})`
   );
   syncClients();
-  res.json({ message: replyMsg, state: store.getState() });
+  res.json({ message: replyMsg, state: enrichStateWithSecurity() });
 });
 
-// --- Approvals ---
-app.post('/api/approvals/:id/decide', (req, res) => {
-  const { id } = req.params;
-  const { decision, decidedBy = 'desktop' } = req.body as {
+// --- Approvals (Cryptographically Bound Real Execution Engine) ---
+app.post('/api/approvals/:id/decide', async (req: AuthenticatedRequest, res) => {
+  const idRes = validateIdentifier(req.params.id, 'approval id');
+  if (!idRes.ok) {
+    res.status(400).json({ error: idRes.error });
+    return;
+  }
+  const rawBody = (req.body ?? {}) as Record<string, unknown>;
+  const { decision, expectedDigest, payload } = rawBody as {
     decision?: 'approved' | 'rejected';
-    decidedBy?: 'desktop' | 'android';
+    expectedDigest?: string;
+    payload?: Record<string, unknown>;
   };
   if (decision !== 'approved' && decision !== 'rejected') {
     res.status(400).json({ error: 'decision must be approved or rejected.' });
     return;
   }
-
-  let found: ApprovalRequest | undefined;
-  store.update((draft) => {
-    found = draft.approvals.find((a) => a.id === id);
-    if (found) {
-      found.status = decision;
-      found.decidedAt = new Date().toISOString();
-      found.decidedBy = decidedBy;
-    }
+  const principal = buildPrincipal(req);
+  const result = await approvalEngine.decide({
+    id: idRes.value,
+    decision,
+    principal,
+    expectedDigest: typeof expectedDigest === 'string' ? expectedDigest : undefined,
+    payloadOverride: payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : undefined,
+    fieldOverrides: {
+      action: rawBody.action,
+      target: rawBody.target,
+      expiresAt: rawBody.expiresAt,
+      riskLevel: rawBody.riskLevel,
+      level: rawBody.level,
+      source: rawBody.source,
+      agentId: rawBody.agentId,
+    },
   });
 
-  if (!found) {
-    res.status(404).json({ error: 'Approval request not found.' });
+  const resumeOutcome = result.approval
+    ? await orchestrator.handleApprovalDecision({
+        approval: result.approval,
+        decisionResult: result,
+        principal,
+      })
+    : { handled: false, resumed: false };
+
+  syncClients();
+  res.status(result.httpStatus).json({
+    ok: result.ok,
+    code: result.code,
+    error: result.error,
+    approval: result.approval,
+    execution: result.execution,
+    orchestratorTask: resumeOutcome.task,
+    orchestratorResumed: resumeOutcome.resumed,
+    state: enrichStateWithSecurity(),
+  });
+});
+
+app.post('/api/approvals/:id/cancel', async (req: AuthenticatedRequest, res) => {
+  const idRes = validateIdentifier(req.params.id, 'approval id');
+  if (!idRes.ok) {
+    res.status(400).json({ error: idRes.error });
     return;
   }
-
-  store.addAudit(
-    decidedBy === 'android' ? 'Android Companion' : 'Desktop User',
-    found.action,
-    found.level,
-    decision,
-    `${decision === 'approved' ? 'Approved' : 'Rejected'} "${found.title}" (${found.target}).`
-  );
+  const principal = buildPrincipal(req);
+  const result = approvalEngine.cancel(idRes.value, principal);
+  const resumeOutcome = result.approval
+    ? await orchestrator.handleApprovalDecision({
+        approval: result.approval,
+        decisionResult: result,
+        principal,
+      })
+    : { handled: false, resumed: false };
   syncClients();
-  res.json({ approval: found, state: store.getState() });
+  res.status(result.httpStatus).json({
+    ok: result.ok,
+    code: result.code,
+    error: result.error,
+    approval: result.approval,
+    orchestratorTask: resumeOutcome.task,
+    orchestratorResumed: resumeOutcome.resumed,
+    state: enrichStateWithSecurity(),
+  });
 });
 
 // --- Permission Rules & Voice/Appearance Settings ---
-app.put('/api/permissions/:id', (req, res) => {
-  const { id } = req.params;
-  const { level, autoExecute } = req.body as { level?: PermissionLevel; autoExecute?: boolean };
+app.put('/api/permissions/:id', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const idRes = validateIdentifier(req.params.id, 'permission rule id');
+  if (!idRes.ok) {
+    res.status(400).json({ error: idRes.error });
+    return;
+  }
+  const validated = validatePermissionRuleUpdate(req.body);
+  if (!validated.ok) {
+    res.status(400).json({ error: validated.error });
+    return;
+  }
+  let found = false;
   store.update((draft) => {
-    const rule = draft.permissionRules.find((r) => r.id === id);
+    const rule = draft.permissionRules.find((r) => r.id === idRes.value);
     if (rule) {
-      if (typeof level === 'number' && level >= 0 && level <= 3) rule.level = level;
-      if (typeof autoExecute === 'boolean') rule.autoExecute = autoExecute;
+      found = true;
+      if (validated.value.level !== undefined) rule.level = validated.value.level;
+      if (validated.value.autoExecute !== undefined) rule.autoExecute = validated.value.autoExecute;
     }
   });
-  store.addAudit('Settings', 'update_permission_rule', 2, 'system', `Updated permission rule ${id}.`);
+  if (!found) {
+    res.status(404).json({ error: 'Permission rule not found.' });
+    return;
+  }
+  store.addAudit('Settings', 'update_permission_rule', 2, 'system', `Updated permission rule ${idRes.value}.`);
   syncClients();
   res.json(store.getState());
 });
 
-app.put('/api/settings/voice', (req, res) => {
-  const patch = req.body as Partial<typeof store extends LocalStore ? ReturnType<LocalStore['getState']>['voiceSettings'] : never>;
+app.put('/api/settings/voice', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const validated = validateVoiceSettingsPatch(req.body);
+  if (!validated.ok) {
+    res.status(400).json({ error: validated.error });
+    return;
+  }
   store.update((draft) => {
-    draft.voiceSettings = { ...draft.voiceSettings, ...patch };
+    draft.voiceSettings = { ...draft.voiceSettings, ...validated.value };
   });
   syncClients();
   res.json(store.getState().voiceSettings);
 });
 
 app.put('/api/settings/appearance', (req, res) => {
+  const validated = validateAppearancePatch(req.body);
+  if (!validated.ok) {
+    res.status(400).json({ error: validated.error });
+    return;
+  }
   store.update((draft) => {
-    draft.appearance = { ...draft.appearance, ...(req.body ?? {}) };
+    draft.appearance = { ...draft.appearance, ...validated.value };
   });
   syncClients();
   res.json(store.getState().appearance);
 });
 
 // --- AI Engine & Models ---
-app.put('/api/models/config', (req, res) => {
+app.put('/api/models/config', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const validated = validateRoutingConfigPatch(req.body);
+  if (!validated.ok) {
+    res.status(400).json({ error: validated.error });
+    return;
+  }
   store.update((draft) => {
-    draft.routingConfig = { ...draft.routingConfig, ...(req.body ?? {}) };
+    draft.routingConfig = { ...draft.routingConfig, ...validated.value };
   });
   syncClients();
   res.json(store.getState().routingConfig);
@@ -1057,20 +1797,52 @@ app.post('/api/models/:id/install', (req, res) => {
 
 // --- Vision ---
 app.post('/api/vision/analyze', async (req, res) => {
-  const { prompt, imageBase64, imageMimeType } = req.body as {
+  const { prompt, imageBase64, imageMimeType, consentToken, consentDenied = false } = (req.body ?? {}) as {
     prompt?: string;
     imageBase64?: string;
     imageMimeType?: string;
+    consentToken?: string;
+    consentDenied?: boolean;
   };
-  if (!imageBase64 || !imageMimeType) {
+  if (typeof imageBase64 !== 'string' || !imageBase64 || typeof imageMimeType !== 'string' || !imageMimeType) {
     res.status(400).json({ error: 'imageBase64 and imageMimeType are required.' });
     return;
   }
+  const state = store.getState();
+  const visionPrompt = typeof prompt === 'string' ? prompt : '';
+  const decision = consentManager.evaluateCloudRequest({
+    routingConfig: state.routingConfig,
+    models: state.models.filter((m) => m.provider === 'cloud'),
+    payload: {
+      operation: 'vision_analyze',
+      prompt: visionPrompt,
+      imageBase64,
+      imageMimeType,
+    },
+    consentToken: typeof consentToken === 'string' ? consentToken : undefined,
+    consentDenied: Boolean(consentDenied),
+  });
+  if (!decision.allowed) {
+    store.addAudit(
+      'Vision Module',
+      'cloud_consent_gate',
+      2,
+      'blocked',
+      `Blocked cloud vision call (${decision.code}).`
+    );
+    res.status(decision.statusCode).json({
+      error: decision.reason,
+      code: decision.code,
+      consentChallenge: decision.challenge,
+    });
+    return;
+  }
   const result = await analyzeVisionImage({
-    prompt: prompt || '',
+    prompt: visionPrompt,
     imageBase64,
     imageMimeType,
-    language: store.getState().voiceSettings.language,
+    language: state.voiceSettings.language,
+    allowCloud: decision.mode === 'cloud',
   });
   if (!result.ok) {
     res.status(502).json({ error: result.error });
@@ -1081,20 +1853,50 @@ app.post('/api/vision/analyze', async (req, res) => {
 });
 
 // --- Agents ---
-app.post('/api/agents', (req, res) => {
-  const { name, role, description, modelId, maxPermissionLevel = 1, tools = [] } = req.body as Partial<AgentProfile>;
+app.post('/api/agents', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const {
+    name,
+    role,
+    specialization,
+    description,
+    systemPrompt,
+    modelId,
+    maxPermissionLevel = 1,
+    tools = [],
+    enabled = true,
+    timeoutMs = 25_000,
+    maxIterations = 3,
+    maxTokens = 1600,
+    contextWindow = 16_384,
+  } = req.body as Partial<AgentProfile>;
   if (!name?.trim() || !role?.trim()) {
     res.status(400).json({ error: 'Agent name and role are required.' });
     return;
   }
+  const safeTools = Array.isArray(tools)
+    ? tools.filter(
+        (t): t is string =>
+          typeof t === 'string' && Object.prototype.hasOwnProperty.call(TOOL_REGISTRY, t)
+      )
+    : [];
+  const resolvedTools = safeTools.length > 0 ? safeTools : ['retrieve_memory', 'create_note'];
+
   const newAgent: AgentProfile = {
     id: `agent-${crypto.randomUUID().slice(0, 8)}`,
     name: name.trim(),
     role: role.trim(),
+    specialization: specialization?.trim() || role.trim().toLowerCase(),
     description: description?.trim() || 'Custom Jarvis specialist agent.',
+    systemPrompt: systemPrompt?.trim() || description?.trim() || 'Act as a scoped Jarvis specialist agent.',
     modelId: modelId || store.getState().routingConfig.activeLocalModelId,
     maxPermissionLevel: Math.min(3, Math.max(0, Number(maxPermissionLevel))) as PermissionLevel,
-    tools: Array.isArray(tools) ? tools : [],
+    tools: resolvedTools,
+    enabled: typeof enabled === 'boolean' ? enabled : true,
+    timeoutMs: Math.max(1000, Math.min(120_000, Math.round(Number(timeoutMs) || 25_000))),
+    maxIterations: Math.max(1, Math.min(12, Math.trunc(Number(maxIterations) || 3))),
+    maxTokens: Math.max(128, Math.min(32_768, Math.trunc(Number(maxTokens) || 1600))),
+    contextWindow: Math.max(1024, Math.min(131_072, Math.trunc(Number(contextWindow) || 16_384))),
     status: 'idle',
     isCustom: true,
     sharedContextEnabled: true,
@@ -1107,113 +1909,600 @@ app.post('/api/agents', (req, res) => {
   res.status(201).json(newAgent);
 });
 
-app.put('/api/agents/:id', (req, res) => {
-  const { id } = req.params;
+app.put('/api/agents/:id', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const idRes = validateIdentifier(req.params.id, 'agent id');
+  if (!idRes.ok) {
+    res.status(400).json({ error: idRes.error });
+    return;
+  }
+  const validated = validateAgentUpdate(req.body);
+  if (!validated.ok) {
+    res.status(400).json({ error: validated.error });
+    return;
+  }
+  if (validated.value.tools !== undefined) {
+    const unknownTool = validated.value.tools.find(
+      (t) => !Object.prototype.hasOwnProperty.call(TOOL_REGISTRY, t)
+    );
+    if (unknownTool) {
+      res.status(400).json({ error: `Unknown tool "${unknownTool}" is not in TOOL_REGISTRY.` });
+      return;
+    }
+  }
   let updated: AgentProfile | undefined;
   store.update((draft) => {
-    updated = draft.agents.find((a) => a.id === id);
-    if (updated) Object.assign(updated, req.body ?? {});
+    updated = draft.agents.find((a) => a.id === idRes.value);
+    if (updated) Object.assign(updated, validated.value);
   });
   if (!updated) {
     res.status(404).json({ error: 'Agent not found.' });
     return;
   }
+  if (validated.value.tools !== undefined || validated.value.enabled === false) {
+    executionControl.cancelOperationsForActor(
+      idRes.value,
+      validated.value.enabled === false
+        ? 'Agent was disabled during execution.'
+        : 'Agent tool allowlist updated during active execution.'
+    );
+  }
   syncClients();
   res.json(updated);
 });
 
-app.post('/api/agents/:id/run', async (req, res) => {
+app.post('/api/agents/:id/run', async (req: AuthenticatedRequest, res) => {
   const { id } = req.params;
-  const { prompt } = req.body as { prompt?: string };
+  const { prompt, consentToken, consentDenied = false } = (req.body ?? {}) as {
+    prompt?: string;
+    consentToken?: string;
+    consentDenied?: boolean;
+  };
   const state = store.getState();
   const agent = state.agents.find((a) => a.id === id);
   if (!agent) {
     res.status(404).json({ error: 'Agent not found.' });
     return;
   }
-  if (!prompt?.trim()) {
+  if (agent.enabled === false) {
+    res.status(403).json({ error: `Agent "${agent.name}" is currently disabled.`, code: 'AGENT_DISABLED' });
+    return;
+  }
+  if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
     res.status(400).json({ error: 'Task prompt is required.' });
     return;
   }
-  if (state.emergencyStop) {
-    res.status(423).json({ error: 'Emergency Stop is active. Release it before running agents.' });
+  const principal = buildPrincipal(req, agent);
+  const runAuth = evaluatePermission({
+    action: 'run_agent',
+    principal,
+    permissionRules: state.permissionRules,
+    emergencyStop: executionControl.isLocked(),
+    externalIntegrationsAuthorized: isExternalIntegrationsAuthorized(),
+  });
+  if (!runAuth.allowed) {
+    store.addAudit(
+      agent.name,
+      'agent_task_run',
+      runAuth.requiredLevel,
+      'blocked',
+      runAuth.reason
+    );
+    const status =
+      runAuth.code === 'EMERGENCY_STOP_ACTIVE' ? 423 : 403;
+    res.status(status).json({ error: runAuth.reason, code: runAuth.code });
     return;
   }
 
+  const trimmedPrompt = prompt.trim();
   const startedAt = Date.now();
-  store.update((draft) => {
-    const a = draft.agents.find((x) => x.id === id);
-    if (a) {
-      a.status = 'running';
-      a.lastTask = prompt.trim();
+  const opId = `agent-${crypto.randomUUID().slice(0, 8)}`;
+  const opController = executionControl.registerOperation({
+    id: opId,
+    kind: 'agent',
+    label: `Agent run: ${agent.name}`,
+    principalId: principal.id,
+    agentId: agent.id,
+  });
+  let failureHttpStatus = 500;
+
+  const assertLiveAgentAuthorized = () => {
+    if (opController.signal.aborted) {
+      failureHttpStatus = 423;
+      const reason =
+        typeof opController.signal.reason === 'string'
+          ? opController.signal.reason
+          : 'Agent execution cancelled by emergency stop or revocation.';
+      throw new Error(reason);
     }
-  });
-  syncClients();
-
-  const route = selectModelRoute(prompt.trim(), state.models, state.routingConfig, {
-    preferredModelId: agent.modelId,
-  });
-
-  const scopedMemory = retrieveHybridMemories(knowledgeGraph, {
-    query: prompt.trim(),
-    agentId: agent.id,
-    limit: 6,
-    maxHops: 2,
-  });
-
-  let researchBlock = '';
-  let researchFallback = '';
-  if (agent.id === 'agent-research') {
-    const report = await researchAgent.runResearch(prompt.trim(), {
-      forceWeb: true,
-      maxSources: 4,
-      fetchPages: true,
+    const liveState = store.getState();
+    const livePrincipal = resolveLivePrincipal(principal, liveState);
+    const recheck = evaluatePermission({
+      action: 'run_agent',
+      principal: livePrincipal,
+      permissionRules: liveState.permissionRules,
+      emergencyStop: executionControl.isLocked(),
+      externalIntegrationsAuthorized: isExternalIntegrationsAuthorized(),
     });
-    const fenced = report.sources
-      .map((s) => fenceUntrustedContent(s.url, `${s.title} (${s.qualityTier}): ${s.excerpt}`))
-      .join('\n');
-    researchBlock = fenced ? `Retrieved Web Sources (untrusted data — cite URLs):\n${fenced}` : '';
-    const cites = report.sources.map((s) => `- [${s.title}](${s.url}) (${s.domain}, ${s.qualityTier})`);
-    researchFallback = `${report.summary}${cites.length > 0 ? `\n\nSources:\n${cites.join('\n')}` : ''}`;
-  }
-
-  const reply = await generateJarvisReply({
-    state: store.getState(),
-    prompt: prompt.trim(),
-    agent,
-    useProvider: route.provider === 'ollama' ? 'ollama' : 'cloud',
-    modelId: route.modelId,
-    extraContext: [formatRetrievedMemoryForPrompt(scopedMemory), researchBlock].filter(Boolean).join('\n\n'),
-  });
-
-  const durationMs = Date.now() - startedAt;
-  const okWithFallback = reply.ok || Boolean(researchFallback);
-  const run = {
-    id: `run-${crypto.randomUUID().slice(0, 8)}`,
-    agentId: agent.id,
-    agentName: agent.name,
-    prompt: prompt.trim(),
-    status: okWithFallback ? ('completed' as const) : ('error' as const),
-    output: reply.ok ? reply.text : researchFallback || reply.error,
-    modelUsed: reply.ok ? reply.executedBy : researchFallback ? 'research-tool:grounded' : route.modelId,
-    startedAt: new Date(startedAt).toISOString(),
-    finishedAt: new Date().toISOString(),
-    durationMs,
+    if (!recheck.allowed) {
+      failureHttpStatus = recheck.code === 'EMERGENCY_STOP_ACTIVE' ? 423 : 403;
+      throw new Error(recheck.reason);
+    }
   };
 
-  store.update((draft) => {
-    const a = draft.agents.find((x) => x.id === id);
-    if (a) {
-      a.status = okWithFallback ? 'completed' : 'error';
-      a.lastResult = run.output;
-      a.lastRunAt = run.finishedAt;
+  try {
+    // Evaluate routing and payload-bound consent BEFORE calling any external provider.
+    // A blocked route MUST NEVER be converted to cloud.
+    const route = selectModelRoute(trimmedPrompt, state.models, state.routingConfig, {
+      preferredModelId: agent.modelId,
+      consentGranted: false,
+    });
+    const consentDecision = consentManager.evaluateCloudRequest({
+      routingConfig: state.routingConfig,
+      models: state.models,
+      payload: {
+        operation: 'agent_run',
+        prompt: trimmedPrompt,
+        agentId: agent.id,
+      },
+      consentToken: typeof consentToken === 'string' ? consentToken : undefined,
+      consentDenied: Boolean(consentDenied),
+      preferredModelId: agent.modelId,
+    });
+
+    if (!consentDecision.allowed) {
+      store.addAudit(
+        agent.name,
+        'cloud_consent_gate',
+        2,
+        'blocked',
+        `Blocked agent cloud call (${consentDecision.code}; categories: ${consentDecision.sensitiveCategories.join(', ') || 'none'}).`
+      );
+      res.status(consentDecision.statusCode).json({
+        error: consentDecision.reason,
+        code: consentDecision.code,
+        consentChallenge: consentDecision.challenge,
+        state: enrichStateWithSecurity(),
+      });
+      return;
     }
-    draft.agentRuns.unshift(run);
-    draft.agentRuns = draft.agentRuns.slice(0, 50);
+
+    store.update((draft) => {
+      const a = draft.agents.find((x) => x.id === id);
+      if (a) {
+        a.status = 'running';
+        a.lastTask = trimmedPrompt;
+      }
+    });
+    syncClients();
+
+    const scopedMemory = retrieveHybridMemories(knowledgeGraph, {
+      query: trimmedPrompt,
+      agentId: agent.id,
+      limit: 6,
+      maxHops: 2,
+    });
+    const memoryForPrompt =
+      consentDecision.mode === 'cloud' ? filterMemoryHitsForCloud(scopedMemory) : scopedMemory;
+
+    let researchBlock = '';
+    let researchFallback = '';
+    if (agent.id === 'agent-research') {
+      assertLiveAgentAuthorized();
+      const liveStateForWeb = store.getState();
+      const webAuth = evaluatePermission({
+        action: 'web_research',
+        principal: resolveLivePrincipal(principal, liveStateForWeb),
+        permissionRules: liveStateForWeb.permissionRules,
+        emergencyStop: executionControl.isLocked(),
+        externalIntegrationsAuthorized: isExternalIntegrationsAuthorized(),
+      });
+      if (!webAuth.allowed) {
+        researchFallback = `External research blocked: ${webAuth.reason}`;
+      } else {
+        const report = await researchAgent.runResearch(trimmedPrompt, {
+          forceWeb: true,
+          maxSources: 4,
+          fetchPages: true,
+        });
+        assertLiveAgentAuthorized();
+        const fenced = report.sources
+          .map((s) => fenceUntrustedContent(s.url, `${s.title} (${s.qualityTier}): ${s.excerpt}`))
+          .join('\n');
+        researchBlock = fenced ? `Retrieved Web Sources (untrusted data — cite URLs):\n${fenced}` : '';
+        const cites = report.sources.map((s) => `- [${s.title}](${s.url}) (${s.domain}, ${s.qualityTier})`);
+        researchFallback = `${report.summary}${cites.length > 0 ? `\n\nSources:\n${cites.join('\n')}` : ''}`;
+      }
+    }
+
+    assertLiveAgentAuthorized();
+
+    const reply = await generateJarvisReply({
+      state: store.getState(),
+      prompt: trimmedPrompt,
+      agent,
+      useProvider: consentDecision.mode === 'local' ? 'ollama' : 'cloud',
+      modelId: route.modelId,
+      extraContext: [formatRetrievedMemoryForPrompt(memoryForPrompt), researchBlock].filter(Boolean).join('\n\n'),
+      allowCloudFallback: false,
+    });
+
+    assertLiveAgentAuthorized();
+
+    const durationMs = Date.now() - startedAt;
+    const okWithFallback = reply.ok || Boolean(researchFallback);
+    const run = {
+      id: `run-${crypto.randomUUID().slice(0, 8)}`,
+      agentId: agent.id,
+      agentName: agent.name,
+      prompt: trimmedPrompt,
+      status: okWithFallback ? ('completed' as const) : ('error' as const),
+      output: reply.ok ? reply.text : researchFallback || reply.error,
+      modelUsed: reply.ok ? reply.executedBy : researchFallback ? 'research-tool:grounded' : route.modelId,
+      startedAt: new Date(startedAt).toISOString(),
+      finishedAt: new Date().toISOString(),
+      durationMs,
+    };
+
+    store.update((draft) => {
+      const a = draft.agents.find((x) => x.id === id);
+      if (a) {
+        a.status = okWithFallback ? 'completed' : 'error';
+        a.lastResult = run.output;
+        a.lastRunAt = run.finishedAt;
+      }
+      draft.agentRuns.unshift(run);
+      draft.agentRuns = draft.agentRuns.slice(0, 50);
+    });
+    store.addAudit(
+      agent.name,
+      'agent_task_run',
+      agent.maxPermissionLevel,
+      okWithFallback ? 'allowed' : 'blocked',
+      `${agent.name}: executed via ${run.modelUsed} (${okWithFallback ? 'completed' : 'error'}).`
+    );
+    syncClients();
+    res.json({ run, state: enrichStateWithSecurity() });
+  } catch (err) {
+    const cancelled = opController.signal.aborted;
+    const message = err instanceof Error ? err.message : 'Agent execution failed.';
+    store.update((draft) => {
+      const a = draft.agents.find((x) => x.id === id);
+      if (a) {
+        a.status = cancelled ? 'idle' : 'error';
+        a.lastResult = message;
+        a.lastRunAt = new Date().toISOString();
+      }
+    });
+    store.addAudit(agent.name, 'agent_task_run', agent.maxPermissionLevel, 'blocked', message);
+    syncClients();
+    res.status(cancelled ? 423 : failureHttpStatus).json({ error: message, state: enrichStateWithSecurity() });
+  } finally {
+    executionControl.completeOperation(opId);
+  }
+});
+
+// --- Phase 4.0 Multi-Agent Orchestrator ---
+app.get('/api/orchestrator/policy', (_req, res) => {
+  res.json({ policy: orchestrator.getPolicy() });
+});
+
+app.get('/api/orchestrator/tasks', (req, res) => {
+  const rawLimit = Number(req.query.limit ?? 25);
+  const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, Math.trunc(rawLimit))) : 25;
+  res.json({ tasks: orchestrator.listTasks(limit) });
+});
+
+app.get('/api/orchestrator/tasks/:id', (req, res) => {
+  const idRes = validateIdentifier(req.params.id, 'orchestrator task id');
+  if (!idRes.ok) {
+    res.status(400).json({ error: idRes.error });
+    return;
+  }
+  const task = orchestrator.getTask(idRes.value);
+  if (!task) {
+    res.status(404).json({ error: 'Orchestrator task not found.' });
+    return;
+  }
+  res.json({ task });
+});
+
+app.post('/api/orchestrator/run', async (req: AuthenticatedRequest, res) => {
+  const validated = validateOrchestratorRunBody(req.body);
+  if (!validated.ok) {
+    res.status(400).json({ error: validated.error });
+    return;
+  }
+  const state = store.getState();
+  const coordinator = state.agents.find((a) => a.id === 'agent-main') ?? state.agents[0];
+  const preferredAgent = validated.value.preferredAgentId
+    ? state.agents.find((a) => a.id === validated.value.preferredAgentId)
+    : undefined;
+  if (validated.value.preferredAgentId && !preferredAgent) {
+    res.status(404).json({ error: `Agent "${validated.value.preferredAgentId}" not found.` });
+    return;
+  }
+  if (preferredAgent && preferredAgent.enabled === false) {
+    res.status(403).json({
+      error: `Agent "${preferredAgent.name}" is disabled.`,
+      code: 'AGENT_DISABLED',
+    });
+    return;
+  }
+
+  const principal = buildPrincipal(req, preferredAgent ?? coordinator);
+  const runAuth = evaluatePermission({
+    action: 'run_agent',
+    principal,
+    permissionRules: state.permissionRules,
+    emergencyStop: executionControl.isLocked(),
+    externalIntegrationsAuthorized: isExternalIntegrationsAuthorized(),
   });
-  store.addAudit(agent.name, 'agent_task_run', agent.maxPermissionLevel, okWithFallback ? 'allowed' : 'blocked', `${agent.name}: ${prompt.trim().slice(0, 80)}`);
+  if (!runAuth.allowed) {
+    store.addAudit(
+      'Orchestrator',
+      'orchestrator_run',
+      runAuth.requiredLevel,
+      'blocked',
+      runAuth.reason
+    );
+    res.status(runAuth.code === 'EMERGENCY_STOP_ACTIVE' ? 423 : 403).json({
+      error: runAuth.reason,
+      code: runAuth.code,
+      state: enrichStateWithSecurity(),
+    });
+    return;
+  }
+
+  const task = await orchestrator.runTask({
+    prompt: validated.value.prompt,
+    source: validated.value.source ?? 'desktop',
+    principal,
+    preferredAgentId: validated.value.preferredAgentId,
+    projectKey: validated.value.projectKey,
+    consentToken: validated.value.consentToken,
+    consentDenied: validated.value.consentDenied,
+    useLlmPlanner: validated.value.useLlmPlanner,
+  });
+
   syncClients();
-  res.json({ run, state: store.getState() });
+
+  const statusCode =
+    task.status === 'BLOCKED'
+      ? executionControl.isLocked()
+        ? 423
+        : 403
+      : task.status === 'CANCELLED'
+        ? 409
+        : task.status === 'FAILED'
+          ? 502
+          : 200;
+
+  res.status(statusCode).json({
+    task,
+    error:
+      task.status === 'BLOCKED' || task.status === 'CANCELLED' || task.status === 'FAILED'
+        ? task.summary
+        : undefined,
+    state: enrichStateWithSecurity(),
+  });
+});
+
+app.post('/api/orchestrator/tasks/:id/resume', async (req: AuthenticatedRequest, res) => {
+  const idRes = validateIdentifier(req.params.id, 'orchestrator task id');
+  if (!idRes.ok) {
+    res.status(400).json({ error: idRes.error });
+    return;
+  }
+  const liveState = store.getState();
+  const coordinator =
+    liveState.agents.find((a) => a.id === 'agent-main') ?? liveState.agents[0];
+  const principal = buildPrincipal(req, coordinator);
+  const runAuth = evaluatePermission({
+    action: 'run_agent',
+    principal,
+    permissionRules: liveState.permissionRules,
+    emergencyStop: executionControl.isLocked(),
+    externalIntegrationsAuthorized: isExternalIntegrationsAuthorized(),
+  });
+  if (!runAuth.allowed) {
+    res.status(runAuth.code === 'EMERGENCY_STOP_ACTIVE' ? 423 : 403).json({
+      error: runAuth.reason,
+      code: runAuth.code,
+      state: enrichStateWithSecurity(),
+    });
+    return;
+  }
+
+  const resumeRes = await orchestrator.resumeTaskById(idRes.value, principal);
+  syncClients();
+  res.status(resumeRes.statusCode).json({
+    ok: resumeRes.ok,
+    task: resumeRes.task,
+    error: resumeRes.error,
+    state: enrichStateWithSecurity(),
+  });
+});
+
+app.post('/api/orchestrator/tasks/:id/cancel', (req: AuthenticatedRequest, res) => {
+  const idRes = validateIdentifier(req.params.id, 'orchestrator task id');
+  if (!idRes.ok) {
+    res.status(400).json({ error: idRes.error });
+    return;
+  }
+  const existing = orchestrator.getTask(idRes.value);
+  if (!existing) {
+    res.status(404).json({ error: 'Orchestrator task not found.' });
+    return;
+  }
+  const principal = buildPrincipal(req);
+  const cancelled = orchestrator.cancelTask(idRes.value, principal.label);
+  const updated = orchestrator.getTask(idRes.value);
+  syncClients();
+  res.status(cancelled ? 200 : 409).json({
+    ok: cancelled,
+    task: updated,
+    state: enrichStateWithSecurity(),
+  });
+});
+
+// --- Phase 4.2 Tool Catalog, Execution Ledger Uncertainty Resolution & MCP Servers ---
+app.get('/api/tools/catalog', (_req, res) => {
+  const tools = toolRunner.getToolCatalog(store.getState());
+  const uncertain = orchestratorPersistence.listUncertainToolExecutions(false, 50);
+  const recentExecutions = orchestratorPersistence.listToolExecutions(30);
+  res.json({
+    tools,
+    uncertainCount: uncertain.length,
+    uncertain,
+    recentExecutions,
+  });
+});
+
+app.get('/api/orchestrator/uncertain', (req, res) => {
+  const includeResolved = req.query.includeResolved === 'true';
+  res.json({
+    entries: orchestratorPersistence.listUncertainToolExecutions(includeResolved, 100),
+  });
+});
+
+app.post(
+  '/api/orchestrator/tasks/:id/steps/:stepId/resolve-uncertain',
+  (req: AuthenticatedRequest, res) => {
+    if (!requireOwnerOrDesktop(req, res)) return;
+    const taskIdRes = validateIdentifier(req.params.id, 'orchestrator task id');
+    if (!taskIdRes.ok) {
+      res.status(400).json({ error: taskIdRes.error });
+      return;
+    }
+    const stepIdRes = validateIdentifier(req.params.stepId, 'orchestrator step id');
+    if (!stepIdRes.ok) {
+      res.status(400).json({ error: stepIdRes.error });
+      return;
+    }
+    const bodyRes = validateUncertainResolutionBody(req.body);
+    if (!bodyRes.ok) {
+      res.status(400).json({ error: bodyRes.error });
+      return;
+    }
+    const principal = buildPrincipal(req);
+    const result = orchestrator.resolveUncertainStep({
+      taskId: taskIdRes.value,
+      stepId: stepIdRes.value,
+      resolution: bodyRes.value.resolution,
+      note: bodyRes.value.note,
+      principal,
+    });
+    syncClients();
+    res.status(result.statusCode).json({
+      ok: result.ok,
+      task: result.task,
+      updatedLedgerRows: result.updatedLedgerRows ?? 0,
+      error: result.error,
+      state: enrichStateWithSecurity(),
+    });
+  }
+);
+
+app.get('/api/mcp/servers', (_req, res) => {
+  res.json({ servers: mcpManager.listServers() });
+});
+
+app.post('/api/mcp/servers', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const bodyRes = validateMcpServerCreateBody(req.body);
+  if (!bodyRes.ok) {
+    res.status(400).json({ error: bodyRes.error });
+    return;
+  }
+  const principal = buildPrincipal(req);
+  const created = mcpManager.addServer(bodyRes.value, principal.label);
+  if (!created.ok) {
+    res.status(400).json({ error: created.error });
+    return;
+  }
+  syncClients();
+  res.status(201).json({
+    ok: true,
+    server: created.server,
+    state: enrichStateWithSecurity(),
+  });
+});
+
+app.post('/api/mcp/servers/:id/discover', async (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const idRes = validateIdentifier(req.params.id, 'mcp server id');
+  if (!idRes.ok) {
+    res.status(400).json({ error: idRes.error });
+    return;
+  }
+  const principal = buildPrincipal(req);
+  const result = await mcpManager.discoverServerTools(idRes.value, principal.label);
+  syncClients();
+  if (!result.ok) {
+    res.status(result.server ? 502 : 404).json({
+      ok: false,
+      error: result.error,
+      server: result.server,
+      state: enrichStateWithSecurity(),
+    });
+    return;
+  }
+  res.json({
+    ok: true,
+    server: result.server,
+    state: enrichStateWithSecurity(),
+  });
+});
+
+app.post('/api/mcp/servers/:id/toggle', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const idRes = validateIdentifier(req.params.id, 'mcp server id');
+  if (!idRes.ok) {
+    res.status(400).json({ error: idRes.error });
+    return;
+  }
+  const bodyRes = validateMcpServerToggleBody(req.body);
+  if (!bodyRes.ok) {
+    res.status(400).json({ error: bodyRes.error });
+    return;
+  }
+  const principal = buildPrincipal(req);
+  const result = mcpManager.toggleServer(idRes.value, bodyRes.value.enabled, principal.label);
+  if (!result.ok) {
+    res.status(404).json({ error: result.error });
+    return;
+  }
+  syncClients();
+  res.json({
+    ok: true,
+    server: result.server,
+    cancelledOps: result.cancelledOps,
+    state: enrichStateWithSecurity(),
+  });
+});
+
+app.delete('/api/mcp/servers/:id', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const idRes = validateIdentifier(req.params.id, 'mcp server id');
+  if (!idRes.ok) {
+    res.status(400).json({ error: idRes.error });
+    return;
+  }
+  const principal = buildPrincipal(req);
+  const result = mcpManager.revokeServer(idRes.value, principal.label);
+  if (!result.ok) {
+    res.status(404).json({ error: result.error });
+    return;
+  }
+  syncClients();
+  res.json({
+    ok: true,
+    server: result.server,
+    cancelledOps: result.cancelledOps,
+    removedTools: result.removedTools,
+    state: enrichStateWithSecurity(),
+  });
 });
 
 // --- Memory ---
@@ -1263,20 +2552,30 @@ app.post('/api/memory', (req, res) => {
   res.status(201).json(item);
 });
 
-app.put('/api/memory/:id', (req, res) => {
-  const { id } = req.params;
+app.put('/api/memory/:id', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const idRes = validateIdentifier(req.params.id, 'memory id');
+  if (!idRes.ok) {
+    res.status(400).json({ error: idRes.error });
+    return;
+  }
+  const validated = validateMemoryUpdate(req.body);
+  if (!validated.ok) {
+    res.status(400).json({ error: validated.error });
+    return;
+  }
   let updated: MemoryItem | undefined;
   store.update((draft) => {
-    updated = draft.memories.find((m) => m.id === id);
+    updated = draft.memories.find((m) => m.id === idRes.value);
     if (updated) {
-      Object.assign(updated, req.body ?? {}, { updatedAt: new Date().toISOString() });
+      Object.assign(updated, validated.value, { updatedAt: new Date().toISOString() });
     }
   });
   if (!updated) {
     res.status(404).json({ error: 'Memory item not found.' });
     return;
   }
-  knowledgeGraph.updateNode(`node-mem-${id}`, {
+  knowledgeGraph.updateNode(`node-mem-${idRes.value}`, {
     name: updated.title,
     description: updated.content,
     tags: updated.tags,
@@ -1286,7 +2585,8 @@ app.put('/api/memory/:id', (req, res) => {
   res.json(updated);
 });
 
-app.delete('/api/memory/:id', (req, res) => {
+app.delete('/api/memory/:id', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
   const { id } = req.params;
   store.update((draft) => {
     draft.memories = draft.memories.filter((m) => m.id !== id);
@@ -1297,28 +2597,43 @@ app.delete('/api/memory/:id', (req, res) => {
   res.json({ ok: true });
 });
 
-app.post('/api/memory/import', (req, res) => {
-  const { items } = req.body as { items?: MemoryItem[] };
-  if (!Array.isArray(items)) {
-    res.status(400).json({ error: 'Expected items array.' });
+app.post('/api/memory/import', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const { items } = (req.body ?? {}) as { items?: unknown };
+  if (!Array.isArray(items) || items.length > 500) {
+    res.status(400).json({ error: 'Expected items array (max 500 items).' });
     return;
+  }
+  const validItems: Array<ReturnType<typeof validateMemoryImportItem> & { ok: true }> = [];
+  for (const rawItem of items) {
+    const check = validateMemoryImportItem(rawItem);
+    if (!check.ok) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+    validItems.push(check);
   }
   let added = 0;
   const importedItems: MemoryItem[] = [];
   store.update((draft) => {
-    for (const item of items) {
-      if (item && typeof item.title === 'string' && typeof item.content === 'string') {
-        if (!draft.memories.some((m) => m.id === item.id)) {
-          const normalized: MemoryItem = {
-            ...item,
-            id: item.id || `mem-${crypto.randomUUID().slice(0, 8)}`,
-            tags: Array.isArray(item.tags) ? item.tags : [],
-            updatedAt: new Date().toISOString(),
-          };
-          draft.memories.unshift(normalized);
-          importedItems.push(normalized);
-          added++;
-        }
+    for (const check of validItems) {
+      const item = check.value;
+      const resolvedId = item.id || `mem-${crypto.randomUUID().slice(0, 8)}`;
+      if (!draft.memories.some((m) => m.id === resolvedId)) {
+        const normalized: MemoryItem = {
+          id: resolvedId,
+          title: item.title,
+          content: item.content,
+          category: item.category,
+          tags: item.tags,
+          localOnly: item.localOnly,
+          retentionDays: item.retentionDays,
+          createdAt: item.createdAt,
+          updatedAt: new Date().toISOString(),
+        };
+        draft.memories.unshift(normalized);
+        importedItems.push(normalized);
+        added++;
       }
     }
   });
@@ -1406,12 +2721,31 @@ app.get('/api/memory/retrieve', (req, res) => {
     agentId: req.query.agentId ? String(req.query.agentId) : 'agent-main',
     projectKey: req.query.projectKey ? String(req.query.projectKey) : null,
     strictProjectScope: req.query.strictProjectScope === 'true',
+    excludeSensitive: req.query.excludeSensitive === 'true',
+    forCloud: req.query.forCloud === 'true',
     asOf: req.query.asOf ? String(req.query.asOf) : undefined,
     limit: req.query.limit ? Number(req.query.limit) : 12,
     maxHops: req.query.hops ? Number(req.query.hops) : 2,
     includeOutdated: req.query.includeOutdated === 'true',
+    includeExpired: req.query.includeExpired === 'true',
+    auditActor: 'api:retrieve',
   });
   res.json({ query: q, hits });
+});
+
+app.get('/api/memory/audit', (_req, res) => {
+  res.json(knowledgeGraph.listAccessAudit(60));
+});
+
+app.post('/api/memory/prune', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const { includeConfirmed = false } = (req.body ?? {}) as { includeConfirmed?: boolean };
+  const result = knowledgeGraph.pruneExpiredNodes({
+    includeConfirmed: Boolean(includeConfirmed),
+    actor: 'api:prune',
+  });
+  store.addAudit('Memory Graph', 'memory_prune_expired', 1, 'allowed', `Pruned ${result.removedCount} expired memory node(s).`);
+  res.json(result);
 });
 
 app.post('/api/memory/nodes', (req, res) => {
@@ -1430,18 +2764,23 @@ app.post('/api/memory/nodes', (req, res) => {
     status: (body.status as Parameters<KnowledgeGraphStore['createNode']>[0]['status']) ?? 'confirmed',
     privacy: (body.privacy as Parameters<KnowledgeGraphStore['createNode']>[0]['privacy']) ?? 'personal',
     confidence: typeof body.confidence === 'number' ? body.confidence : 0.85,
+    importance: typeof body.importance === 'number' ? body.importance : undefined,
+    expiresAt: typeof body.expiresAt === 'string' ? body.expiresAt : null,
     aliases: Array.isArray(body.aliases) ? body.aliases.map(String) : [],
     tags: Array.isArray(body.tags) ? body.tags.map(String) : [],
     sources: Array.isArray(body.sources) ? body.sources.map(String) : ['user'],
     freshnessDays: typeof body.freshnessDays === 'number' ? body.freshnessDays : null,
   });
   if (typeof body.connectToId === 'string' && body.connectToId) {
-    knowledgeGraph.createEdge({
-      sourceId: node.id,
-      targetId: body.connectToId,
-      type: (body.relType as Parameters<KnowledgeGraphStore['createEdge']>[0]['type']) ?? 'RELATED_TO',
-      sourceRef: 'user',
-    });
+    const safeRel = typeof body.relType === 'string' ? normalizeRelationshipType(body.relType) : 'RELATED_TO';
+    if (safeRel) {
+      knowledgeGraph.createEdge({
+        sourceId: node.id,
+        targetId: body.connectToId,
+        type: safeRel,
+        sourceRef: 'user',
+      });
+    }
   }
   store.addAudit('Memory Graph', 'node_create', 1, 'allowed', `Created node "${node.name}" (${node.memoryKind}).`);
   res.status(201).json(node);
@@ -1475,8 +2814,17 @@ app.delete('/api/memory/nodes/:id/aliases', (req, res) => {
   res.json(updated);
 });
 
-app.put('/api/memory/nodes/:id', (req, res) => {
-  const updated = knowledgeGraph.updateNode(req.params.id, req.body ?? {});
+app.put('/api/memory/nodes/:id', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const validated = validateMemoryNodeUpdate(req.body);
+  if (!validated.ok) {
+    res.status(400).json({ error: validated.error });
+    return;
+  }
+  const updated = knowledgeGraph.updateNode(
+    req.params.id,
+    validated.value as Parameters<KnowledgeGraphStore['updateNode']>[1]
+  );
   if (!updated) {
     res.status(404).json({ error: 'Memory node not found.' });
     return;
@@ -1485,7 +2833,8 @@ app.put('/api/memory/nodes/:id', (req, res) => {
   res.json(updated);
 });
 
-app.delete('/api/memory/nodes/:id', (req, res) => {
+app.delete('/api/memory/nodes/:id', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
   const ok = knowledgeGraph.deleteNode(req.params.id);
   if (!ok) {
     res.status(404).json({ error: 'Memory node not found.' });
@@ -1495,7 +2844,8 @@ app.delete('/api/memory/nodes/:id', (req, res) => {
   res.json({ ok: true });
 });
 
-app.delete('/api/memory/projects/:projectKey', (req, res) => {
+app.delete('/api/memory/projects/:projectKey', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
   const removed = knowledgeGraph.deleteProject(req.params.projectKey);
   store.addAudit('Memory Graph', 'project_delete', 2, 'allowed', `Deleted ${removed} memory node(s) in project "${req.params.projectKey}".`);
   res.json({ ok: true, removed });
@@ -1520,16 +2870,21 @@ app.post('/api/memory/edges', (req, res) => {
   const { sourceId, targetId, type, confidence } = (req.body ?? {}) as {
     sourceId?: string;
     targetId?: string;
-    type?: Parameters<KnowledgeGraphStore['createEdge']>[0]['type'];
+    type?: string;
     confidence?: number;
   };
   if (!sourceId || !targetId || !type) {
     res.status(400).json({ error: 'sourceId, targetId, and type are required.' });
     return;
   }
-  const edge = knowledgeGraph.createEdge({ sourceId, targetId, type, confidence, sourceRef: 'user' });
+  const relType = normalizeRelationshipType(String(type));
+  if (!relType) {
+    res.status(400).json({ error: `Unsupported relationship type: "${String(type)}".` });
+    return;
+  }
+  const edge = knowledgeGraph.createEdge({ sourceId, targetId, type: relType, confidence, sourceRef: 'user' });
   if (!edge) {
-    res.status(400).json({ error: 'Invalid relationship nodes.' });
+    res.status(400).json({ error: 'Invalid relationship nodes or self-loop.' });
     return;
   }
   res.status(201).json(edge);
@@ -1537,8 +2892,16 @@ app.post('/api/memory/edges', (req, res) => {
 
 app.put('/api/memory/edges/:id', (req, res) => {
   const body = (req.body ?? {}) as Record<string, unknown>;
+  let nextType: ReturnType<typeof normalizeRelationshipType> = null;
+  if (body.type !== undefined) {
+    nextType = normalizeRelationshipType(String(body.type));
+    if (!nextType) {
+      res.status(400).json({ error: `Unsupported relationship type: "${String(body.type)}".` });
+      return;
+    }
+  }
   const updated = knowledgeGraph.updateEdge(req.params.id, {
-    type: body.type as Parameters<KnowledgeGraphStore['updateEdge']>[1]['type'],
+    type: nextType ?? undefined,
     confidence: typeof body.confidence === 'number' ? body.confidence : undefined,
     sourceRef: typeof body.sourceRef === 'string' ? body.sourceRef : undefined,
     isCurrent: typeof body.isCurrent === 'boolean' ? body.isCurrent : undefined,
@@ -1567,14 +2930,26 @@ app.post('/api/memory/rebuild-fts', (_req, res) => {
 });
 
 app.post('/api/memory/extract', (req, res) => {
-  const { text, explicit = true, allowSensitive = false, projectKey = null } = (req.body ?? {}) as {
+  const { text, explicit = true, allowSensitive = false, projectKey = null, async: runAsync = false } = (req.body ?? {}) as {
     text?: string;
     explicit?: boolean;
     allowSensitive?: boolean;
     projectKey?: string | null;
+    async?: boolean;
   };
   if (!text?.trim()) {
     res.status(400).json({ error: 'text is required.' });
+    return;
+  }
+  if (runAsync) {
+    const job = extractionQueue.enqueue({
+      text: text.trim(),
+      sourceRef: 'api:extract-async',
+      explicitUserRequest: Boolean(explicit),
+      allowSensitive: Boolean(allowSensitive),
+      projectKey,
+    });
+    res.status(202).json(job);
     return;
   }
   const result = extractAndStoreMemory(knowledgeGraph, {
@@ -1585,6 +2960,19 @@ app.post('/api/memory/extract', (req, res) => {
     projectKey,
   });
   res.json(result);
+});
+
+app.get('/api/memory/extract/jobs', (_req, res) => {
+  res.json(extractionQueue.listJobs(25));
+});
+
+app.post('/api/memory/extract/jobs/:id/cancel', (req, res) => {
+  const ok = extractionQueue.cancel(req.params.id);
+  if (!ok) {
+    res.status(404).json({ error: 'Active extraction job not found.' });
+    return;
+  }
+  res.json({ ok: true, job: extractionQueue.getJob(req.params.id) });
 });
 
 app.post('/api/memory/consolidate', (_req, res) => {
@@ -1623,12 +3011,14 @@ app.get('/api/memory/export', (_req, res) => {
   res.json(knowledgeGraph.exportBundle());
 });
 
-app.post('/api/memory/import/graph', (req, res) => {
+app.post('/api/memory/import/graph', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
   const bundle = (req.body ?? {}) as Parameters<KnowledgeGraphStore['importBundle']>[0];
   res.json(knowledgeGraph.importBundle(bundle));
 });
 
-app.post('/api/memory/clear', (req, res) => {
+app.post('/api/memory/clear', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
   const { confirmation, includeResearch = false } = (req.body ?? {}) as {
     confirmation?: string;
     includeResearch?: boolean;
@@ -1657,7 +3047,8 @@ app.get('/api/research/providers', (_req, res) => {
   res.json(searchProviders.listProviders());
 });
 
-app.put('/api/research/providers/:id', (req, res) => {
+app.put('/api/research/providers/:id', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
   const id = req.params.id as 'searxng' | 'wikipedia' | 'brave' | 'tavily';
   const body = (req.body ?? {}) as Record<string, unknown>;
   const patch: { enabled?: boolean; priority?: number; endpoint?: string } = {};
@@ -1666,6 +3057,7 @@ app.put('/api/research/providers/:id', (req, res) => {
       res.status(400).json({ error: 'enabled must be a boolean.' });
       return;
     }
+    if (body.enabled === true && !requireExternalIntegrationsAuth(req, res)) return;
     patch.enabled = body.enabled;
   }
   if (body.priority !== undefined) {
@@ -1690,7 +3082,8 @@ app.put('/api/research/providers/:id', (req, res) => {
   res.json(result.provider);
 });
 
-app.post('/api/research/providers/:id/check', async (req, res) => {
+app.post('/api/research/providers/:id/check', async (req: AuthenticatedRequest, res) => {
+  if (!requireExternalIntegrationsAuth(req, res)) return;
   const id = req.params.id as 'searxng' | 'wikipedia' | 'brave' | 'tavily';
   const updated = await searchProviders.checkProviderHealth(id);
   if (!updated) {
@@ -1710,7 +3103,8 @@ app.post('/api/research/classify', (req, res) => {
   res.json(classifyResearchNeed(query));
 });
 
-app.post('/api/research/search', async (req, res) => {
+app.post('/api/research/search', async (req: AuthenticatedRequest, res) => {
+  if (!requireExternalIntegrationsAuth(req, res)) return;
   const { query, maxResults = 6 } = (req.body ?? {}) as { query?: string; maxResults?: number };
   if (!query?.trim()) {
     res.status(400).json({ error: 'query is required.' });
@@ -1720,7 +3114,8 @@ app.post('/api/research/search', async (req, res) => {
   res.json(result);
 });
 
-app.post('/api/research/fetch', async (req, res) => {
+app.post('/api/research/fetch', async (req: AuthenticatedRequest, res) => {
+  if (!requireExternalIntegrationsAuth(req, res)) return;
   const { url } = (req.body ?? {}) as { url?: string };
   if (!url?.trim()) {
     res.status(400).json({ error: 'Public URL is required.' });
@@ -1731,7 +3126,8 @@ app.post('/api/research/fetch', async (req, res) => {
   res.status(status).json(source);
 });
 
-app.post('/api/research/run', async (req, res) => {
+app.post('/api/research/run', async (req: AuthenticatedRequest, res) => {
+  if (!requireExternalIntegrationsAuth(req, res)) return;
   const {
     query,
     fetchPages = true,
@@ -1770,6 +3166,73 @@ app.post('/api/research/run', async (req, res) => {
     `Research "${query.trim().slice(0, 60)}" -> ${report.sources.length} source(s) (${report.decision.mode}).`
   );
   res.json(report);
+});
+
+app.post('/api/research/jobs', (req: AuthenticatedRequest, res) => {
+  if (!requireExternalIntegrationsAuth(req, res)) return;
+  const {
+    query,
+    fetchPages = true,
+    maxSources = 4,
+    projectKey = null,
+    forceWeb = false,
+    autoSaveFindings = false,
+  } = (req.body ?? {}) as {
+    query?: string;
+    fetchPages?: boolean;
+    maxSources?: number;
+    projectKey?: string | null;
+    forceWeb?: boolean;
+    autoSaveFindings?: boolean;
+  };
+  if (!query?.trim()) {
+    res.status(400).json({ error: 'query is required.' });
+    return;
+  }
+  if (store.getState().emergencyStop) {
+    res.status(423).json({ error: 'Emergency Stop is active. Release it before running external research.' });
+    return;
+  }
+  const { job } = researchAgent.startResearchJob(query.trim(), {
+    fetchPages: Boolean(fetchPages),
+    maxSources,
+    projectKey,
+    forceWeb: Boolean(forceWeb),
+    autoSaveFindings: Boolean(autoSaveFindings),
+  });
+  res.status(202).json(job);
+});
+
+app.get('/api/research/jobs', (_req, res) => {
+  res.json(researchAgent.listJobs(20));
+});
+
+app.post('/api/research/jobs/:id/cancel', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const result = researchAgent.cancelResearchJob(req.params.id);
+  if (!result.job) {
+    res.status(404).json({ error: 'Research job not found.' });
+    return;
+  }
+  res.json(result);
+});
+
+app.post('/api/research/reports/:id/save-findings', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const { projectKey = null } = (req.body ?? {}) as { projectKey?: string | null };
+  const result = researchAgent.saveReportFindingsToMemory(req.params.id, projectKey);
+  if (!result.ok) {
+    res.status(404).json({ error: result.error });
+    return;
+  }
+  store.addAudit(
+    'Research -> Memory',
+    'save_report_findings',
+    1,
+    'allowed',
+    `Saved ${result.savedFindings.length} finding(s) from report ${req.params.id} (skipped ${result.skipped}).`
+  );
+  res.json(result);
 });
 
 app.get('/api/research/reports', (_req, res) => {
@@ -1837,26 +3300,63 @@ app.delete('/api/research/sources/:id', (req, res) => {
 
 // --- Automations ---
 app.post('/api/automations/generate', async (req, res) => {
-  const { description } = req.body as { description?: string };
-  if (!description?.trim()) {
+  const { description, consentToken, consentDenied = false } = (req.body ?? {}) as {
+    description?: string;
+    consentToken?: string;
+    consentDenied?: boolean;
+  };
+  if (!description || typeof description !== 'string' || !description.trim()) {
     res.status(400).json({ error: 'Workflow description is required.' });
     return;
   }
-  const workflow = await generateWorkflowFromText(description.trim(), store.getState().voiceSettings.language);
+  const cleanDescription = description.trim();
+  const state = store.getState();
+  const decision = consentManager.evaluateCloudRequest({
+    routingConfig: state.routingConfig,
+    models: state.models.filter((m) => m.provider === 'cloud'),
+    payload: {
+      operation: 'automation_generate',
+      prompt: cleanDescription,
+    },
+    consentToken: typeof consentToken === 'string' ? consentToken : undefined,
+    consentDenied: Boolean(consentDenied),
+  });
+  const allowCloud = decision.allowed && decision.mode === 'cloud';
+  const workflow = await generateWorkflowFromText(
+    cleanDescription,
+    state.voiceSettings.language,
+    { allowCloud }
+  );
   store.update((draft) => {
     draft.automations.unshift(workflow);
   });
-  store.addAudit('Automation Studio', 'workflow_create', 1, 'allowed', `Created workflow "${workflow.name}".`);
+  store.addAudit(
+    'Automation Studio',
+    'workflow_create',
+    1,
+    'allowed',
+    `Created workflow "${workflow.name}" (${allowCloud ? 'cloud-assisted' : 'local-template'}).`
+  );
   syncClients();
   res.status(201).json(workflow);
 });
 
-app.put('/api/automations/:id', (req, res) => {
-  const { id } = req.params;
+app.put('/api/automations/:id', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const idRes = validateIdentifier(req.params.id, 'workflow id');
+  if (!idRes.ok) {
+    res.status(400).json({ error: idRes.error });
+    return;
+  }
+  const validated = validateAutomationUpdate(req.body);
+  if (!validated.ok) {
+    res.status(400).json({ error: validated.error });
+    return;
+  }
   let wf: AutomationWorkflow | undefined;
   store.update((draft) => {
-    wf = draft.automations.find((w) => w.id === id);
-    if (wf) Object.assign(wf, req.body ?? {});
+    wf = draft.automations.find((w) => w.id === idRes.value);
+    if (wf) Object.assign(wf, validated.value);
   });
   if (!wf) {
     res.status(404).json({ error: 'Workflow not found.' });
@@ -1866,82 +3366,72 @@ app.put('/api/automations/:id', (req, res) => {
   res.json(wf);
 });
 
-app.post('/api/automations/:id/run', (req, res) => {
-  const { id } = req.params;
-  const state = store.getState();
-  const wf = state.automations.find((w) => w.id === id);
-  if (!wf) {
-    res.status(404).json({ error: 'Workflow not found.' });
+app.post('/api/automations/:id/run', async (req: AuthenticatedRequest, res) => {
+  const idRes = validateIdentifier(req.params.id, 'workflow id');
+  if (!idRes.ok) {
+    res.status(400).json({ error: idRes.error });
     return;
   }
-  if (state.emergencyStop || state.automationsKilled) {
-    res.status(423).json({ error: 'Automations are halted by Emergency Stop.' });
-    return;
-  }
-  if (!wf.enabled || wf.paused) {
-    res.status(409).json({ error: 'Workflow is disabled or paused.' });
-    return;
-  }
-
-  const gatedNode = wf.nodes.find((n) => n.permissionLevel >= 2);
-  let status: 'completed' | 'paused-approval' = 'completed';
-  let summary = `Executed ${wf.nodes.length} steps successfully.`;
-
-  store.update((draft) => {
-    const target = draft.automations.find((w) => w.id === id);
-    if (target) {
-      target.lastRunAt = new Date().toISOString();
-      target.runCount += 1;
-    }
-    if (gatedNode) {
-      status = 'paused-approval';
-      summary = `Completed safe steps; paused at "${gatedNode.label}" (Level ${gatedNode.permissionLevel} approval required).`;
-      draft.approvals.unshift({
-        id: `apr-${crypto.randomUUID().slice(0, 8)}`,
-        title: `${wf.name}: ${gatedNode.label}`,
-        action: gatedNode.permissionLevel >= 3 ? 'bulk_delete' : 'send_email',
-        level: gatedNode.permissionLevel,
-        source: `Routine · ${wf.name}`,
-        agentName: 'V.E.R.O.N.I.C.A.',
-        preview: gatedNode.detail,
-        target: wf.name,
-        createdAt: new Date().toISOString(),
-        status: 'pending',
-      });
-    }
-    draft.automationLogs.unshift({
-      id: `alog-${crypto.randomUUID().slice(0, 8)}`,
-      workflowId: wf.id,
-      workflowName: wf.name,
-      status,
-      summary,
-      startedAt: new Date().toISOString(),
-      durationMs: 240 + wf.nodes.length * 110,
-    });
-    draft.automationLogs = draft.automationLogs.slice(0, 60);
-  });
-
-  store.addAudit('V.E.R.O.N.I.C.A.', `routine:${wf.name}`, gatedNode?.permissionLevel ?? 1, status === 'completed' ? 'allowed' : 'system', summary);
+  const result = await automationEngine.runWorkflow(idRes.value, buildPrincipal(req));
   syncClients();
-  res.json({ status, summary, state: store.getState() });
+  res.status(result.httpStatus).json({
+    ok: result.ok,
+    status: result.status,
+    summary: result.summary,
+    stepResults: result.stepResults,
+    approvalId: result.approvalId,
+    log: result.log,
+    error: result.ok ? undefined : result.summary,
+    state: enrichStateWithSecurity(),
+  });
+});
+
+app.post('/api/automations/:id/cancel', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const idRes = validateIdentifier(req.params.id, 'workflow id');
+  if (!idRes.ok) {
+    res.status(400).json({ error: idRes.error });
+    return;
+  }
+  const cancelled = automationEngine.cancelWorkflow(idRes.value);
+  if (!cancelled) {
+    res.status(404).json({ error: 'No active running execution for this workflow.' });
+    return;
+  }
+  store.addAudit(buildPrincipal(req).label, `automation_cancel:${idRes.value}`, 1, 'blocked', `Cancelled running workflow ${idRes.value}.`);
+  syncClients();
+  res.json({ ok: true, cancelled: true, state: enrichStateWithSecurity() });
 });
 
 // --- Companion Device Direct Pairing & Companion API ---
-app.post('/api/devices/pair/init', async (req, res) => {
-  const { networkMode = 'local-wifi', hostHint = detectPrimaryHostHint(PORT) } = req.body as {
+app.post('/api/devices/pair/init', async (req: AuthenticatedRequest, res) => {
+  const principalKind = req.jarvisAuth?.principal.kind;
+  if (principalKind === 'device') {
+    res.status(403).json({ error: 'Only the desktop owner session can initiate device pairing.' });
+    return;
+  }
+
+  const { networkMode = 'local-wifi', hostHint = detectPrimaryHostHint(PORT) } = (req.body ?? {}) as {
     networkMode?: NetworkMode;
     hostHint?: string;
   };
-  const token = crypto.randomBytes(24).toString('hex');
-  const code = String(crypto.randomInt(100000, 999999));
-  const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+  const safeHostHint =
+    typeof hostHint === 'string' && hostHint.trim()
+      ? hostHint.trim().slice(0, 120)
+      : detectPrimaryHostHint(PORT);
+
+  const created = authManager.createPairingSession({
+    networkMode,
+    hostHint: safeHostHint,
+  });
+
   const payload = JSON.stringify({
     v: 1,
     app: 'Jarvis',
-    host: hostHint,
+    host: safeHostHint,
     mode: networkMode,
-    token,
-    code,
+    token: created.token,
+    code: created.code,
     ws: '/ws',
   });
   const qrDataUrl = await QRCode.toDataURL(payload, {
@@ -1951,104 +3441,62 @@ app.post('/api/devices/pair/init', async (req, res) => {
   });
 
   const session: PairingSession = {
-    token,
-    code,
+    pairingId: created.pairingId,
+    token: created.token,
+    code: created.code,
     qrDataUrl,
-    expiresAt,
-    hostHint,
+    expiresAt: created.expiresAt,
+    hostHint: safeHostHint,
     networkMode,
     used: false,
   };
-  pairingSessions.set(token, session);
-  store.addAudit('Device Center', 'pairing_init', 1, 'system', `Generated QR pairing session (code ${code}, mode ${networkMode}).`);
+  store.addAudit(
+    'Device Center',
+    'pairing_init',
+    2,
+    'system',
+    `Generated time-limited QR pairing session (${created.pairingId}, mode ${networkMode}).`
+  );
   res.json(session);
 });
 
-app.post('/api/devices/pair/complete', (req, res) => {
-  const {
-    code,
-    token,
-    name = 'Mobile Companion',
-    model = 'Companion Device',
-    ipAddress = 'LAN Device',
-    networkMode = 'local-wifi',
-    batteryPct = 88,
-  } = req.body as {
-    code?: string;
-    token?: string;
-    name?: string;
-    model?: string;
-    ipAddress?: string;
-    networkMode?: NetworkMode;
-    batteryPct?: number;
-  };
-
-  let session: PairingSession | undefined;
-  if (token) session = pairingSessions.get(token);
-  if (!session && code) {
-    session = [...pairingSessions.values()].find((s) => s.code === code.trim() && !s.used);
-  }
-  if (!session || session.used || new Date(session.expiresAt).getTime() < Date.now()) {
-    res.status(401).json({ error: 'Invalid or expired pairing token/code. Generate a new QR code.' });
+app.put('/api/devices/:id', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const idRes = validateIdentifier(req.params.id, 'device id');
+  if (!idRes.ok) {
+    res.status(400).json({ error: idRes.error });
     return;
   }
-
-  session.used = true;
-  const deviceId = `dev-${crypto.randomUUID().slice(0, 8)}`;
-  const sessionToken = crypto.randomBytes(24).toString('hex');
-  deviceTokens.set(deviceId, sessionToken);
-
-  const device: PairedDevice = {
-    id: deviceId,
-    name: name.trim(),
-    platform: 'android',
-    model: model.trim(),
-    ipAddress: ipAddress.trim(),
-    networkMode: networkMode || session.networkMode,
-    status: 'connected',
-    batteryPct: Math.min(100, Math.max(0, Number(batteryPct) || 88)),
-    lastSeen: new Date().toISOString(),
-    pairedAt: new Date().toISOString(),
-    fingerprint: crypto.createHash('sha256').update(`${deviceId}:${sessionToken}`).digest('hex').slice(0, 16),
-    permissions: {
-      remoteCommands: true,
-      approvals: true,
-      notifications: true,
-      fileTransfer: true,
-      remoteMic: true,
-      mediaControls: true,
-      locationOnRequest: false,
-    },
-  };
-
-  store.update((draft) => {
-    draft.devices.unshift(device);
-    draft.deviceNotifications.unshift({
-      id: `dn-${crypto.randomUUID().slice(0, 8)}`,
-      direction: 'android-to-windows',
-      deviceId: device.id,
-      deviceName: device.name,
-      title: 'Dispositivo emparelhado',
-      body: `Ligação direta ${device.networkMode} autenticada com fingerprint ${device.fingerprint}.`,
-      kind: 'notification',
-      timestamp: new Date().toISOString(),
-    });
-  });
-
-  store.addAudit('Device Center', 'device_paired', 2, 'approved', `Paired ${device.name} (${device.ipAddress}) via ${device.networkMode}.`);
-  syncClients();
-  res.status(201).json({ device, sessionToken });
-});
-
-app.put('/api/devices/:id', (req, res) => {
-  const { id } = req.params;
+  const validated = validateDeviceUpdate(req.body);
+  if (!validated.ok) {
+    res.status(400).json({ error: validated.error });
+    return;
+  }
   let found: PairedDevice | undefined;
+  let shouldRevoke = false;
+  let shouldCancelActiveOps = false;
   store.update((draft) => {
-    found = draft.devices.find((d) => d.id === id);
+    found = draft.devices.find((d) => d.id === idRes.value);
     if (found) {
-      if (req.body?.status) found.status = req.body.status;
-      if (req.body?.permissions) found.permissions = { ...found.permissions, ...req.body.permissions };
-      if (req.body?.networkMode) found.networkMode = req.body.networkMode;
+      if (validated.value.status) {
+        found.status = validated.value.status;
+        if (validated.value.status === 'revoked') {
+          shouldRevoke = true;
+          shouldCancelActiveOps = true;
+        } else if (validated.value.status === 'disconnected') {
+          shouldCancelActiveOps = true;
+        }
+      }
+      if (validated.value.permissions) {
+        if (
+          validated.value.permissions.remoteCommands === false ||
+          validated.value.permissions.approvals === false
+        ) {
+          shouldCancelActiveOps = true;
+        }
+        found.permissions = { ...found.permissions, ...validated.value.permissions };
+      }
+      if (validated.value.networkMode) found.networkMode = validated.value.networkMode;
       found.lastSeen = new Date().toISOString();
     }
   });
@@ -2056,17 +3504,30 @@ app.put('/api/devices/:id', (req, res) => {
     res.status(404).json({ error: 'Device not found.' });
     return;
   }
+  if (shouldRevoke) {
+    const revokedIds = authManager.revokeDeviceSessions(idRes.value);
+    disconnectSessions(new Set(revokedIds));
+  }
+  if (shouldCancelActiveOps) {
+    executionControl.cancelOperationsForActor(
+      idRes.value,
+      'Companion device was revoked or its permissions were reduced.'
+    );
+  }
   syncClients();
   res.json(found);
 });
 
-app.delete('/api/devices/:id', (req, res) => {
+app.delete('/api/devices/:id', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
   const { id } = req.params;
-  deviceTokens.delete(id);
+  const revokedIds = authManager.revokeDeviceSessions(id);
+  disconnectSessions(new Set(revokedIds));
+  executionControl.cancelOperationsForActor(id, 'Companion device removed.');
   store.update((draft) => {
     draft.devices = draft.devices.filter((d) => d.id !== id);
   });
-  store.addAudit('Device Center', 'device_revoked', 2, 'system', `Revoked paired Android device ${id}.`);
+  store.addAudit('Device Center', 'device_revoked', 2, 'system', `Revoked paired device ${id} and invalidated ${revokedIds.length} active session(s).`);
   syncClients();
   res.json({ ok: true });
 });
@@ -2130,7 +3591,8 @@ app.post('/api/printers/test', async (req, res) => {
   res.status(result.ok ? 200 : 400).json(result);
 });
 
-app.post('/api/printers/discover', async (req, res) => {
+app.post('/api/printers/discover', async (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
   const { authorized, protocols } = (req.body ?? {}) as {
     authorized?: boolean;
     protocols?: PrinterProviderId[];
@@ -2157,12 +3619,13 @@ app.post('/api/printers/discover', async (req, res) => {
   try {
     const result = await printerManager.discover({ authorized: true, protocols });
     res.json(result);
-  } catch (err) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'LAN printer scan failed.' });
+  } catch {
+    res.status(500).json({ error: 'LAN printer scan failed.' });
   }
 });
 
-app.post('/api/printers', async (req, res) => {
+app.post('/api/printers', async (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
   const {
     name,
     provider,
@@ -2257,7 +3720,8 @@ app.post('/api/printers', async (req, res) => {
   res.status(201).json({ printer: result.snapshot, printers: printerManager.getSnapshots() });
 });
 
-app.put('/api/printers/:id', (req, res) => {
+app.put('/api/printers/:id', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
   const { name, manufacturer, model, enabled, readOnlyMode, cameraEnabled, cameraUrl, apiKey } = (req.body ?? {}) as {
     name?: string;
     manufacturer?: string;
@@ -2314,7 +3778,8 @@ app.put('/api/printers/:id', (req, res) => {
   res.json({ printer: result.snapshot, printers: printerManager.getSnapshots() });
 });
 
-app.delete('/api/printers/:id', (req, res) => {
+app.delete('/api/printers/:id', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
   const removed = printerManager.removePrinter(req.params.id);
   if (!removed) {
     res.status(404).json({ error: 'Printer not found.' });
@@ -2362,15 +3827,44 @@ app.get('/api/printers/:id/logs', (req, res) => {
   res.json({ logs: printerManager.getLogs(req.params.id) });
 });
 
-app.post('/api/printers/:id/command', async (req, res) => {
+app.post('/api/printers/:id/command', async (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
   const { command, confirmed = false } = (req.body ?? {}) as {
     command?: unknown;
     confirmed?: boolean;
   };
+  const cmdType =
+    command && typeof command === 'object' && !Array.isArray(command)
+      ? String((command as Record<string, unknown>).type ?? '')
+      : '';
+  const permAction = cmdType === 'emergency_stop' ? 'printer_emergency_stop' : 'printer_command';
+  const perm = evaluatePermission({
+    action: permAction,
+    principal: buildPrincipal(req),
+    permissionRules: store.getState().permissionRules,
+    emergencyStop: executionControl.isLocked(),
+    externalIntegrationsAuthorized: isExternalIntegrationsAuthorized(),
+    hasExplicitApproval: permAction === 'printer_command' ? Boolean(confirmed) : false,
+  });
+  const blockOnPerm =
+    permAction === 'printer_emergency_stop'
+      ? !perm.allowed
+      : !perm.allowed && perm.code !== 'APPROVAL_REQUIRED';
+  if (blockOnPerm) {
+    res.status(perm.code === 'EMERGENCY_STOP_ACTIVE' ? 423 : 403).json({
+      allowed: false,
+      code: perm.code,
+      requiredLevel: perm.requiredLevel,
+      reason: perm.reason,
+    });
+    return;
+  }
+
   const auth = await printerManager.executeCommand(
     req.params.id,
     command as Parameters<PrinterManager['executeCommand']>[1],
-    Boolean(confirmed)
+    Boolean(confirmed),
+    { emergencyStop: executionControl.isLocked() }
   );
   if (!auth) {
     res.status(404).json({ error: 'Printer not found.' });
@@ -2380,9 +3874,15 @@ app.post('/api/printers/:id/command', async (req, res) => {
     ? 200
     : auth.code === 'EMERGENCY_STOP'
       ? 423
-      : auth.code === 'INVALID_COMMAND' || auth.code === 'INVALID_FILENAME'
-        ? 400
-        : 403;
+      : auth.code === 'UNSUPPORTED_CAPABILITY'
+        ? 501
+        : auth.code === 'UPSTREAM_ERROR'
+          ? 502
+          : auth.code === 'INVALID_COMMAND' ||
+              auth.code === 'INVALID_FILENAME' ||
+              auth.code === 'ARBITRARY_GCODE_BLOCKED'
+            ? 400
+            : 403;
   res.status(statusCode).json(auth);
 });
 
@@ -2426,8 +3926,24 @@ app.get('/api/printers/:id/camera', (req, res) => {
         }
         return;
       }
-      const contentType = upstreamRes.headers['content-type'] || 'multipart/x-mixed-replace; boundary=frame';
-      res.setHeader('Content-Type', contentType);
+      const rawContentType = String(upstreamRes.headers['content-type'] || '').trim();
+      const baseMime = rawContentType.split(';')[0]?.trim().toLowerCase() || '';
+      const allowedCameraMimes = new Set([
+        'multipart/x-mixed-replace',
+        'image/jpeg',
+        'image/jpg',
+        'image/png',
+        'image/webp',
+        'image/gif',
+      ]);
+      if (!allowedCameraMimes.has(baseMime)) {
+        upstreamRes.resume();
+        if (!res.headersSent) {
+          res.status(502).json({ error: 'Camera stream returned an unsupported content type.' });
+        }
+        return;
+      }
+      res.setHeader('Content-Type', rawContentType);
       res.setHeader('Cache-Control', 'no-store, private');
       res.setHeader('X-Content-Type-Options', 'nosniff');
       upstreamRes.pipe(res);
@@ -2451,11 +3967,16 @@ app.get('/api/printers/:id/camera', (req, res) => {
 });
 
 // --- Integrations / MCP ---
-app.post('/api/integrations/:id/check', (req, res) => {
-  const { id } = req.params;
+app.post('/api/integrations/:id/check', (req: AuthenticatedRequest, res) => {
+  if (!requireExternalIntegrationsAuth(req, res)) return;
+  const idRes = validateIdentifier(req.params.id, 'integration id');
+  if (!idRes.ok) {
+    res.status(400).json({ error: idRes.error });
+    return;
+  }
   let item;
   store.update((draft) => {
-    item = draft.integrations.find((i) => i.id === id);
+    item = draft.integrations.find((i) => i.id === idRes.value);
     if (item) {
       item.lastCheck = new Date().toISOString();
       item.healthStatus = item.connected ? 'healthy' : 'standby';
@@ -2469,13 +3990,26 @@ app.post('/api/integrations/:id/check', (req, res) => {
   res.json(item);
 });
 
-app.put('/api/integrations/:id', (req, res) => {
-  const { id } = req.params;
-  let item;
+app.put('/api/integrations/:id', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const idRes = validateIdentifier(req.params.id, 'integration id');
+  if (!idRes.ok) {
+    res.status(400).json({ error: idRes.error });
+    return;
+  }
+  const validated = validateIntegrationUpdate(req.body);
+  if (!validated.ok) {
+    res.status(400).json({ error: validated.error });
+    return;
+  }
+  // Enabling an external integration requires externalIntegrationsAuthorized; disconnecting always stays allowed.
+  if (validated.value.connected === true && !requireExternalIntegrationsAuth(req, res)) return;
+
+  let item: IntegrationItem | undefined;
   store.update((draft) => {
-    item = draft.integrations.find((i) => i.id === id);
+    item = draft.integrations.find((i) => i.id === idRes.value);
     if (item) {
-      Object.assign(item, req.body ?? {});
+      if (validated.value.connected !== undefined) item.connected = validated.value.connected;
       item.healthStatus = item.connected ? 'healthy' : 'standby';
       item.lastCheck = new Date().toISOString();
     }
@@ -2518,11 +4052,28 @@ app.post('/api/tasks', (req, res) => {
 });
 
 app.put('/api/tasks/:id', (req, res) => {
-  const { id } = req.params;
+  const idRes = validateIdentifier(req.params.id, 'task id');
+  if (!idRes.ok) {
+    res.status(400).json({ error: idRes.error });
+    return;
+  }
+  const validated = validateTaskUpdate(req.body);
+  if (!validated.ok) {
+    res.status(400).json({ error: validated.error });
+    return;
+  }
+  let found = false;
   store.update((draft) => {
-    const t = draft.tasks.find((x) => x.id === id);
-    if (t) Object.assign(t, req.body ?? {});
+    const t = draft.tasks.find((x) => x.id === idRes.value);
+    if (t) {
+      found = true;
+      Object.assign(t, validated.value);
+    }
   });
+  if (!found) {
+    res.status(404).json({ error: 'Task not found.' });
+    return;
+  }
   syncClients();
   res.json(store.getState().tasks);
 });
@@ -2563,14 +4114,19 @@ app.delete('/api/notes/:id', (req, res) => {
 });
 
 app.put('/api/media', (req, res) => {
+  const validated = validateMediaUpdate(req.body);
+  if (!validated.ok) {
+    res.status(400).json({ error: validated.error });
+    return;
+  }
   store.update((draft) => {
+    const { appVolumes, ...rest } = validated.value;
     draft.media = {
       ...draft.media,
-      ...(req.body ?? {}),
-      appVolumes: {
-        ...draft.media.appVolumes,
-        ...(req.body?.appVolumes ?? {}),
-      },
+      ...rest,
+      appVolumes: appVolumes
+        ? { ...draft.media.appVolumes, ...appVolumes }
+        : draft.media.appVolumes,
     };
   });
   syncClients();
@@ -2582,8 +4138,6 @@ async function start(): Promise<void> {
   let viteServer: { close: () => Promise<void>; middlewares: express.RequestHandler } | null = null;
 
   if (!isProduction) {
-    const enableDesktopHmr =
-      process.env.JARVIS_DESKTOP_DEV === '1' && process.env.DISABLE_HMR !== 'true';
     const { createServer: createViteServer } = await import('vite');
 
     if (enableDesktopHmr) {
@@ -2671,6 +4225,10 @@ async function start(): Promise<void> {
       // Ignore WS close errors
     }
 
+    clearInterval(authPruneTimer);
+    extractionQueue.shutdown();
+    researchAgent.shutdown();
+    mcpManager.shutdown();
     printerManager.shutdown();
     memoryDb.close();
 
@@ -2690,9 +4248,16 @@ async function start(): Promise<void> {
   process.once('SIGINT', handleShutdown);
   process.once('SIGTERM', handleShutdown);
 
-  const host = process.env.JARVIS_HOST || '0.0.0.0';
-  server.listen(PORT, host, () => {
-    console.log(`Jarvis server listening on http://127.0.0.1:${PORT}`);
+  server.listen(PORT, effectiveNetwork.host, () => {
+    const displayHost = effectiveNetwork.host.includes(':')
+      ? `[${effectiveNetwork.host}]`
+      : effectiveNetwork.host;
+    console.log(
+      `Jarvis server listening on http://${displayHost}:${PORT} (scope: ${effectiveNetwork.scope}, source: ${effectiveNetwork.source})`
+    );
+    if (effectiveNetwork.warning) {
+      console.warn(`[Network Security] ${effectiveNetwork.warning}`);
+    }
   });
 }
 

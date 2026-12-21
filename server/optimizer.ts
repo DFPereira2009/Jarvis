@@ -435,8 +435,9 @@ export async function runOptimizerAction(
       draft.approvals.unshift({
         id: `apr-${crypto.randomUUID().slice(0, 8)}`,
         title: 'Flush Windows DNS cache (ipconfig /flushdns)',
-        action: 'system_network_flush',
+        action: 'system_optimize',
         level: 2,
+        riskLevel: 'MEDIUM',
         source: 'PC Optimizer · F.R.I.D.A.Y.',
         agentName: 'F.R.I.D.A.Y.',
         preview:
@@ -446,6 +447,7 @@ export async function runOptimizerAction(
         target: 'Windows Network Stack',
         createdAt: new Date().toISOString(),
         status: 'pending',
+        payload: { actionId: 'flush_dns' },
       });
     });
     const summary = 'Queued DNS cache flush as a Level 2 approval request for confirmation.';

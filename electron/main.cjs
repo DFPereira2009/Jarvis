@@ -266,6 +266,7 @@ function ensureBackendManager() {
     installMode: storage.installMode,
     portableFallback: storage.portableFallback,
     devUrl: process.env.JARVIS_DEV_URL || undefined,
+    desktopAuthToken: process.env.JARVIS_DESKTOP_BOOTSTRAP_TOKEN || undefined,
     devMode: isDevMode(),
     preferredPort: Number(process.env.JARVIS_DESKTOP_PORT || 3000),
     startupTimeoutMs: 30000,
@@ -326,6 +327,16 @@ async function bootBackend() {
       });
 
       if (mainWindow && !mainWindow.isDestroyed()) {
+        if (manager.desktopAuthToken) {
+          await mainWindow.webContents.session.cookies.set({
+            url: info.url,
+            name: 'jarvis_session',
+            value: manager.desktopAuthToken,
+            path: '/',
+            httpOnly: true,
+            sameSite: 'strict',
+          });
+        }
         await mainWindow.loadURL(info.url);
       }
       return { ok: true, url: info.url };

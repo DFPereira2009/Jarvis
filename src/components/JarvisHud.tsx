@@ -46,14 +46,23 @@ interface JarvisHudProps {
     text: string,
     opts?: {
       agentId?: string;
-      consentGranted?: boolean;
+      consentToken?: string;
+      consentDenied?: boolean;
       imageBase64?: string;
       imageMimeType?: string;
       attachmentName?: string;
       source?: 'desktop' | 'voice';
     }
+  ) => Promise<{
+    consentChallenge?: { consentToken: string; expiresAt: string; sensitiveCategories: string[]; reason: string };
+  } | void>;
+  onDecideApproval: (
+    id: string,
+    decision: 'approved' | 'rejected',
+    decidedBy?: 'desktop' | 'android',
+    expectedDigest?: string
   ) => Promise<void>;
-  onDecideApproval: (id: string, decision: 'approved' | 'rejected') => Promise<void>;
+  onCancelApproval?: (id: string) => Promise<void>;
   onToggleMode: (mode: 'standard' | 'compact' | 'fullscreen') => void;
   onToggleMicKill: () => void;
   onNavigate: (tab: WorkspaceTab) => void;
@@ -89,6 +98,7 @@ export function JarvisHud({
   onStopSpeaking,
   onSend,
   onDecideApproval,
+  onCancelApproval,
   onToggleMicKill,
   onNavigate,
   onRunRoutine,
@@ -113,6 +123,15 @@ export function JarvisHud({
 
   const pendingApprovals = state.approvals.filter((a) => a.status === 'pending');
 
+  const pendingConsentRef = useRef<{
+    text: string;
+    token: string;
+    agentId: string;
+    imageBase64?: string;
+    imageMimeType?: string;
+    attachmentName?: string;
+  } | null>(null);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!input.trim() && !attachment) return;
@@ -121,17 +140,41 @@ export function JarvisHud({
     const currentAttachment = attachment;
     setAttachment(null);
     setIsFeedOpen(true);
-    await onSend(text, {
+    const res = await onSend(text, {
       agentId: selectedAgentId,
       source: 'desktop',
       imageBase64: currentAttachment?.base64,
       imageMimeType: currentAttachment?.mimeType,
       attachmentName: currentAttachment?.name,
     });
+    if (res && res.consentChallenge?.consentToken) {
+      pendingConsentRef.current = {
+        text,
+        token: res.consentChallenge.consentToken,
+        agentId: selectedAgentId,
+        imageBase64: currentAttachment?.base64,
+        imageMimeType: currentAttachment?.mimeType,
+        attachmentName: currentAttachment?.name,
+      };
+    } else {
+      pendingConsentRef.current = null;
+    }
   };
 
   const handleSendConsent = async (text: string) => {
-    await onSend(text, { consentGranted: true, agentId: selectedAgentId });
+    const pending = pendingConsentRef.current;
+    if (!pending || pending.text !== text) {
+      await onSend(text, { agentId: selectedAgentId });
+      return;
+    }
+    pendingConsentRef.current = null;
+    await onSend(pending.text, {
+      consentToken: pending.token,
+      agentId: pending.agentId,
+      imageBase64: pending.imageBase64,
+      imageMimeType: pending.imageMimeType,
+      attachmentName: pending.attachmentName,
+    });
   };
 
   const handleFile = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -606,6 +649,16 @@ export function JarvisHud({
                 );
               })}
             </div>
+            {state.orchestratorTasks && state.orchestratorTasks.length > 0 && (
+              <div className="mt-2.5 flex items-center justify-between border-t border-sky-200/10 pt-2 text-[11px] text-slate-400">
+                <span className="truncate">
+                  Orchestrator: {state.orchestratorTasks[0].mode}
+                </span>
+                <span className="font-mono text-sky-300 tabular-nums">
+                  {state.orchestratorTasks[0].status}
+                </span>
+              </div>
+            )}
           </GlassSurface>
 
           {/* Android Companion & Quick Routines */}
@@ -737,25 +790,60 @@ export function JarvisHud({
 
             {pendingApprovals[0] && (
               <div className="glass-surface-amber mt-3 p-2.5">
-                <div className="flex items-center gap-1.5 text-xs font-medium text-amber-200">
-                  <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
-                  <span className="truncate">{pendingApprovals[0].title}</span>
+                <div className="flex items-center justify-between gap-1.5 text-xs font-medium text-amber-200">
+                  <span className="flex items-center gap-1.5 truncate">
+                    <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">{pendingApprovals[0].title}</span>
+                  </span>
+                  <span className="shrink-0 font-mono text-[10px] text-amber-300">
+                    {pendingApprovals[0].riskLevel ?? `L${pendingApprovals[0].level}`}
+                  </span>
                 </div>
-                <div className="mt-2 flex gap-2">
+                <div className="mt-1 text-[10px] text-amber-100/80">
+                  <span>{pendingApprovals[0].agentId ?? pendingApprovals[0].source}</span>
+                  {pendingApprovals[0].target ? ` · ${pendingApprovals[0].target}` : ''}
+                  {pendingApprovals[0].expiresAt
+                    ? ` · exp ${new Date(pendingApprovals[0].expiresAt).toLocaleTimeString()}`
+                    : ''}
+                </div>
+                <div className="mt-2 flex gap-1.5">
                   <button
                     type="button"
-                    onClick={() => void onDecideApproval(pendingApprovals[0].id, 'approved')}
+                    onClick={() =>
+                      void onDecideApproval(
+                        pendingApprovals[0].id,
+                        'approved',
+                        'desktop',
+                        pendingApprovals[0].digest
+                      )
+                    }
                     className="flex-1 rounded-xl bg-emerald-500 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400"
                   >
                     Approve
                   </button>
                   <button
                     type="button"
-                    onClick={() => void onDecideApproval(pendingApprovals[0].id, 'rejected')}
+                    onClick={() =>
+                      void onDecideApproval(
+                        pendingApprovals[0].id,
+                        'rejected',
+                        'desktop',
+                        pendingApprovals[0].digest
+                      )
+                    }
                     className="flex-1 rounded-xl border border-sky-200/15 bg-slate-950/75 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:border-rose-400/50"
                   >
                     Reject
                   </button>
+                  {onCancelApproval && (
+                    <button
+                      type="button"
+                      onClick={() => void onCancelApproval(pendingApprovals[0].id)}
+                      className="rounded-xl border border-slate-700/80 bg-slate-950/60 px-2.5 py-1.5 text-xs text-slate-300 hover:text-white"
+                    >
+                      Cancel
+                    </button>
+                  )}
                 </div>
               </div>
             )}
@@ -780,6 +868,7 @@ export function JarvisHud({
         onSubmit={handleSubmit}
         onSendConsent={handleSendConsent}
         onDecideApproval={onDecideApproval}
+        onCancelApproval={onCancelApproval}
         onStartVoice={onStartVoice}
         onStopVoice={onStopVoice}
         onStopSpeaking={onStopSpeaking}

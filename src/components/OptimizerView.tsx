@@ -28,6 +28,7 @@ import {
   ProgressRail,
   SectionHeader,
 } from './ui/GlassPrimitives';
+import { apiFetch } from '../utils/apiClient';
 
 interface OptimizerViewProps {
   state: OpenJarvisState;
@@ -97,7 +98,7 @@ export function OptimizerView({ state, metrics, onRefresh }: OptimizerViewProps)
 
   const loadReport = useCallback(async () => {
     try {
-      const resp = await fetch('/api/system/optimizer');
+      const resp = await apiFetch('/api/system/optimizer');
       if (!resp.ok) throw new Error('Unable to scan system metrics.');
       const data = (await resp.json()) as OptimizerReport;
       setReport(data);
@@ -120,7 +121,7 @@ export function OptimizerView({ state, metrics, onRefresh }: OptimizerViewProps)
     setBusyKey(`profile:${profile}`);
     setFeedback(null);
     try {
-      const resp = await fetch('/api/system/optimizer/profile', {
+      const resp = await apiFetch('/api/system/optimizer/profile', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ profile }),
@@ -149,7 +150,7 @@ export function OptimizerView({ state, metrics, onRefresh }: OptimizerViewProps)
     setBusyKey(`action:${actionId}`);
     setFeedback(null);
     try {
-      const resp = await fetch('/api/system/optimizer/run', {
+      const resp = await apiFetch('/api/system/optimizer/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ actions: [actionId] }),
@@ -189,7 +190,7 @@ export function OptimizerView({ state, metrics, onRefresh }: OptimizerViewProps)
     setBusyKey('quick');
     setFeedback(null);
     try {
-      const resp = await fetch('/api/system/optimizer/run', {
+      const resp = await apiFetch('/api/system/optimizer/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ actions: safeActions }),
@@ -217,7 +218,7 @@ export function OptimizerView({ state, metrics, onRefresh }: OptimizerViewProps)
   const handleUnloadModel = async (modelId: string) => {
     setBusyKey(`model:${modelId}`);
     try {
-      await fetch(`/api/models/${encodeURIComponent(modelId)}/toggle-load`, { method: 'POST' });
+      await apiFetch(`/api/models/${encodeURIComponent(modelId)}/toggle-load`, { method: 'POST' });
       await onRefresh();
       await loadReport();
     } finally {

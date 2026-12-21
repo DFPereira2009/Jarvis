@@ -15,6 +15,7 @@ import { ARCHITECTURE_BLUEPRINT } from '../shared/seed';
 import type { ClientConfigSnapshot, SettingSourceStatus, SupportedLanguage } from '../shared/configTypes';
 import type { OpenJarvisState, PermissionLevel } from '../shared/types';
 import { formatPermissionLabel } from '../shared/core';
+import { apiFetch } from '../utils/apiClient';
 
 interface SettingsViewProps {
   state: OpenJarvisState;
@@ -84,7 +85,7 @@ export function SettingsView({
   const sources = configSnapshot?.sources ?? {};
 
   const updateConfigPatch = async (patch: Record<string, unknown>, overrideKeys: string[] = []) => {
-    const resp = await fetch('/api/config', {
+    const resp = await apiFetch('/api/config', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ patch, overrideKeys }),
@@ -100,7 +101,7 @@ export function SettingsView({
     setScanning(true);
     setNotice(null);
     try {
-      const resp = await fetch('/api/system/detect', { method: 'POST' });
+      const resp = await apiFetch('/api/system/detect', { method: 'POST' });
       if (!resp.ok) throw new Error('Environment detection failed.');
       await onRefresh();
       await onRefreshConfig();
@@ -113,13 +114,13 @@ export function SettingsView({
   };
 
   const updateVoice = async (patch: Record<string, unknown>) => {
-    await fetch('/api/settings/voice', {
+    await apiFetch('/api/settings/voice', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
     });
     if (cfg) {
-      await fetch('/api/config', {
+      await apiFetch('/api/config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -133,7 +134,7 @@ export function SettingsView({
   };
 
   const updatePermission = async (id: string, level: PermissionLevel, autoExecute: boolean) => {
-    await fetch(`/api/permissions/${encodeURIComponent(id)}`, {
+    await apiFetch(`/api/permissions/${encodeURIComponent(id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ level, autoExecute }),
@@ -142,12 +143,12 @@ export function SettingsView({
   };
 
   const checkIntegration = async (id: string) => {
-    await fetch(`/api/integrations/${encodeURIComponent(id)}/check`, { method: 'POST' });
+    await apiFetch(`/api/integrations/${encodeURIComponent(id)}/check`, { method: 'POST' });
     await onRefresh();
   };
 
   const toggleIntegration = async (id: string, connected: boolean) => {
-    await fetch(`/api/integrations/${encodeURIComponent(id)}`, {
+    await apiFetch(`/api/integrations/${encodeURIComponent(id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ connected }),
@@ -156,7 +157,7 @@ export function SettingsView({
   };
 
   const createBackup = async () => {
-    const resp = await fetch('/api/backup', { method: 'POST' });
+    const resp = await apiFetch('/api/backup', { method: 'POST' });
     if (resp.ok) {
       const info = (await resp.json()) as { filename: string; sizeBytes: number };
       setNotice({
@@ -168,7 +169,7 @@ export function SettingsView({
   };
 
   const handleExportConfig = async () => {
-    const resp = await fetch('/api/config/export');
+    const resp = await apiFetch('/api/config/export');
     if (!resp.ok) return;
     const bundle = await resp.json();
     const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
@@ -184,7 +185,7 @@ export function SettingsView({
   const handleImportConfig = async () => {
     try {
       const parsed = JSON.parse(importJson);
-      const resp = await fetch('/api/config/import', {
+      const resp = await apiFetch('/api/config/import', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(parsed),
@@ -206,7 +207,7 @@ export function SettingsView({
   };
 
   const handleResetConfig = async (scope: 'all' | 'ai' | 'voice' | 'network' | 'permissions') => {
-    const resp = await fetch('/api/config/reset', {
+    const resp = await apiFetch('/api/config/reset', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ scope }),
@@ -219,7 +220,7 @@ export function SettingsView({
   };
 
   const handleSaveSecret = async (key: string, value: string | null) => {
-    const resp = await fetch('/api/config/secrets', {
+    const resp = await apiFetch('/api/config/secrets', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ key, value }),
@@ -477,6 +478,70 @@ export function SettingsView({
                   className="w-full rounded-lg border border-slate-700 bg-[#06090F] px-3 py-2 font-mono text-xs text-slate-100"
                 />
               </label>
+            </div>
+
+            <div className="space-y-3 rounded-xl border border-slate-800 bg-[#06090F] p-3.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-slate-200">Effective Backend Binding</span>
+                <span
+                  className={`font-mono text-[11px] font-semibold ${
+                    configSnapshot?.networkRuntime?.scope === 'lan'
+                      ? 'text-amber-300'
+                      : 'text-emerald-300'
+                  }`}
+                >
+                  {configSnapshot?.networkRuntime
+                    ? `${configSnapshot.networkRuntime.effectiveHost}:${configSnapshot.networkRuntime.effectivePort} (${configSnapshot.networkRuntime.scope === 'lan' ? 'LAN' : 'Loopback Only'})`
+                    : '127.0.0.1 (Loopback Only)'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="block space-y-1 text-xs text-slate-400">
+                  <span>Configured Bind Host (restart required)</span>
+                  <input
+                    type="text"
+                    value={cfg?.network.bindHost ?? '127.0.0.1'}
+                    onChange={(e) =>
+                      void updateConfigPatch(
+                        { network: { ...(cfg?.network ?? {}), bindHost: e.target.value } },
+                        ['network.bindHost']
+                      )
+                    }
+                    className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-xs text-slate-100"
+                  />
+                </label>
+
+                <label className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/60 px-3 py-2 text-xs text-slate-300 self-end">
+                  <span>Allow LAN Companion</span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(cfg?.network.allowLanCompanion)}
+                    onChange={(e) =>
+                      void updateConfigPatch(
+                        {
+                          network: {
+                            ...(cfg?.network ?? {}),
+                            allowLanCompanion: e.target.checked,
+                          },
+                        },
+                        ['network.allowLanCompanion']
+                      )
+                    }
+                    className="h-4 w-4 accent-amber-400"
+                  />
+                </label>
+              </div>
+
+              <p className="text-[11px] text-slate-400">
+                Non-loopback binding stays disabled until Allow LAN Companion is enabled and the backend restarts. Authentication is required on all protected endpoints, WebSockets, and camera routes in every mode.
+              </p>
+
+              {configSnapshot?.networkRuntime?.warning && (
+                <div className="rounded-lg border border-amber-500/35 bg-amber-950/30 px-2.5 py-1.5 text-[11px] text-amber-200">
+                  {configSnapshot.networkRuntime.warning}
+                </div>
+              )}
             </div>
 
             {hw && (

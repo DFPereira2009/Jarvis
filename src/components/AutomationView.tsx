@@ -1,28 +1,54 @@
 import React, { useState } from 'react';
 import { ArrowRight, Pause, Play, Sparkles } from 'lucide-react';
 import type { OpenJarvisState } from '../shared/types';
+import { apiFetch } from '../utils/apiClient';
 
 interface AutomationViewProps {
   state: OpenJarvisState;
   onRefresh: () => Promise<void>;
+  onCancelAutomation?: (id: string) => Promise<void>;
 }
 
-export function AutomationView({ state, onRefresh }: AutomationViewProps) {
+export function AutomationView({
+  state,
+  onRefresh,
+  onCancelAutomation,
+}: AutomationViewProps) {
   const [prompt, setPrompt] = useState('');
   const [creating, setCreating] = useState(false);
+  const [runningId, setRunningId] = useState<string | null>(null);
   const [runMessage, setRunMessage] = useState<string | null>(null);
 
   const handleRun = async (id: string) => {
-    const resp = await fetch(`/api/automations/${encodeURIComponent(id)}/run`, {
-      method: 'POST',
-    });
-    const data = (await resp.json()) as { summary?: string; error?: string };
-    setRunMessage(data.summary ?? data.error ?? 'Routine updated.');
+    setRunningId(id);
+    try {
+      const resp = await apiFetch(`/api/automations/${encodeURIComponent(id)}/run`, {
+        method: 'POST',
+      });
+      const data = (await resp.json()) as {
+        summary?: string;
+        error?: string;
+        log?: { status?: string; summary?: string };
+      };
+      setRunMessage(data.log?.summary ?? data.summary ?? data.error ?? 'Routine updated.');
+      await onRefresh();
+    } finally {
+      setRunningId(null);
+    }
+  };
+
+  const handleCancel = async (id: string) => {
+    if (onCancelAutomation) {
+      await onCancelAutomation(id);
+    } else {
+      await apiFetch(`/api/automations/${encodeURIComponent(id)}/cancel`, { method: 'POST' });
+    }
+    setRunMessage('Cancellation signal sent to workflow.');
     await onRefresh();
   };
 
   const handleToggle = async (id: string, field: 'enabled' | 'paused', value: boolean) => {
-    await fetch(`/api/automations/${encodeURIComponent(id)}`, {
+    await apiFetch(`/api/automations/${encodeURIComponent(id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ [field]: value }),
@@ -35,7 +61,7 @@ export function AutomationView({ state, onRefresh }: AutomationViewProps) {
     if (!prompt.trim()) return;
     setCreating(true);
     try {
-      const resp = await fetch('/api/automations/generate', {
+      const resp = await apiFetch('/api/automations/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ description: prompt.trim() }),
@@ -61,11 +87,18 @@ export function AutomationView({ state, onRefresh }: AutomationViewProps) {
             Visual workflows, predefined routines, voice triggers, and approval-gated execution
           </p>
         </div>
-        {state.automationsKilled && (
-          <span className="font-mono text-xs font-semibold text-rose-400">
-            All automations halted by Emergency Stop
-          </span>
-        )}
+        <div className="flex flex-col items-end gap-1">
+          {state.executionPolicy?.scheduledExecutionEnabled === false && (
+            <span className="font-mono text-[11px] text-slate-400">
+              Scheduled execution disabled (manual triggers only)
+            </span>
+          )}
+          {state.automationsKilled && (
+            <span className="font-mono text-xs font-semibold text-rose-400">
+              All automations halted by software Emergency Stop
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Natural-language workflow creation */}
@@ -170,19 +203,30 @@ export function AutomationView({ state, onRefresh }: AutomationViewProps) {
               </div>
             </div>
 
-            <div className="mt-4 flex items-center justify-between border-t border-slate-800/70 pt-3">
+            <div className="mt-4 flex items-center justify-between gap-2 border-t border-slate-800/70 pt-3">
               <span className="text-xs text-slate-500">
                 Error policy: {wf.errorHandling}
               </span>
-              <button
-                type="button"
-                disabled={!wf.enabled || wf.paused || state.emergencyStop}
-                onClick={() => void handleRun(wf.id)}
-                className="flex items-center gap-1.5 rounded-lg bg-cyan-500/15 px-3 py-1.5 text-xs font-medium text-cyan-200 ring-1 ring-cyan-500/35 hover:bg-cyan-500/25 disabled:opacity-40"
-              >
-                <Play className="h-3.5 w-3.5" />
-                Run Now
-              </button>
+              <div className="flex items-center gap-2">
+                {runningId === wf.id && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCancel(wf.id)}
+                    className="rounded-lg border border-rose-500/45 bg-rose-950/30 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-950/50"
+                  >
+                    Cancel Run
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={!wf.enabled || wf.paused || state.emergencyStop || runningId === wf.id}
+                  onClick={() => void handleRun(wf.id)}
+                  className="flex items-center gap-1.5 rounded-lg bg-cyan-500/15 px-3 py-1.5 text-xs font-medium text-cyan-200 ring-1 ring-cyan-500/35 hover:bg-cyan-500/25 disabled:opacity-40"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  {runningId === wf.id ? 'Running…' : 'Run Now'}
+                </button>
+              </div>
             </div>
           </article>
         ))}
@@ -198,15 +242,40 @@ export function AutomationView({ state, onRefresh }: AutomationViewProps) {
         ) : (
           <ul className="mt-3 divide-y divide-slate-800/70">
             {state.automationLogs.slice(0, 12).map((log) => (
-              <li key={log.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-xs">
-                <div>
-                  <span className="font-medium text-slate-100">{log.workflowName}</span>
-                  <span className="mx-2 text-slate-600" aria-hidden="true">·</span>
-                  <span className="text-slate-400">{log.summary}</span>
+              <li key={log.id} className="space-y-1.5 py-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="font-medium text-slate-100">{log.workflowName}</span>
+                    <span className="mx-2 text-slate-600" aria-hidden="true">·</span>
+                    <span className="text-slate-400">{log.summary}</span>
+                  </div>
+                  <span
+                    className={`font-mono tabular-nums ${
+                      log.status === 'completed'
+                        ? 'text-emerald-300'
+                        : log.status === 'paused-approval'
+                          ? 'text-amber-300'
+                          : log.status === 'unsupported'
+                            ? 'text-slate-300'
+                            : 'text-rose-300'
+                    }`}
+                  >
+                    {log.status} · {log.durationMs}ms
+                  </span>
                 </div>
-                <span className="font-mono text-slate-400 tabular-nums">
-                  {log.status} · {log.durationMs}ms
-                </span>
+                {log.stepResults && log.stepResults.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {log.stepResults.map((step) => (
+                      <span
+                        key={`${log.id}-${step.nodeId}`}
+                        title={step.detail}
+                        className="rounded border border-slate-800 bg-[#06090F] px-2 py-0.5 font-mono text-[10px] text-slate-400"
+                      >
+                        {step.label}: {step.status} ({step.durationMs}ms)
+                      </span>
+                    ))}
+                  </div>
+                )}
               </li>
             ))}
           </ul>

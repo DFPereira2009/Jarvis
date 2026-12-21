@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
 import type {
   GraphNode,
+  ResearchExtractedClaim,
+  ResearchJobRecord,
+  ResearchJobState,
   ResearchReport,
   ResearchSourceRecord,
   SourceQualityTier,
@@ -11,7 +14,7 @@ import { retrieveHybridMemories } from '../memory/retrieval';
 import { classifyResearchNeed } from './decision';
 import { safeFetchPublicSource } from './extractor';
 import { SearchProviderRegistry } from './providers';
-import { classifySourceQuality } from './security';
+import { classifySourceQuality, detectPromptInjection } from './security';
 
 const FAST_CHANGING_QUERY = /\b(latest|version|release|changelog|price|pricing|today|current|update|atual|vers[aã]o|lan[cç]amento)\b/i;
 const VERSION_TOKEN_RE = /\bv?(\d+\.\d+(?:\.\d+)?)\b/gi;
@@ -23,6 +26,91 @@ const LINKABLE_ENTITY_TYPES = new Set([
   'technology',
   'tool',
 ]);
+
+function normalizeContentForHash(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function computeContentHash(text: string): string | null {
+  const norm = normalizeContentForHash(text);
+  if (norm.length < 40) return null;
+  return crypto.createHash('sha256').update(norm).digest('hex').slice(0, 24);
+}
+
+function computeJaccardOverlap(a: string, b: string): number {
+  const tokensA = new Set(normalizeContentForHash(a).split(' ').filter((t) => t.length > 3));
+  const tokensB = new Set(normalizeContentForHash(b).split(' ').filter((t) => t.length > 3));
+  if (tokensA.size < 8 || tokensB.size < 8) return 0;
+  let intersection = 0;
+  for (const t of tokensA) {
+    if (tokensB.has(t)) intersection += 1;
+  }
+  const union = tokensA.size + tokensB.size - intersection;
+  return union === 0 ? 0 : intersection / union;
+}
+
+function computeOutdatedWarning(publishedAt: string | null, query: string): string | null {
+  if (!publishedAt) return null;
+  const pubMs = Date.parse(publishedAt);
+  if (!Number.isFinite(pubMs)) return null;
+  const ageDays = (Date.now() - pubMs) / 86_400_000;
+  if (ageDays > 365 && FAST_CHANGING_QUERY.test(query)) {
+    return `Published ${Math.round(ageDays / 30)} month(s) ago (${publishedAt.slice(0, 10)}); verify if newer guidance exists.`;
+  }
+  if (ageDays > 1095) {
+    return `Source is over 3 years old (${publishedAt.slice(0, 10)}).`;
+  }
+  return null;
+}
+
+function extractClaimsFromSource(source: ResearchSourceRecord): ResearchExtractedClaim[] {
+  const body = (source.contentText || source.excerpt || '').trim();
+  if (!body) return [];
+  const sentences = body
+    .split(/(?<=[.!?])\s+|\n{2,}/)
+    .map((s) => s.replace(/\s+/g, ' ').trim())
+    .filter((s) => s.length >= 28 && s.length <= 280);
+  const claims: ResearchExtractedClaim[] = [];
+  const limit = 3;
+  for (const sentence of sentences) {
+    if (claims.length >= limit) break;
+    const isLimitation = /\b(limit(?:ation|ed)?|caveat|unsupported|not yet|beta|deprecated|experimental)\b/i.test(sentence);
+    const isOpinion = source.qualityTier === 'community' || /\b(i think|in my opinion|probably|might be|seems like|recommend)\b/i.test(sentence);
+    claims.push({
+      claim: sentence,
+      evidence: source.excerpt.slice(0, 180) || sentence.slice(0, 180),
+      confidence: isLimitation
+        ? Math.min(0.75, source.confidence)
+        : isOpinion
+          ? Math.min(0.55, source.confidence)
+          : source.confidence,
+      category: isLimitation ? 'limitation' : isOpinion ? 'opinion' : 'fact',
+    });
+  }
+  return claims;
+}
+
+function buildReliabilityNotes(
+  source: ResearchSourceRecord,
+  snippetOnly: boolean,
+  duplicateOfSourceId: string | null,
+  outdatedWarning: string | null
+): string[] {
+  const notes: string[] = [];
+  if (snippetOnly) notes.push('Snippet-only evidence (full page not fetched); insufficient to confirm major claims.');
+  if (duplicateOfSourceId) notes.push(`Content overlaps heavily with existing source ${duplicateOfSourceId}; not counted as independent confirmation.`);
+  if (outdatedWarning) notes.push(outdatedWarning);
+  if (source.injectionFlags.length > 0) notes.push(`Untrusted prompt-injection markers detected (${source.injectionFlags.join(', ')}).`);
+  if (!source.publishedAt) notes.push('No explicit publication date found.');
+  if (source.qualityTier === 'community') notes.push('Community/opinion source — treat as anecdotal.');
+  if (source.inaccessibleReason) notes.push(`Access limitation: ${source.inaccessibleReason}`);
+  return notes;
+}
 
 function computeFreshnessDays(qualityTier: SourceQualityTier, queryOrText = ''): number {
   if (FAST_CHANGING_QUERY.test(queryOrText)) return 30;
@@ -93,6 +181,27 @@ function rowToSource(row: Record<string, unknown>): ResearchSourceRecord {
         ? Number(row.freshness_days)
         : null,
     expiresAt: row.expires_at ? String(row.expires_at) : null,
+    contentHash: row.content_hash ? String(row.content_hash) : null,
+    duplicateOfSourceId: row.duplicate_of_source_id ? String(row.duplicate_of_source_id) : null,
+    snippetOnly: Boolean(row.snippet_only),
+    extractedClaims: parse(row.extracted_claims_json, []),
+    reliabilityNotes: parse(row.reliability_notes_json, []),
+  };
+}
+
+function rowToJob(row: Record<string, unknown>): ResearchJobRecord {
+  return {
+    id: String(row.id),
+    query: String(row.query),
+    projectKey: row.project_key ? String(row.project_key) : null,
+    status: String(row.status) as ResearchJobState,
+    stage: String(row.stage ?? 'queued'),
+    progressPct: Number(row.progress_pct ?? 0),
+    error: row.error ? String(row.error) : null,
+    reportId: row.report_id ? String(row.report_id) : null,
+    startedAt: String(row.started_at),
+    updatedAt: String(row.updated_at),
+    finishedAt: row.finished_at ? String(row.finished_at) : null,
   };
 }
 
@@ -100,6 +209,7 @@ export class ResearchAgentService {
   public readonly memoryDb: MemoryDatabase;
   public readonly graph: KnowledgeGraphStore;
   public readonly providers: SearchProviderRegistry;
+  private readonly activeJobs = new Map<string, AbortController>();
 
   constructor(memoryDb: MemoryDatabase, graph: KnowledgeGraphStore, providers: SearchProviderRegistry) {
     this.memoryDb = memoryDb;
@@ -118,6 +228,24 @@ export class ResearchAgentService {
         : computeFreshnessDays(source.qualityTier, `${source.title} ${source.excerpt}`);
     const expiresAt = source.expiresAt ?? computeExpiresAt(source.retrievedAt, freshnessDays);
     const projectKey = source.projectKey ?? deriveProjectKey(`${source.title} ${source.excerpt}`);
+    const contentHash = source.contentHash ?? computeContentHash(source.contentText || source.excerpt);
+    const snippetOnly = Boolean(
+      source.snippetOnly ||
+        ((source.contentText || '').trim().length < 220 && !source.inaccessibleReason)
+    );
+    const extractedClaims =
+      source.extractedClaims && source.extractedClaims.length > 0
+        ? source.extractedClaims
+        : extractClaimsFromSource(source);
+    const reliabilityNotes =
+      source.reliabilityNotes && source.reliabilityNotes.length > 0
+        ? source.reliabilityNotes
+        : buildReliabilityNotes(
+            source,
+            snippetOnly,
+            source.duplicateOfSourceId ?? null,
+            source.outdatedWarning ?? null
+          );
 
     this.db
       .prepare(
@@ -125,8 +253,9 @@ export class ResearchAgentService {
           id, url, title, domain, publisher, published_at, updated_at, retrieved_at,
           provider, quality_tier, confidence, excerpt, content_text, tables_json,
           injection_flags_json, inaccessible_reason, saved_to_memory_node_id,
-          project_key, freshness_days, expires_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          project_key, freshness_days, expires_at,
+          content_hash, duplicate_of_source_id, snippet_only, extracted_claims_json, reliability_notes_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(url) DO UPDATE SET
           title = excluded.title,
           published_at = COALESCE(excluded.published_at, research_sources.published_at),
@@ -141,7 +270,12 @@ export class ResearchAgentService {
           inaccessible_reason = excluded.inaccessible_reason,
           project_key = COALESCE(excluded.project_key, research_sources.project_key),
           freshness_days = excluded.freshness_days,
-          expires_at = excluded.expires_at`
+          expires_at = excluded.expires_at,
+          content_hash = COALESCE(excluded.content_hash, research_sources.content_hash),
+          duplicate_of_source_id = excluded.duplicate_of_source_id,
+          snippet_only = excluded.snippet_only,
+          extracted_claims_json = excluded.extracted_claims_json,
+          reliability_notes_json = excluded.reliability_notes_json`
       )
       .run(
         source.id,
@@ -163,10 +297,26 @@ export class ResearchAgentService {
         source.savedToMemoryNodeId,
         projectKey,
         freshnessDays,
-        expiresAt
+        expiresAt,
+        contentHash,
+        source.duplicateOfSourceId ?? null,
+        snippetOnly ? 1 : 0,
+        JSON.stringify(extractedClaims),
+        JSON.stringify(reliabilityNotes)
       );
     const saved = this.db.prepare('SELECT * FROM research_sources WHERE url = ?').get(source.url);
-    return saved ? rowToSource(saved) : { ...source, projectKey, freshnessDays, expiresAt };
+    return saved
+      ? rowToSource(saved)
+      : {
+          ...source,
+          projectKey,
+          freshnessDays,
+          expiresAt,
+          contentHash,
+          snippetOnly,
+          extractedClaims,
+          reliabilityNotes,
+        };
   }
 
   public listSources(limit = 40): ResearchSourceRecord[] {
@@ -213,8 +363,158 @@ export class ResearchAgentService {
     return reports;
   }
 
+  public listJobs(limit = 20): ResearchJobRecord[] {
+    return this.db
+      .prepare('SELECT * FROM research_jobs ORDER BY started_at DESC LIMIT ?')
+      .all(Math.max(1, Math.min(100, limit)))
+      .map(rowToJob);
+  }
+
+  public getJob(jobId: string): ResearchJobRecord | null {
+    const row = this.db.prepare('SELECT * FROM research_jobs WHERE id = ?').get(jobId);
+    return row ? rowToJob(row) : null;
+  }
+
+  public getReport(reportId: string): ResearchReport | null {
+    const row = this.db
+      .prepare('SELECT report_json FROM research_reports WHERE id = ?')
+      .get(reportId);
+    if (!row) return null;
+    try {
+      return JSON.parse(String(row.report_json)) as ResearchReport;
+    } catch {
+      return null;
+    }
+  }
+
+  private upsertJob(job: ResearchJobRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO research_jobs (
+          id, query, project_key, status, stage, progress_pct, error, report_id, started_at, updated_at, finished_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          status = excluded.status,
+          stage = excluded.stage,
+          progress_pct = excluded.progress_pct,
+          error = excluded.error,
+          report_id = excluded.report_id,
+          updated_at = excluded.updated_at,
+          finished_at = excluded.finished_at`
+      )
+      .run(
+        job.id,
+        job.query,
+        job.projectKey,
+        job.status,
+        job.stage,
+        Math.max(0, Math.min(100, Math.round(job.progressPct))),
+        job.error,
+        job.reportId,
+        job.startedAt,
+        job.updatedAt,
+        job.finishedAt
+      );
+  }
+
+  public reconcileInterruptedJobsOnStartup(): number {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE research_jobs
+         SET status = 'cancelled', stage = 'interrupted-restart', error = 'Interrupted by server restart.',
+             updated_at = ?, finished_at = ?
+         WHERE status IN ('queued', 'running')`
+      )
+      .run(now, now);
+    return Number(res.changes ?? 0);
+  }
+
+  public cancelResearchJob(jobId: string): { ok: boolean; job: ResearchJobRecord | null } {
+    const existing = this.getJob(jobId);
+    if (!existing) return { ok: false, job: null };
+    const controller = this.activeJobs.get(jobId);
+    if (controller) {
+      controller.abort('Cancelled by user.');
+      this.activeJobs.delete(jobId);
+    }
+    if (existing.status === 'queued' || existing.status === 'running') {
+      const now = new Date().toISOString();
+      const cancelled: ResearchJobRecord = {
+        ...existing,
+        status: 'cancelled',
+        stage: 'cancelled',
+        error: 'Cancelled by user.',
+        updatedAt: now,
+        finishedAt: now,
+      };
+      this.upsertJob(cancelled);
+      return { ok: true, job: cancelled };
+    }
+    return { ok: false, job: existing };
+  }
+
+  public startResearchJob(
+    query: string,
+    options: {
+      fetchPages?: boolean;
+      maxSources?: number;
+      projectKey?: string | null;
+      forceWeb?: boolean;
+      autoSaveFindings?: boolean;
+    } = {}
+  ): { job: ResearchJobRecord; completion: Promise<ResearchReport> } {
+    const now = new Date().toISOString();
+    const jobId = `rjob-${crypto.randomUUID().slice(0, 10)}`;
+    const job: ResearchJobRecord = {
+      id: jobId,
+      query: query.trim(),
+      projectKey: options.projectKey ?? deriveProjectKey(query),
+      status: 'running',
+      stage: 'planning',
+      progressPct: 5,
+      error: null,
+      reportId: null,
+      startedAt: now,
+      updatedAt: now,
+      finishedAt: null,
+    };
+    const controller = new AbortController();
+    this.activeJobs.set(jobId, controller);
+    this.upsertJob(job);
+
+    const completion = this.runResearch(query, {
+      ...options,
+      signal: controller.signal,
+      jobId,
+    }).finally(() => {
+      this.activeJobs.delete(jobId);
+    });
+
+    return { job, completion };
+  }
+
+  public shutdown(): void {
+    for (const [id, controller] of this.activeJobs.entries()) {
+      controller.abort('Server shutting down.');
+      const existing = this.getJob(id);
+      if (existing && (existing.status === 'queued' || existing.status === 'running')) {
+        const now = new Date().toISOString();
+        this.upsertJob({
+          ...existing,
+          status: 'cancelled',
+          stage: 'shutdown',
+          error: 'Cancelled on shutdown.',
+          updatedAt: now,
+          finishedAt: now,
+        });
+      }
+    }
+    this.activeJobs.clear();
+  }
+
   private resolveProjectAnchor(projectKey: string | null): string {
-    if (projectKey === 'ender-3-v3-ke') return 'node-project-printer';
+    if (projectKey === '3d-printers' || projectKey === 'ender-3-v3-ke') return 'node-project-printer';
     if (projectKey === 'jarvis-android') return 'node-project-android';
     if (projectKey === 'jarvis-core') return 'node-project-jarvis';
     return 'node-agent-research';
@@ -401,7 +701,55 @@ export class ResearchAgentService {
       )
       .run(sourceNode.id, targetProject, freshnessDays, expiresAt, source.id);
 
+    this.graph.logAccessAudit({
+      actor: 'research-agent',
+      agentId: 'agent-research',
+      action: 'research_save_memory',
+      nodeId: sourceNode.id,
+      detail: `Saved external source "${source.domain}" to graph (finding=${Boolean(findingNode)}).`,
+    });
+
     return { ok: true, node: sourceNode, findingNode, linkedEntities };
+  }
+
+  public saveReportFindingsToMemory(
+    reportId: string,
+    projectKey?: string | null
+  ):
+    | { ok: true; savedFindings: Array<{ nodeId: string; name: string; projectKey: string | null }>; skipped: number }
+    | { ok: false; error: string } {
+    const report = this.getReport(reportId);
+    if (!report) return { ok: false, error: 'Research report not found.' };
+    const savedFindings: Array<{ nodeId: string; name: string; projectKey: string | null }> = [];
+    let skipped = 0;
+
+    for (const src of report.sources) {
+      if (
+        src.inaccessibleReason ||
+        src.injectionFlags.length > 0 ||
+        src.snippetOnly ||
+        src.duplicateOfSourceId ||
+        src.qualityTier === 'community'
+      ) {
+        skipped += 1;
+        continue;
+      }
+      const res = this.saveSourceToMemory(src.id, projectKey ?? src.projectKey ?? null, {
+        createFinding: true,
+        freshnessDays: src.freshnessDays ?? undefined,
+      });
+      if (res.ok && res.findingNode) {
+        savedFindings.push({
+          nodeId: res.findingNode.id,
+          name: res.findingNode.name,
+          projectKey: res.findingNode.projectKey,
+        });
+      } else {
+        skipped += 1;
+      }
+    }
+
+    return { ok: true, savedFindings, skipped };
   }
 
   public unlinkSourceFromMemory(
@@ -536,8 +884,8 @@ export class ResearchAgentService {
     return { warnings: [...new Set(warnings)], recordedCount };
   }
 
-  public async fetchAndStoreUrl(url: string): Promise<ResearchSourceRecord> {
-    const fetched = await safeFetchPublicSource(url, 'direct-fetch');
+  public async fetchAndStoreUrl(url: string, signal?: AbortSignal): Promise<ResearchSourceRecord> {
+    const fetched = await safeFetchPublicSource(url, 'direct-fetch', { signal });
     if (fetched.domain === 'blocked') {
       return fetched;
     }
@@ -547,10 +895,11 @@ export class ResearchAgentService {
   /**
    * Executes a full real research workflow for J.O.C.A.S.T.A.:
    * 1) Classifies need & decomposes into sub-queries
-   * 2) Retrieves permission-scoped project memory
-   * 3) Searches enabled providers with fallback
+   * 2) Retrieves permission-scoped project memory (never sensitive/personal)
+   * 3) Searches enabled providers with fallback & AbortSignal cancellation
    * 4) Fetches top public URLs safely (public-host guarded, prompt-injection fenced)
-   * 5) Compares clean sources against safe project memory & optionally saves verified findings
+   * 5) Detects duplicate/copied sources, snippet-only evidence, and outdated dates
+   * 6) Extracts structured claims/reliability notes, checks memory contradictions, & saves cleanly
    */
   public async runResearch(
     query: string,
@@ -560,8 +909,23 @@ export class ResearchAgentService {
       projectKey?: string | null;
       forceWeb?: boolean;
       autoSaveFindings?: boolean;
+      signal?: AbortSignal;
+      jobId?: string;
     } = {}
   ): Promise<ResearchReport> {
+    const signal = options.signal;
+    const jobId = options.jobId ?? null;
+    const updateJob = (patch: Partial<ResearchJobRecord>) => {
+      if (!jobId) return;
+      const existing = this.getJob(jobId);
+      if (!existing) return;
+      this.upsertJob({
+        ...existing,
+        ...patch,
+        updatedAt: new Date().toISOString(),
+      });
+    };
+
     const decision = classifyResearchNeed(query);
     const subQueries =
       decision.suggestedQueries.length > 0 ? decision.suggestedQueries : [query.trim()];
@@ -569,10 +933,13 @@ export class ResearchAgentService {
     const createdAt = new Date().toISOString();
     const effectiveProjectKey = options.projectKey ?? deriveProjectKey(query);
 
+    updateJob({ stage: 'retrieving-memory', progressPct: 15 });
+
     const memoryHits = retrieveHybridMemories(this.graph, {
       query,
       agentId: 'agent-research',
       projectKey: effectiveProjectKey,
+      excludeSensitive: true,
       limit: 5,
     });
 
@@ -592,11 +959,16 @@ export class ResearchAgentService {
     }> = [];
     const seenUrls = new Set<string>();
     const unverified: string[] = [];
+    const limitations: string[] = [];
+    const unresolvedQuestions: string[] = [];
+    const duplicateSources: Array<{ sourceId: string; duplicateOfSourceId: string; reason: string }> = [];
 
     const shouldSearchWeb = Boolean(options.forceWeb || decision.needsWeb);
-    if (shouldSearchWeb) {
+    if (shouldSearchWeb && !signal?.aborted) {
+      updateJob({ stage: 'searching-providers', progressPct: 30 });
       for (const sq of subQueries.slice(0, 2)) {
-        const res = await this.providers.searchWithFallback(sq, maxSources);
+        if (signal?.aborted) break;
+        const res = await this.providers.searchWithFallback(sq, maxSources, signal);
         for (const p of res.providersUsed) providersUsed.add(p);
         for (const err of res.errors) {
           unverified.push(`Provider ${err.provider} failed: ${err.error}`);
@@ -611,9 +983,24 @@ export class ResearchAgentService {
     }
 
     const sources: ResearchSourceRecord[] = [];
-    for (const hit of rawHits.slice(0, maxSources)) {
+    if (!signal?.aborted) {
+      updateJob({ stage: 'fetching-sources', progressPct: 55 });
+    }
+
+    const targets = rawHits.slice(0, maxSources);
+    for (let idx = 0; idx < targets.length; idx += 1) {
+      if (signal?.aborted) break;
+      const hit = targets[idx];
+      updateJob({
+        stage: `verifying-source-${idx + 1}/${targets.length}`,
+        progressPct: 55 + Math.round(((idx + 1) / Math.max(1, targets.length)) * 25),
+      });
+
+      let candidate: ResearchSourceRecord;
+      let snippetOnly = false;
+
       if (options.fetchPages !== false) {
-        const fetched = await safeFetchPublicSource(hit.url, hit.provider);
+        const fetched = await safeFetchPublicSource(hit.url, hit.provider, { signal });
         if (!fetched.excerpt && hit.snippet) {
           fetched.excerpt = hit.snippet;
         }
@@ -623,19 +1010,21 @@ export class ResearchAgentService {
         if (!fetched.publishedAt && hit.publishedAt) {
           fetched.publishedAt = hit.publishedAt;
         }
+        snippetOnly = (fetched.contentText || '').trim().length < 220 && !fetched.inaccessibleReason;
         const freshnessDays = computeFreshnessDays(fetched.qualityTier, `${query} ${fetched.title}`);
-        sources.push(
-          this.persistSource({
-            ...fetched,
-            projectKey: effectiveProjectKey,
-            freshnessDays,
-            expiresAt: computeExpiresAt(fetched.retrievedAt, freshnessDays),
-          })
-        );
+        candidate = {
+          ...fetched,
+          projectKey: effectiveProjectKey,
+          freshnessDays,
+          expiresAt: computeExpiresAt(fetched.retrievedAt, freshnessDays),
+          snippetOnly,
+          confidence: snippetOnly ? Math.min(0.45, fetched.confidence * 0.7) : fetched.confidence,
+        };
       } else {
         const quality = classifySourceQuality(hit.url);
         const freshnessDays = computeFreshnessDays(quality.tier, `${query} ${hit.title}`);
-        const rec: ResearchSourceRecord = {
+        snippetOnly = true;
+        candidate = {
           id: `src-${crypto.createHash('sha256').update(hit.url).digest('hex').slice(0, 10)}`,
           url: hit.url,
           title: hit.title,
@@ -646,20 +1035,71 @@ export class ResearchAgentService {
           retrievedAt: createdAt,
           provider: hit.provider,
           qualityTier: quality.tier,
-          confidence: quality.confidence * 0.85,
+          confidence: Math.min(0.48, quality.confidence * 0.65),
           excerpt: hit.snippet,
           contentText: hit.snippet,
           tables: [],
-          injectionFlags: [],
+          injectionFlags: detectPromptInjection(`${hit.title} ${hit.snippet}`),
           inaccessibleReason: null,
           savedToMemoryNodeId: null,
           projectKey: effectiveProjectKey,
           freshnessDays,
           expiresAt: computeExpiresAt(createdAt, freshnessDays),
+          snippetOnly: true,
         };
-        sources.push(this.persistSource(rec));
       }
+
+      // Duplicate / copied-content detection against already-gathered sources in this run
+      const candidateBody = candidate.contentText || candidate.excerpt;
+      const contentHash = computeContentHash(candidateBody);
+      let duplicateOfSourceId: string | null = null;
+      for (const prior of sources) {
+        if (prior.inaccessibleReason) continue;
+        if (contentHash && prior.contentHash && contentHash === prior.contentHash) {
+          duplicateOfSourceId = prior.id;
+          duplicateSources.push({
+            sourceId: candidate.id,
+            duplicateOfSourceId: prior.id,
+            reason: `Identical normalized content hash to ${prior.domain}.`,
+          });
+          break;
+        }
+        const overlap = computeJaccardOverlap(candidateBody, prior.contentText || prior.excerpt);
+        if (overlap >= 0.8) {
+          duplicateOfSourceId = prior.id;
+          duplicateSources.push({
+            sourceId: candidate.id,
+            duplicateOfSourceId: prior.id,
+            reason: `High textual overlap (${Math.round(overlap * 100)}%) with ${prior.domain}.`,
+          });
+          break;
+        }
+      }
+
+      const outdatedWarning = computeOutdatedWarning(candidate.publishedAt, query);
+      const extractedClaims = extractClaimsFromSource(candidate);
+      const reliabilityNotes = buildReliabilityNotes(
+        candidate,
+        snippetOnly,
+        duplicateOfSourceId,
+        outdatedWarning
+      );
+
+      const persisted = this.persistSource({
+        ...candidate,
+        contentHash,
+        duplicateOfSourceId,
+        snippetOnly,
+        outdatedWarning,
+        extractedClaims,
+        reliabilityNotes,
+      });
+      persisted.outdatedWarning = outdatedWarning;
+      sources.push(persisted);
     }
+
+    const cancelled = Boolean(signal?.aborted);
+    updateJob({ stage: cancelled ? 'cancelled' : 'synthesizing', progressPct: cancelled ? 100 : 88 });
 
     const verifiedFacts: ResearchReport['verifiedFacts'] = [];
     const opinions: ResearchReport['opinions'] = [];
@@ -671,6 +1111,7 @@ export class ResearchAgentService {
     for (const src of sources) {
       if (src.inaccessibleReason) {
         unverified.push(`${src.domain}: ${src.inaccessibleReason}`);
+        limitations.push(`${src.domain} could not be accessed (${src.inaccessibleReason}).`);
         continue;
       }
       if (src.injectionFlags.length > 0) {
@@ -678,8 +1119,22 @@ export class ResearchAgentService {
           `Flagged untrusted instruction patterns inside ${src.domain} (${src.injectionFlags.join(', ')}). Treated strictly as data.`
         );
       }
+      if (src.duplicateOfSourceId) {
+        limitations.push(`${src.domain} duplicates content from another source and was excluded from independent fact count.`);
+        continue;
+      }
+      if (src.outdatedWarning) {
+        limitations.push(`${src.domain}: ${src.outdatedWarning}`);
+      }
       const claimText = src.excerpt.replace(/\s+/g, ' ').trim();
       if (!claimText) continue;
+
+      if (src.snippetOnly) {
+        unverified.push(
+          `Snippet-only excerpt from ${src.domain} (full page not available); insufficient for high-confidence verification.`
+        );
+        continue;
+      }
       if (src.qualityTier === 'community') {
         opinions.push({ claim: `${src.title}: ${claimText}`, sourceIds: [src.id] });
       } else {
@@ -690,7 +1145,7 @@ export class ResearchAgentService {
     // Cross-source version conflict detection across clean passages
     const versionsBySource = new Map<string, string[]>();
     for (const src of sources) {
-      if (src.inaccessibleReason || src.injectionFlags.length > 0) continue;
+      if (src.inaccessibleReason || src.injectionFlags.length > 0 || src.duplicateOfSourceId) continue;
       const matches = extractVersionNumbers(`${src.excerpt} ${src.title}`);
       if (matches.length > 0) {
         versionsBySource.set(src.domain, matches.slice(0, 3));
@@ -701,18 +1156,29 @@ export class ResearchAgentService {
       contradictions.push(
         `Sources mention multiple version numbers (${[...new Set(allVersions)].slice(0, 5).join(', ')}). Check publication dates before assuming which is latest.`
       );
+      unresolvedQuestions.push(
+        `Which version (${[...new Set(allVersions)].slice(0, 4).join(', ')}) is currently recommended for production?`
+      );
     }
 
     // Research-vs-memory contradiction detection (strictly safe project/external nodes only)
     const memoryCheck = this.compareSourcesWithMemory(sources, effectiveProjectKey);
     for (const w of memoryCheck.warnings) {
       contradictions.push(w);
+      unresolvedQuestions.push(`Reconcile external research with stored project memory: ${w}`);
     }
 
-    // Optional selective persistence of clean official/academic findings as isolated external nodes
-    if (options.autoSaveFindings) {
+    // Optional selective persistence of clean, non-duplicate, full-text official/academic findings
+    if (options.autoSaveFindings && !cancelled) {
       for (const src of sources) {
-        if (src.inaccessibleReason || src.injectionFlags.length > 0) continue;
+        if (
+          src.inaccessibleReason ||
+          src.injectionFlags.length > 0 ||
+          src.snippetOnly ||
+          src.duplicateOfSourceId
+        ) {
+          continue;
+        }
         if (src.qualityTier !== 'official' && src.qualityTier !== 'academic') continue;
         const saved = this.saveSourceToMemory(src.id, effectiveProjectKey, {
           createFinding: true,
@@ -727,17 +1193,28 @@ export class ResearchAgentService {
               projectKey: saved.findingNode.projectKey,
             });
           }
-          // Sync updated savedToMemoryNodeId onto in-memory report copy
           src.savedToMemoryNodeId = saved.node.id;
         }
       }
     }
 
+    if (cancelled) {
+      limitations.push('Research was cancelled before completing all steps. Partial results shown.');
+    }
+
     if (verifiedFacts.length > 0) {
-      const officialCount = sources.filter((s) => s.qualityTier === 'official' || s.qualityTier === 'academic').length;
+      const independentCount = sources.filter(
+        (s) => !s.inaccessibleReason && !s.duplicateOfSourceId && !s.snippetOnly
+      ).length;
+      const officialCount = sources.filter(
+        (s) => (s.qualityTier === 'official' || s.qualityTier === 'academic') && !s.duplicateOfSourceId
+      ).length;
       conclusions.push(
-        `Retrieved ${sources.length} real source(s) (${officialCount} official/academic) using ${[...providersUsed].join(', ') || 'direct retrieval'}. Review cited dates for freshness.`
+        `Verified across ${independentCount} independent full-text source(s) (${officialCount} official/academic) via ${[...providersUsed].join(', ') || 'direct retrieval'}.`
       );
+      if (independentCount === 1) {
+        unresolvedQuestions.push('Only one independent full-text source was retrieved; seek corroboration for critical decisions.');
+      }
     } else if (!shouldSearchWeb) {
       conclusions.push(
         `No external web search was triggered (${decision.mode}): ${decision.reason}`
@@ -746,16 +1223,21 @@ export class ResearchAgentService {
       unverified.push(
         'No online search results were returned. Check network connectivity or configure SearXNG, Brave Search API, or Tavily.'
       );
+      unresolvedQuestions.push(`Unable to verify "${query.trim().slice(0, 80)}" from live sources.`);
     }
 
     const summaryLines: string[] = [];
-    if (!shouldSearchWeb) {
+    if (cancelled) {
+      summaryLines.push(`Research cancelled with ${sources.length} partial source(s) retrieved.`);
+    } else if (!shouldSearchWeb) {
       summaryLines.push(`Decision engine routed this request to "${decision.mode}" — ${decision.reason}`);
     } else if (sources.length > 0) {
       summaryLines.push(
-        `J.O.C.A.S.T.A. gathered ${sources.length} source(s) (${verifiedFacts.length} grounded fact excerpts, ${opinions.length} community viewpoints).`
+        `J.O.C.A.S.T.A. gathered ${sources.length} source(s) (${verifiedFacts.length} grounded fact excerpts, ${opinions.length} community viewpoints, ${duplicateSources.length} duplicate(s) filtered).`
       );
-      if (sources[0]?.excerpt) {
+      if (verifiedFacts[0]) {
+        summaryLines.push(`Top verified excerpt: ${verifiedFacts[0].claim.slice(0, 260)}`);
+      } else if (sources[0]?.excerpt) {
         summaryLines.push(`Top source (${sources[0].domain}): ${sources[0].excerpt.slice(0, 260)}`);
       }
     } else {
@@ -764,6 +1246,7 @@ export class ResearchAgentService {
       );
     }
 
+    const finalStatus: ResearchJobState = cancelled ? 'cancelled' : 'completed';
     const report: ResearchReport = {
       id: `rep-${crypto.randomUUID().slice(0, 8)}`,
       query,
@@ -776,6 +1259,11 @@ export class ResearchAgentService {
       opinions,
       unverified,
       contradictions,
+      unresolvedQuestions,
+      limitations,
+      duplicateSources,
+      status: finalStatus,
+      jobId,
       sources,
       memoryContextUsed,
       savedFindings,
@@ -788,6 +1276,17 @@ export class ResearchAgentService {
     this.db
       .prepare('INSERT INTO research_reports (id, query, report_json, created_at) VALUES (?, ?, ?, ?)')
       .run(report.id, report.query, JSON.stringify(report), report.createdAt);
+
+    if (jobId) {
+      updateJob({
+        status: finalStatus,
+        stage: cancelled ? 'cancelled' : 'completed',
+        progressPct: 100,
+        reportId: report.id,
+        finishedAt: new Date().toISOString(),
+        error: cancelled ? 'Cancelled by user.' : null,
+      });
+    }
 
     return report;
   }

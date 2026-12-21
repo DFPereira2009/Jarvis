@@ -178,7 +178,9 @@ test('SearchProviderRegistry uses mock SearXNG server, caches results, and Resea
       maxSources: 2,
     });
     assert.equal(report.sources.length, 1);
-    assert.equal(report.verifiedFacts.length, 1);
+    // Phase 4.3: snippet-only search hits (fetchPages: false) must not be promoted to verifiedFacts
+    assert.equal(report.sources[0].snippetOnly, true);
+    assert.equal(report.verifiedFacts.length, 0);
 
     const saved = agent.saveSourceToMemory(report.sources[0].id, 'jarvis-core');
     assert.equal(saved.ok, true);
@@ -369,22 +371,30 @@ test('Phase 5: selective research-to-memory saves findings, links safe entities,
       autoSaveFindings: true,
     });
 
-    // Only official source auto-saved as research_finding; community opinion excluded
+    // Phase 4.3: snippet-only hits (fetchPages: false) are never auto-saved into memory
     assert.equal(report.sources.length, 2);
-    assert.equal(report.savedFindings?.length, 1);
-    assert.ok(report.linkedEntities?.includes('Ollama'));
+    assert.equal(report.savedFindings?.length ?? 0, 0);
 
     const officialSrc = report.sources.find((s) => s.domain === 'ollama.com');
     assert.ok(officialSrc);
+    assert.equal(officialSrc.snippetOnly, true);
     assert.equal(officialSrc.projectKey, 'jarvis-core');
     assert.equal(officialSrc.freshnessDays, 30);
     assert.ok(officialSrc.expiresAt);
-    assert.ok(officialSrc.savedToMemoryNodeId);
 
-    const findingNode = graph.getNode(report.savedFindings![0].nodeId);
-    assert.equal(findingNode?.entityType, 'research_finding');
-    assert.equal(findingNode?.privacy, 'external');
-    assert.equal(findingNode?.status, 'external_research');
+    // Explicit user save still stores finding, links safe entity, and persists provenance
+    const explicitSave = agent.saveSourceToMemory(officialSrc.id, 'jarvis-core', {
+      createFinding: true,
+      freshnessDays: officialSrc.freshnessDays ?? undefined,
+    });
+    assert.equal(explicitSave.ok, true);
+    if (explicitSave.ok && explicitSave.findingNode) {
+      assert.ok(explicitSave.linkedEntities.includes('Ollama'));
+      const findingNode = graph.getNode(explicitSave.findingNode.id);
+      assert.equal(findingNode?.entityType, 'research_finding');
+      assert.equal(findingNode?.privacy, 'external');
+      assert.equal(findingNode?.status, 'external_research');
+    }
 
     // Contradiction detected against stored Ollama 0.6.1
     assert.ok((report.memoryContradictions?.length ?? 0) >= 1);

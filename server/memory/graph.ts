@@ -6,12 +6,122 @@ import type {
   GraphMemoryKind,
   GraphNode,
   GraphViewPayload,
+  MemoryAccessAuditEntry,
   MemoryContradiction,
   MemoryOverview,
   PrivacyClass,
   RelationshipType,
 } from '../../src/shared/types';
 import { CURRENT_SCHEMA_VERSION, MemoryDatabase, deriveCanonicalKey, normalizeAlias } from './db';
+
+export const VALID_ENTITY_TYPES: ReadonlySet<GraphEntityType> = new Set<GraphEntityType>([
+  'user',
+  'person',
+  'device',
+  'application',
+  'project',
+  'technology',
+  'agent',
+  'preference',
+  'routine',
+  'procedure',
+  'event',
+  'task',
+  'document',
+  'concept',
+  'source',
+  'research_finding',
+  'location',
+  'fact',
+]);
+
+export const VALID_MEMORY_KINDS: ReadonlySet<GraphMemoryKind> = new Set<GraphMemoryKind>([
+  'episodic',
+  'semantic',
+  'procedural',
+  'preference',
+  'project',
+  'working',
+]);
+
+export const VALID_EPISTEMIC_STATUSES: ReadonlySet<EpistemicStatus> = new Set<EpistemicStatus>([
+  'confirmed',
+  'inferred',
+  'temporary',
+  'uncertain',
+  'outdated',
+  'external_research',
+]);
+
+export const VALID_PRIVACY_CLASSES: ReadonlySet<PrivacyClass> = new Set<PrivacyClass>([
+  'personal',
+  'project',
+  'external',
+  'sensitive',
+]);
+
+export const VALID_RELATIONSHIP_TYPES: ReadonlySet<RelationshipType> = new Set<RelationshipType>([
+  'OWNS',
+  'CONTAINS',
+  'PART_OF',
+  'USES',
+  'RUNS',
+  'DEVELOPS',
+  'WORKS_ON',
+  'CREATED',
+  'CREATED_BY',
+  'DECIDED',
+  'DERIVED_FROM',
+  'INTEGRATES',
+  'CONFIGURED_WITH',
+  'PREFERS',
+  'BELONGS_TO',
+  'CAUSED',
+  'DESCRIBES',
+  'COMPLETED',
+  'DEPENDS_ON',
+  'SUPPORTS',
+  'CONTRADICTS',
+  'SUPERSEDES',
+  'REPLACED_BY',
+  'RELATED_TO',
+  'LEARNED_FROM',
+]);
+
+export function normalizeRelationshipType(raw: string): RelationshipType | null {
+  const normalized = raw.trim().toUpperCase().replace(/[\s-]+/g, '_');
+  if (VALID_RELATIONSHIP_TYPES.has(normalized as RelationshipType)) {
+    return normalized as RelationshipType;
+  }
+  return null;
+}
+
+const PROTECTED_CORE_NODE_IDS = new Set([
+  'node-user',
+  'node-project-jarvis',
+  'node-project-android',
+  'node-project-printer',
+]);
+
+function clamp01(value: unknown, fallback: number): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(0, Math.min(1, num));
+}
+
+function isPlainSafeObject(val: unknown): val is Record<string, string | number | boolean | null> {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
+  for (const key of Object.keys(val)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') return false;
+  }
+  return true;
+}
+
+export function isNodeExpired(node: Pick<GraphNode, 'expiresAt'>, nowMs = Date.now()): boolean {
+  if (!node.expiresAt) return false;
+  const expMs = Date.parse(node.expiresAt);
+  return Number.isFinite(expMs) && expMs <= nowMs;
+}
 
 function parseJson<T>(raw: unknown, fallback: T): T {
   try {
@@ -45,6 +155,8 @@ export function rowToNode(row: Record<string, unknown>): GraphNode {
     supersedesId: row.supersedes_id ? String(row.supersedes_id) : null,
     evidenceCount: Number(row.evidence_count ?? 1),
     freshnessDays: row.freshness_days === null || row.freshness_days === undefined ? null : Number(row.freshness_days),
+    importance: row.importance === null || row.importance === undefined ? 0.6 : clamp01(row.importance, 0.6),
+    expiresAt: row.expires_at ? String(row.expires_at) : null,
   };
 }
 
@@ -103,6 +215,8 @@ export interface CreateNodeInput {
   evidenceCount?: number;
   supersedesId?: string | null;
   freshnessDays?: number | null;
+  importance?: number;
+  expiresAt?: string | null;
 }
 
 export interface UpdateNodeInput {
@@ -121,6 +235,8 @@ export interface UpdateNodeInput {
   isCurrent?: boolean;
   validTo?: string | null;
   freshnessDays?: number | null;
+  importance?: number;
+  expiresAt?: string | null;
 }
 
 export interface UpdateEdgeInput {
@@ -319,6 +435,10 @@ export class KnowledgeGraphStore {
       supersedesId: input.supersedesId ?? null,
       evidenceCount: Math.max(1, Number(input.evidenceCount ?? 1)),
       freshnessDays: input.freshnessDays ?? null,
+      importance: clamp01(input.importance, status === 'confirmed' ? 0.72 : 0.55),
+      expiresAt: input.expiresAt ?? (input.freshnessDays && input.freshnessDays > 0
+        ? new Date(Date.now() + input.freshnessDays * 86_400_000).toISOString()
+        : null),
     };
 
     this.memoryDb.transaction(() => {
@@ -327,8 +447,9 @@ export class KnowledgeGraphStore {
           `INSERT INTO memory_nodes (
             id, entity_type, memory_kind, name, canonical_key, aliases_json, description, project_key, properties_json,
             status, privacy, confidence, sources_json, tags_json,
-            valid_from, valid_to, learned_at, updated_at, is_current, supersedes_id, evidence_count, freshness_days
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            valid_from, valid_to, learned_at, updated_at, is_current, supersedes_id, evidence_count, freshness_days,
+            importance, expires_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           node.id,
@@ -352,7 +473,9 @@ export class KnowledgeGraphStore {
           node.isCurrent ? 1 : 0,
           node.supersedesId,
           node.evidenceCount,
-          node.freshnessDays
+          node.freshnessDays,
+          node.importance ?? 0.6,
+          node.expiresAt ?? null
         );
       this.syncNodeAliasesTable(node.id, node.aliases);
       this.syncNodeFts(node);
@@ -404,6 +527,8 @@ export class KnowledgeGraphStore {
       isCurrent: nextIsCurrent,
       validTo: patch.validTo !== undefined ? patch.validTo : !nextIsCurrent && !existing.validTo ? now : existing.validTo,
       freshnessDays: patch.freshnessDays !== undefined ? patch.freshnessDays : existing.freshnessDays,
+      importance: patch.importance !== undefined ? clamp01(patch.importance, existing.importance ?? 0.6) : (existing.importance ?? 0.6),
+      expiresAt: patch.expiresAt !== undefined ? patch.expiresAt : (existing.expiresAt ?? null),
       updatedAt: now,
     };
 
@@ -413,7 +538,7 @@ export class KnowledgeGraphStore {
           `UPDATE memory_nodes SET
             entity_type = ?, memory_kind = ?, name = ?, canonical_key = ?, aliases_json = ?, description = ?, project_key = ?,
             properties_json = ?, status = ?, privacy = ?, confidence = ?, tags_json = ?,
-            is_current = ?, valid_to = ?, freshness_days = ?, updated_at = ?
+            is_current = ?, valid_to = ?, freshness_days = ?, importance = ?, expires_at = ?, updated_at = ?
            WHERE id = ?`
         )
         .run(
@@ -432,6 +557,8 @@ export class KnowledgeGraphStore {
           updated.isCurrent ? 1 : 0,
           updated.validTo,
           updated.freshnessDays,
+          updated.importance ?? 0.6,
+          updated.expiresAt ?? null,
           updated.updatedAt,
           id
         );
@@ -444,21 +571,111 @@ export class KnowledgeGraphStore {
     return updated;
   }
 
-  public deleteNode(id: string): boolean {
+  public logAccessAudit(entry: {
+    actor: string;
+    agentId?: string | null;
+    action: string;
+    nodeId?: string | null;
+    detail: string;
+  }): void {
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO memory_access_audit (id, actor, agent_id, action, node_id, detail, timestamp)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          `maud-${crypto.randomUUID().slice(0, 10)}`,
+          entry.actor.slice(0, 80),
+          entry.agentId ? entry.agentId.slice(0, 80) : null,
+          entry.action.slice(0, 60),
+          entry.nodeId ? entry.nodeId.slice(0, 100) : null,
+          entry.detail.slice(0, 400),
+          new Date().toISOString()
+        );
+    } catch {
+      // Auditing must never crash primary operations
+    }
+  }
+
+  public listAccessAudit(limit = 50): MemoryAccessAuditEntry[] {
+    const safeLimit = Math.max(1, Math.min(200, Number(limit) || 50));
+    const rows = this.db
+      .prepare('SELECT * FROM memory_access_audit ORDER BY timestamp DESC LIMIT ?')
+      .all(safeLimit);
+    return rows.map((r) => ({
+      id: String(r.id),
+      actor: String(r.actor),
+      agentId: r.agent_id ? String(r.agent_id) : null,
+      action: String(r.action),
+      nodeId: r.node_id ? String(r.node_id) : null,
+      detail: String(r.detail),
+      timestamp: String(r.timestamp),
+    }));
+  }
+
+  public saveEmbedding(nodeId: string, provider: string, vector: number[]): boolean {
+    if (!this.getNode(nodeId) || !Array.isArray(vector) || vector.length === 0) return false;
+    const clean = vector.filter((v) => typeof v === 'number' && Number.isFinite(v));
+    if (clean.length === 0) return false;
+    this.db
+      .prepare(
+        `INSERT INTO memory_embeddings (node_id, provider, dims, vector_json, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(node_id) DO UPDATE SET
+           provider = excluded.provider,
+           dims = excluded.dims,
+           vector_json = excluded.vector_json,
+           updated_at = excluded.updated_at`
+      )
+      .run(nodeId, provider.slice(0, 80), clean.length, JSON.stringify(clean), new Date().toISOString());
+    return true;
+  }
+
+  public getEmbedding(nodeId: string): { provider: string; vector: number[] } | null {
+    const row = this.db
+      .prepare('SELECT provider, vector_json FROM memory_embeddings WHERE node_id = ?')
+      .get(nodeId);
+    if (!row) return null;
+    const parsed = parseJson<unknown>(row.vector_json, []);
+    if (!Array.isArray(parsed)) return null;
+    const vector = parsed.filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+    if (vector.length === 0) return null;
+    return { provider: String(row.provider), vector };
+  }
+
+  public listEmbeddings(): Map<string, number[]> {
+    const map = new Map<string, number[]>();
+    const rows = this.db.prepare('SELECT node_id, vector_json FROM memory_embeddings').all();
+    for (const row of rows) {
+      const parsed = parseJson<unknown>(row.vector_json, []);
+      if (Array.isArray(parsed)) {
+        const vector = parsed.filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+        if (vector.length > 0) map.set(String(row.node_id), vector);
+      }
+    }
+    return map;
+  }
+
+  public deleteNode(id: string, actor = 'system'): boolean {
     let deleted = false;
     this.memoryDb.transaction(() => {
       this.db
         .prepare('UPDATE research_sources SET saved_to_memory_node_id = NULL WHERE saved_to_memory_node_id = ?')
         .run(id);
+      this.db.prepare('DELETE FROM memory_embeddings WHERE node_id = ?').run(id);
       this.db.prepare('DELETE FROM memory_aliases WHERE node_id = ?').run(id);
       this.db.prepare('DELETE FROM memory_nodes_fts WHERE id = ?').run(id);
       const res = this.db.prepare('DELETE FROM memory_nodes WHERE id = ?').run(id);
       deleted = Number(res.changes) > 0;
     });
+    if (deleted) {
+      this.logAccessAudit({ actor, action: 'node_delete', nodeId: id, detail: `Deleted node ${id} and cascaded index/embedding/source references.` });
+    }
     return deleted;
   }
 
-  public deleteProject(projectKey: string): number {
+  public deleteProject(projectKey: string, actor = 'system'): number {
     const key = projectKey.trim();
     if (!key) return 0;
     let removed = 0;
@@ -469,13 +686,38 @@ export class KnowledgeGraphStore {
         this.db
           .prepare('UPDATE research_sources SET saved_to_memory_node_id = NULL WHERE saved_to_memory_node_id = ?')
           .run(id);
+        this.db.prepare('DELETE FROM memory_embeddings WHERE node_id = ?').run(id);
         this.db.prepare('DELETE FROM memory_aliases WHERE node_id = ?').run(id);
         this.db.prepare('DELETE FROM memory_nodes_fts WHERE id = ?').run(id);
       }
       const res = this.db.prepare('DELETE FROM memory_nodes WHERE project_key = ?').run(key);
       removed = Number(res.changes);
     });
+    if (removed > 0) {
+      this.logAccessAudit({ actor, action: 'project_delete', detail: `Deleted ${removed} node(s) in project "${key}".` });
+    }
     return removed;
+  }
+
+  public pruneExpiredNodes(options: { includeConfirmed?: boolean; actor?: string } = {}): {
+    removedIds: string[];
+    removedCount: number;
+  } {
+    const nowIso = new Date().toISOString();
+    const rows = this.db
+      .prepare('SELECT id, status, expires_at FROM memory_nodes WHERE expires_at IS NOT NULL AND expires_at <= ?')
+      .all(nowIso);
+    const removedIds: string[] = [];
+    for (const row of rows) {
+      const id = String(row.id);
+      const status = String(row.status);
+      if (PROTECTED_CORE_NODE_IDS.has(id)) continue;
+      if (!options.includeConfirmed && status === 'confirmed') continue;
+      if (this.deleteNode(id, options.actor ?? 'retention-prune')) {
+        removedIds.push(id);
+      }
+    }
+    return { removedIds, removedCount: removedIds.length };
   }
 
   public getEdge(id: string): GraphEdge | null {
@@ -497,13 +739,15 @@ export class KnowledgeGraphStore {
     updatedAt?: string;
   }): GraphEdge | null {
     if (input.sourceId === input.targetId) return null;
+    const normalizedType = normalizeRelationshipType(String(input.type));
+    if (!normalizedType) return null;
     if (!this.getNode(input.sourceId) || !this.getNode(input.targetId)) return null;
 
     const existing = this.db
       .prepare(
         'SELECT * FROM memory_edges WHERE source_id = ? AND target_id = ? AND rel_type = ? LIMIT 1'
       )
-      .get(input.sourceId, input.targetId, input.type);
+      .get(input.sourceId, input.targetId, normalizedType);
     if (existing) return rowToEdge(existing);
 
     const now = new Date().toISOString();
@@ -512,7 +756,7 @@ export class KnowledgeGraphStore {
       id: input.id || `edge-${crypto.randomUUID().slice(0, 8)}`,
       sourceId: input.sourceId,
       targetId: input.targetId,
-      type: input.type,
+      type: normalizedType,
       confidence: Math.max(0, Math.min(1, Number(input.confidence ?? 0.85))),
       sourceRef: input.sourceRef ?? null,
       validFrom: input.validFrom ?? now,
@@ -547,6 +791,8 @@ export class KnowledgeGraphStore {
   public updateEdge(id: string, patch: UpdateEdgeInput): GraphEdge | null {
     const existing = this.getEdge(id);
     if (!existing) return null;
+    const nextType = patch.type !== undefined ? normalizeRelationshipType(String(patch.type)) : existing.type;
+    if (!nextType) return null;
     const now = new Date().toISOString();
     const nextIsCurrent = patch.isCurrent !== undefined ? patch.isCurrent : existing.isCurrent;
     const nextValidTo =
@@ -557,7 +803,7 @@ export class KnowledgeGraphStore {
           : existing.validTo;
     const updated: GraphEdge = {
       ...existing,
-      type: patch.type ?? existing.type,
+      type: nextType,
       confidence: patch.confidence !== undefined ? Math.max(0, Math.min(1, Number(patch.confidence))) : existing.confidence,
       sourceRef: patch.sourceRef !== undefined ? patch.sourceRef : existing.sourceRef,
       isCurrent: nextIsCurrent,
@@ -655,6 +901,7 @@ export class KnowledgeGraphStore {
           now,
           keepId
         );
+      this.db.prepare('DELETE FROM memory_embeddings WHERE node_id = ?').run(mergeId);
       this.db.prepare('DELETE FROM memory_aliases WHERE node_id = ?').run(mergeId);
       this.db.prepare('DELETE FROM memory_nodes_fts WHERE id = ?').run(mergeId);
       this.db.prepare('DELETE FROM memory_nodes WHERE id = ?').run(mergeId);
@@ -753,6 +1000,8 @@ export class KnowledgeGraphStore {
       asOf?: string;
     } = {}
   ): Array<{ node: GraphNode; hopDistance: number; viaEdge?: RelationshipType }> {
+    const safeMaxHops = Math.max(0, Math.min(4, Math.floor(Number(maxHops) || 0)));
+    const safeMaxNodes = Math.max(1, Math.min(200, Math.floor(Number(maxNodes) || 40)));
     const start = this.getNode(startNodeId);
     if (!start) return [];
 
@@ -782,9 +1031,9 @@ export class KnowledgeGraphStore {
     const queue: Array<{ id: string; hop: number }> = [{ id: startNodeId, hop: 0 }];
     visited.set(startNodeId, { hop: 0 });
 
-    while (queue.length > 0 && visited.size < maxNodes) {
+    while (queue.length > 0 && visited.size < safeMaxNodes) {
       const current = queue.shift()!;
-      if (current.hop >= maxHops) continue;
+      if (current.hop >= safeMaxHops) continue;
       for (const next of adjacency.get(current.id) ?? []) {
         if (visited.has(next.neighbor)) continue;
         const neighborNode = nodeCache.get(next.neighbor);
@@ -793,7 +1042,7 @@ export class KnowledgeGraphStore {
         if (options.canTraverseNode && !options.canTraverseNode(neighborNode)) continue;
         visited.set(next.neighbor, { hop: current.hop + 1, via: next.type });
         queue.push({ id: next.neighbor, hop: current.hop + 1 });
-        if (visited.size >= maxNodes) break;
+        if (visited.size >= safeMaxNodes) break;
       }
     }
 
@@ -814,6 +1063,7 @@ export class KnowledgeGraphStore {
     options: { includeOutdatedEdges?: boolean } = {}
   ): { nodeIds: string[]; edgeIds: string[] } {
     if (sourceId === targetId) return { nodeIds: [sourceId], edgeIds: [] };
+    const safeMaxDepth = Math.max(1, Math.min(8, Math.floor(Number(maxDepth) || 6)));
     const edges = this.listAllEdges().filter((e) => options.includeOutdatedEdges || e.isCurrent);
     const adj = new Map<string, Array<{ next: string; edgeId: string }>>();
     for (const e of edges) {
@@ -829,7 +1079,7 @@ export class KnowledgeGraphStore {
 
     while (queue.length > 0) {
       const cur = queue.shift()!;
-      if (cur.depth >= maxDepth) continue;
+      if (cur.depth >= safeMaxDepth) continue;
       for (const link of adj.get(cur.id) ?? []) {
         if (visited.has(link.next)) continue;
         visited.add(link.next);
@@ -854,7 +1104,9 @@ export class KnowledgeGraphStore {
   }
 
   public getOverview(): MemoryOverview {
-    const nodes = this.db.prepare('SELECT memory_kind, status, is_current, project_key FROM memory_nodes').all();
+    const nodes = this.db
+      .prepare('SELECT memory_kind, status, is_current, project_key, expires_at FROM memory_nodes')
+      .all();
     const byKind: Record<GraphMemoryKind, number> = {
       episodic: 0,
       semantic: 0,
@@ -874,6 +1126,8 @@ export class KnowledgeGraphStore {
     const projectSet = new Set<string>();
     let currentNodes = 0;
     let outdatedNodes = 0;
+    let expiredNodes = 0;
+    const nowMs = Date.now();
 
     for (const r of nodes) {
       const kind = String(r.memory_kind) as GraphMemoryKind;
@@ -882,6 +1136,10 @@ export class KnowledgeGraphStore {
       if (status in byStatus) byStatus[status] += 1;
       if (r.is_current) currentNodes += 1;
       else outdatedNodes += 1;
+      if (r.expires_at) {
+        const expMs = Date.parse(String(r.expires_at));
+        if (Number.isFinite(expMs) && expMs <= nowMs) expiredNodes += 1;
+      }
       if (r.project_key) projectSet.add(String(r.project_key));
     }
 
@@ -898,6 +1156,12 @@ export class KnowledgeGraphStore {
     const externalSources = Number(
       (this.db.prepare('SELECT COUNT(*) AS cnt FROM research_sources').get() as { cnt?: number } | undefined)?.cnt ?? 0
     );
+    const embeddingsCount = Number(
+      (this.db.prepare('SELECT COUNT(*) AS cnt FROM memory_embeddings').get() as { cnt?: number } | undefined)?.cnt ?? 0
+    );
+    const auditEventsCount = Number(
+      (this.db.prepare('SELECT COUNT(*) AS cnt FROM memory_access_audit').get() as { cnt?: number } | undefined)?.cnt ?? 0
+    );
     const integrity = this.memoryDb.checkIntegrity();
 
     return {
@@ -907,10 +1171,13 @@ export class KnowledgeGraphStore {
       totalNodes: nodes.length,
       currentNodes,
       outdatedNodes,
+      expiredNodes,
       totalEdges,
       openContradictions,
       externalSources,
       workingItems: byKind.working,
+      embeddingsCount,
+      auditEventsCount,
       byKind,
       byStatus,
       projects: [...projectSet].sort(),
@@ -942,62 +1209,112 @@ export class KnowledgeGraphStore {
     };
   }
 
-  public importBundle(bundle: {
-    nodes?: Partial<GraphNode>[];
-    edges?: Partial<GraphEdge>[];
-    contradictions?: Partial<MemoryContradiction>[];
-  }): { nodesAdded: number; edgesAdded: number; contradictionsAdded: number } {
+  public importBundle(
+    bundle: {
+      nodes?: Partial<GraphNode>[];
+      edges?: Partial<GraphEdge>[];
+      contradictions?: Partial<MemoryContradiction>[];
+    },
+    actor = 'import'
+  ): { nodesAdded: number; edgesAdded: number; contradictionsAdded: number; skipped: number } {
     let nodesAdded = 0;
     let edgesAdded = 0;
     let contradictionsAdded = 0;
+    let skipped = 0;
+    const MAX_NODES = 1000;
+    const MAX_EDGES = 3000;
+    const MAX_CONTRADICTIONS = 500;
+    const rawNodes = Array.isArray(bundle.nodes) ? bundle.nodes.slice(0, MAX_NODES) : [];
+    const rawEdges = Array.isArray(bundle.edges) ? bundle.edges.slice(0, MAX_EDGES) : [];
+    const rawCtrs = Array.isArray(bundle.contradictions) ? bundle.contradictions.slice(0, MAX_CONTRADICTIONS) : [];
+
     this.memoryDb.transaction(() => {
-      for (const n of bundle.nodes ?? []) {
-        if (!n || !n.name) continue;
-        if (n.id && this.getNode(n.id)) continue;
+      for (const n of rawNodes) {
+        if (!n || typeof n !== 'object' || typeof n.name !== 'string' || !n.name.trim()) {
+          skipped += 1;
+          continue;
+        }
+        const entityType =
+          n.entityType && VALID_ENTITY_TYPES.has(n.entityType) ? n.entityType : 'fact';
+        const memoryKind =
+          n.memoryKind && VALID_MEMORY_KINDS.has(n.memoryKind) ? n.memoryKind : 'semantic';
+        const status =
+          n.status && VALID_EPISTEMIC_STATUSES.has(n.status) ? n.status : 'inferred';
+        const privacy =
+          n.privacy && VALID_PRIVACY_CLASSES.has(n.privacy) ? n.privacy : 'personal';
+        const safeId = typeof n.id === 'string' && n.id.trim() ? n.id.trim().slice(0, 120) : undefined;
+        if (safeId && this.getNode(safeId)) {
+          skipped += 1;
+          continue;
+        }
         this.createNode({
-          id: n.id,
-          entityType: n.entityType ?? 'fact',
-          memoryKind: n.memoryKind ?? 'semantic',
-          name: n.name,
-          canonicalKey: n.canonicalKey,
-          aliases: Array.isArray(n.aliases) ? n.aliases : [],
-          description: n.description ?? '',
-          projectKey: n.projectKey ?? null,
-          properties: n.properties ?? {},
-          status: n.status ?? 'confirmed',
-          privacy: n.privacy ?? 'personal',
-          confidence: n.confidence ?? 0.8,
-          sources: n.sources ?? ['import'],
-          tags: n.tags ?? [],
-          validFrom: n.validFrom,
-          validTo: n.validTo ?? null,
-          learnedAt: n.learnedAt,
-          updatedAt: n.updatedAt,
-          isCurrent: n.isCurrent,
-          evidenceCount: n.evidenceCount,
-          supersedesId: n.supersedesId ?? null,
-          freshnessDays: n.freshnessDays ?? null,
+          id: safeId,
+          entityType,
+          memoryKind,
+          name: n.name.trim().slice(0, 160),
+          canonicalKey: typeof n.canonicalKey === 'string' ? n.canonicalKey.slice(0, 120) : undefined,
+          aliases: Array.isArray(n.aliases)
+            ? n.aliases.filter((a): a is string => typeof a === 'string').slice(0, 20)
+            : [],
+          description: typeof n.description === 'string' ? n.description.slice(0, 4000) : '',
+          projectKey: typeof n.projectKey === 'string' ? n.projectKey.trim().slice(0, 80) || null : null,
+          properties: isPlainSafeObject(n.properties) ? n.properties : {},
+          status,
+          privacy,
+          confidence: clamp01(n.confidence, 0.75),
+          sources: Array.isArray(n.sources)
+            ? n.sources.filter((s): s is string => typeof s === 'string').slice(0, 20)
+            : ['import'],
+          tags: Array.isArray(n.tags)
+            ? n.tags.filter((t): t is string => typeof t === 'string').slice(0, 25)
+            : [],
+          validFrom: typeof n.validFrom === 'string' ? n.validFrom : undefined,
+          validTo: typeof n.validTo === 'string' ? n.validTo : null,
+          learnedAt: typeof n.learnedAt === 'string' ? n.learnedAt : undefined,
+          updatedAt: typeof n.updatedAt === 'string' ? n.updatedAt : undefined,
+          isCurrent: typeof n.isCurrent === 'boolean' ? n.isCurrent : undefined,
+          evidenceCount:
+            typeof n.evidenceCount === 'number' && Number.isFinite(n.evidenceCount)
+              ? Math.max(1, Math.min(1000, Math.floor(n.evidenceCount)))
+              : undefined,
+          supersedesId: typeof n.supersedesId === 'string' ? n.supersedesId : null,
+          freshnessDays:
+            typeof n.freshnessDays === 'number' && Number.isFinite(n.freshnessDays) && n.freshnessDays > 0
+              ? Math.round(n.freshnessDays)
+              : null,
+          importance: clamp01(n.importance, 0.6),
+          expiresAt: typeof n.expiresAt === 'string' ? n.expiresAt : null,
         });
         nodesAdded += 1;
       }
-      for (const e of bundle.edges ?? []) {
-        if (!e || !e.sourceId || !e.targetId || !e.type) continue;
+      for (const e of rawEdges) {
+        if (!e || typeof e !== 'object' || typeof e.sourceId !== 'string' || typeof e.targetId !== 'string' || typeof e.type !== 'string') {
+          skipped += 1;
+          continue;
+        }
+        const relType = normalizeRelationshipType(e.type);
+        if (!relType || e.sourceId === e.targetId) {
+          skipped += 1;
+          continue;
+        }
         if (
           this.createEdge({
-            id: e.id,
+            id: typeof e.id === 'string' && e.id.trim() ? e.id.trim().slice(0, 120) : undefined,
             sourceId: e.sourceId,
             targetId: e.targetId,
-            type: e.type,
-            confidence: e.confidence ?? 0.8,
-            sourceRef: e.sourceRef ?? 'import',
-            validFrom: e.validFrom,
-            validTo: e.validTo ?? null,
-            isCurrent: e.isCurrent,
-            createdAt: e.createdAt,
-            updatedAt: e.updatedAt,
+            type: relType,
+            confidence: clamp01(e.confidence, 0.8),
+            sourceRef: typeof e.sourceRef === 'string' ? e.sourceRef.slice(0, 200) : 'import',
+            validFrom: typeof e.validFrom === 'string' ? e.validFrom : undefined,
+            validTo: typeof e.validTo === 'string' ? e.validTo : null,
+            isCurrent: typeof e.isCurrent === 'boolean' ? e.isCurrent : undefined,
+            createdAt: typeof e.createdAt === 'string' ? e.createdAt : undefined,
+            updatedAt: typeof e.updatedAt === 'string' ? e.updatedAt : undefined,
           })
         ) {
           edgesAdded += 1;
+        } else {
+          skipped += 1;
         }
       }
       const insCtr = this.db.prepare(`
@@ -1006,31 +1323,42 @@ export class KnowledgeGraphStore {
           subject_name, reason, status, detected_at, resolved_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
-      for (const c of bundle.contradictions ?? []) {
-        if (!c || !c.existingNodeId || !this.getNode(c.existingNodeId)) continue;
-        const proposedOk = c.proposedNodeId && this.getNode(c.proposedNodeId) ? c.proposedNodeId : null;
+      const validCtrStatuses = new Set(['open', 'kept-existing', 'accepted-new', 'preserved-both']);
+      for (const c of rawCtrs) {
+        if (!c || typeof c !== 'object' || typeof c.existingNodeId !== 'string' || !this.getNode(c.existingNodeId)) {
+          skipped += 1;
+          continue;
+        }
+        const proposedOk = typeof c.proposedNodeId === 'string' && this.getNode(c.proposedNodeId) ? c.proposedNodeId : null;
         const now = new Date().toISOString();
+        const ctrStatus = typeof c.status === 'string' && validCtrStatuses.has(c.status) ? c.status : 'open';
         const res = insCtr.run(
-          c.id || `ctr-${crypto.randomUUID().slice(0, 8)}`,
+          typeof c.id === 'string' && c.id.trim() ? c.id.trim().slice(0, 120) : `ctr-${crypto.randomUUID().slice(0, 8)}`,
           c.existingNodeId,
-          c.existingValue ?? '',
+          typeof c.existingValue === 'string' ? c.existingValue.slice(0, 2000) : '',
           proposedOk,
-          c.proposedValue ?? '',
-          c.subjectName ?? 'Unknown',
-          c.reason ?? 'Imported contradiction record.',
-          c.status ?? 'open',
-          c.detectedAt ?? now,
-          c.resolvedAt ?? null
+          typeof c.proposedValue === 'string' ? c.proposedValue.slice(0, 2000) : '',
+          typeof c.subjectName === 'string' ? c.subjectName.slice(0, 160) : 'Unknown',
+          typeof c.reason === 'string' ? c.reason.slice(0, 500) : 'Imported contradiction record.',
+          ctrStatus,
+          typeof c.detectedAt === 'string' ? c.detectedAt : now,
+          typeof c.resolvedAt === 'string' ? c.resolvedAt : null
         );
         if (Number(res.changes) > 0) contradictionsAdded += 1;
       }
     });
-    return { nodesAdded, edgesAdded, contradictionsAdded };
+    this.logAccessAudit({
+      actor,
+      action: 'graph_import',
+      detail: `Imported ${nodesAdded} node(s), ${edgesAdded} edge(s), ${contradictionsAdded} contradiction(s); skipped ${skipped}.`,
+    });
+    return { nodesAdded, edgesAdded, contradictionsAdded, skipped };
   }
 
-  public clearAll(options: { includeResearch?: boolean } = {}): void {
+  public clearAll(options: { includeResearch?: boolean; actor?: string } = {}): void {
     this.memoryDb.transaction(() => {
       this.db.exec('UPDATE research_sources SET saved_to_memory_node_id = NULL;');
+      this.db.exec('DELETE FROM memory_embeddings;');
       this.db.exec('DELETE FROM memory_aliases;');
       this.db.exec('DELETE FROM memory_edges;');
       this.db.exec('DELETE FROM memory_nodes_fts;');
@@ -1039,9 +1367,15 @@ export class KnowledgeGraphStore {
       if (options.includeResearch) {
         this.db.exec('DELETE FROM research_reports;');
         this.db.exec('DELETE FROM research_sources;');
+        this.db.exec('DELETE FROM research_jobs;');
         this.db.exec('DELETE FROM search_cache;');
       }
       this.memoryDb.setMeta('graph_seeded_v1', '1');
+    });
+    this.logAccessAudit({
+      actor: options.actor ?? 'user',
+      action: 'memory_clear_all',
+      detail: `Cleared graph memory (includeResearch=${Boolean(options.includeResearch)}).`,
     });
   }
 }

@@ -1,5 +1,5 @@
 import net from 'node:net';
-import type { PermissionLevel, PrinterWriteCommand } from '../../src/shared/types';
+import type { PermissionLevel, PrinterCapabilities, PrinterWriteCommand } from '../../src/shared/types';
 
 export interface HostValidationOptions {
   allowLoopback?: boolean;
@@ -13,6 +13,7 @@ export interface CommandAuthOptions {
   readOnlyPhase?: boolean;
   emergencyStop?: boolean;
   confirmed?: boolean;
+  capabilities?: PrinterCapabilities;
 }
 
 export interface CommandAuthResult {
@@ -22,6 +23,8 @@ export interface CommandAuthResult {
     | 'READ_ONLY_PHASE'
     | 'EMERGENCY_STOP'
     | 'CONFIRMATION_REQUIRED'
+    | 'UNSUPPORTED_CAPABILITY'
+    | 'UPSTREAM_ERROR'
     | 'INVALID_COMMAND'
     | 'INVALID_FILENAME'
     | 'ARBITRARY_GCODE_BLOCKED';
@@ -241,13 +244,16 @@ export function authorizePrinterCommand(
   }
 
   const cmd = record as unknown as PrinterWriteCommand;
+  const isEmergencyStopCmd = cmd.type === 'emergency_stop';
 
-  if (options.emergencyStop) {
+  // Software emergency stop blocks normal print/motion/heater/fan commands,
+  // but must NEVER lock out the hardware emergency-stop command itself.
+  if (options.emergencyStop && !isEmergencyStopCmd) {
     return {
       allowed: false,
       code: 'EMERGENCY_STOP',
       requiredLevel: 3,
-      reason: 'Emergency Stop is active. Release it before issuing printer commands.',
+      reason: 'Software emergency stop is active. Release it before issuing normal printer commands.',
     };
   }
 
@@ -341,7 +347,34 @@ export function authorizePrinterCommand(
     };
   }
 
-  // Phase 2 authorization gate: state-changing actions require explicit Level 2 confirmation
+  if (options.capabilities) {
+    const caps = options.capabilities;
+    const capMap: Record<PrinterWriteCommand['type'], boolean> = {
+      upload_gcode: Boolean(caps.uploadGcode),
+      start_print: Boolean(caps.printControl),
+      pause_print: Boolean(caps.pauseResume),
+      resume_print: Boolean(caps.pauseResume),
+      cancel_print: Boolean(caps.cancelPrint),
+      set_heaters: Boolean(caps.heaterControl),
+      set_fan: Boolean(caps.fanControl),
+      home_axes: Boolean(caps.motionControl),
+      emergency_stop: Boolean(caps.emergencyStop),
+    };
+    if (!capMap[cmd.type]) {
+      return {
+        allowed: false,
+        code: 'UNSUPPORTED_CAPABILITY',
+        requiredLevel: isEmergencyStopCmd ? 3 : 2,
+        reason:
+          isEmergencyStopCmd && caps.emergencyStopSemantics === 'unsupported'
+            ? 'This printer protocol does not provide a native emergency-stop endpoint. Use cancel_print or the physical power switch.'
+            : `Command "${cmd.type}" is not supported by this printer adapter's declared capabilities.`,
+      };
+    }
+  }
+
+  // Phase 3 safety gate: hardware emergency_stop is immediate (no confirmation delay)
+  // when authorized and supported; all other state-changing commands require confirmation.
   const needsConfirmation =
     cmd.type === 'start_print' ||
     cmd.type === 'pause_print' ||
@@ -349,8 +382,7 @@ export function authorizePrinterCommand(
     cmd.type === 'cancel_print' ||
     cmd.type === 'set_heaters' ||
     cmd.type === 'set_fan' ||
-    cmd.type === 'home_axes' ||
-    cmd.type === 'emergency_stop';
+    cmd.type === 'home_axes';
 
   if (needsConfirmation && !options.confirmed) {
     return {
@@ -364,7 +396,9 @@ export function authorizePrinterCommand(
   return {
     allowed: true,
     code: 'ALLOWED',
-    requiredLevel: 2,
-    reason: 'Command validated and authorized.',
+    requiredLevel: isEmergencyStopCmd ? 3 : 2,
+    reason: isEmergencyStopCmd
+      ? 'Hardware emergency-stop command authorized. Note: sending a firmware E-Stop command does not guarantee physical safety.'
+      : 'Command validated and authorized.',
   };
 }

@@ -9,6 +9,18 @@ export type JarvisState =
 
 export type PermissionLevel = 0 | 1 | 2 | 3;
 
+export type RiskLevel = 'READ_ONLY' | 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
+
+export type ApprovalExecutionStatus =
+  | 'not-started'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'expired'
+  | 'revoked'
+  | 'unsupported';
+
 export type WorkspaceTab =
   | 'hud'
   | 'dashboard'
@@ -112,25 +124,43 @@ export interface ApprovalRequest {
   title: string;
   action: string;
   level: PermissionLevel;
+  riskLevel?: RiskLevel;
   source: string;
+  agentId?: string;
   agentName: string;
   preview: string;
+  impact?: string;
   target: string;
   createdAt: string;
-  status: 'pending' | 'approved' | 'rejected';
+  expiresAt?: string;
+  digest?: string;
+  status: 'pending' | 'approved' | 'rejected' | 'expired' | 'cancelled' | 'revoked';
+  executionStatus?: ApprovalExecutionStatus;
+  executionResult?: string;
+  executionError?: string;
+  executedAt?: string;
+  cancelledAt?: string;
   decidedAt?: string;
-  decidedBy?: 'desktop' | 'android';
+  decidedBy?: 'desktop' | 'android' | 'owner';
   payload?: Record<string, unknown>;
+  toolResult?: ToolExecutionResult;
 }
 
 export interface AgentProfile {
   id: string;
   name: string;
   role: string;
+  specialization?: string;
   description: string;
+  systemPrompt?: string;
   modelId: string;
   maxPermissionLevel: PermissionLevel;
   tools: string[];
+  enabled?: boolean;
+  timeoutMs?: number;
+  maxIterations?: number;
+  maxTokens?: number;
+  contextWindow?: number;
   status: 'idle' | 'running' | 'completed' | 'error';
   lastTask?: string;
   lastResult?: string;
@@ -150,6 +180,283 @@ export interface AgentRun {
   startedAt: string;
   finishedAt?: string;
   durationMs?: number;
+}
+
+export type OrchestratorTaskStatus =
+  | 'CREATED'
+  | 'PLANNING'
+  | 'DELEGATED'
+  | 'RUNNING'
+  | 'WAITING_APPROVAL'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'CANCELLED'
+  | 'BLOCKED';
+
+export type OrchestratorTaskComplexity = 'simple' | 'moderate' | 'complex';
+
+export type PlannerMode = 'llm' | 'heuristic' | 'override';
+
+export type AgentMessageType =
+  | 'DELEGATE_TASK'
+  | 'TASK_RESULT'
+  | 'TASK_ERROR'
+  | 'TASK_BLOCKED'
+  | 'STATUS_UPDATE'
+  | 'CONTEXT_REQUEST'
+  | 'CLARIFICATION_REQUEST'
+  | 'APPROVAL_REQUIRED'
+  | 'DEPENDENCY_COMPLETED';
+
+export interface PlannedToolSpec {
+  tool: string;
+  args?: Record<string, unknown>;
+  targetLabel?: string;
+  idempotent?: boolean;
+}
+
+export interface AgentMessage {
+  id: string;
+  taskId: string;
+  correlationId: string;
+  stepId: string;
+  senderAgentId: string;
+  recipientAgentId: string;
+  messageType: AgentMessageType;
+  context: string;
+  expectedOutput: string;
+  constraints: string[];
+  timestamp: string;
+}
+
+export type ToolExecutionResultStatus =
+  | 'success'
+  | 'failed'
+  | 'blocked'
+  | 'cancelled'
+  | 'unsupported'
+  | 'uncertain'
+  | 'waiting_approval';
+
+export interface ToolUncertaintyInfo {
+  uncertain: boolean;
+  reason: string;
+  idempotencyKey?: string;
+  recoverable?: boolean;
+  resolution?: 'confirmed-applied' | 'confirmed-not-applied' | 'dismissed';
+  resolvedAt?: string;
+  resolvedBy?: string;
+  resolutionNote?: string;
+}
+
+export interface ToolExecutionResult {
+  executionId: string;
+  toolId: string;
+  status: ToolExecutionResultStatus;
+  startedAt: string;
+  completedAt: string;
+  durationMs: number;
+  output?: unknown;
+  outputText: string;
+  errorCode?: string;
+  errorDescription?: string;
+  approvalId?: string;
+  uncertain?: ToolUncertaintyInfo;
+}
+
+export interface ToolExecutionLedgerEntry {
+  executionId: string;
+  idempotencyKey: string;
+  taskId?: string;
+  stepId?: string;
+  toolId: string;
+  agentId?: string;
+  status: ToolExecutionResultStatus;
+  idempotent: boolean;
+  uncertainOutcome: boolean;
+  resolution?: 'confirmed-applied' | 'confirmed-not-applied' | 'dismissed';
+  resolvedBy?: string;
+  resolvedAt?: string;
+  resolutionNote?: string;
+  approvalId?: string;
+  startedAt: string;
+  completedAt: string;
+  durationMs: number;
+  result: ToolExecutionResult;
+}
+
+export interface ToolExecutionRecord {
+  id: string;
+  stepId: string;
+  agentId: string;
+  tool: string;
+  argsSummary: string;
+  status:
+    | 'executed'
+    | 'blocked'
+    | 'approval-required'
+    | 'unsupported'
+    | 'invalid-args'
+    | 'failed'
+    | 'uncertain';
+  untrustedData: boolean;
+  injectionFlags: string[];
+  detail: string;
+  durationMs: number;
+  timestamp: string;
+  approvalId?: string;
+  idempotent?: boolean;
+  idempotencyKey?: string;
+  executionResult?: ToolExecutionResult;
+}
+
+export type ToolExecutionKind =
+  | 'local-tool'
+  | 'approval-gated'
+  | 'external-unsupported'
+  | 'governance'
+  | 'safety'
+  | 'orchestrator'
+  | 'mcp';
+
+export interface ToolCatalogEntry {
+  id: string;
+  category: string;
+  description: string;
+  riskLevel: RiskLevel;
+  requiredLevel: PermissionLevel;
+  requiresApproval: boolean;
+  requiresExternalAuth: boolean;
+  ownerOrDesktopOnly: boolean;
+  idempotent: boolean;
+  supportsCancellation: boolean;
+  executionKind: ToolExecutionKind;
+  status: 'ready' | 'approval-required' | 'unsupported' | 'unavailable';
+  available: boolean;
+  argSchemaSummary: string;
+  allowedArgKeys: string[];
+  unsupportedReason?: string;
+  mcpServerId?: string;
+}
+
+export type McpServerTransport = 'http' | 'stdio';
+
+export type McpServerHealth = 'healthy' | 'standby' | 'degraded' | 'disconnected' | 'revoked';
+
+export interface McpDiscoveredTool {
+  canonicalToolId: string;
+  remoteToolName: string;
+  description: string;
+  inputSchemaSummary: string;
+  allowedArgKeys: string[];
+  riskLevel: RiskLevel;
+  requiredLevel: PermissionLevel;
+  registered: boolean;
+  blockedReason?: string;
+}
+
+export interface McpServerStatus {
+  id: string;
+  name: string;
+  transport: McpServerTransport;
+  endpoint?: string;
+  command?: string;
+  enabled: boolean;
+  revoked: boolean;
+  healthStatus: McpServerHealth;
+  lastCheckedAt?: string;
+  lastError?: string;
+  timeoutMs: number;
+  hasCredentials: boolean;
+  activeOperations: number;
+  allowedToolNames: string[];
+  discoveredTools: McpDiscoveredTool[];
+}
+
+export interface OrchestratorStep {
+  id: string;
+  taskId: string;
+  correlationId: string;
+  orderIndex: number;
+  groupIndex: number;
+  agentId: string;
+  agentName: string;
+  title: string;
+  objective: string;
+  expectedOutput: string;
+  dependsOn: string[];
+  requestedTools: string[];
+  toolRequests?: PlannedToolSpec[];
+  completedToolCount?: number;
+  pausedToolIndex?: number;
+  status: OrchestratorTaskStatus;
+  depth: number;
+  attempts: number;
+  maxRetries: number;
+  assignedModelId?: string;
+  executedModel?: string;
+  effectiveMaxPermissionLevel: PermissionLevel;
+  toolCalls: ToolExecutionRecord[];
+  output?: string;
+  error?: string;
+  blockedReason?: string;
+  approvalId?: string;
+  approvalDigest?: string;
+  approvalAction?: string;
+  approvalTarget?: string;
+  untrustedWarnings: string[];
+  startedAt?: string;
+  finishedAt?: string;
+  durationMs?: number;
+  resumedAt?: string;
+  checkpointAt?: string;
+  uncertainOutcome?: boolean;
+  uncertaintyReason?: string;
+}
+
+export interface OrchestratorTask {
+  id: string;
+  correlationId: string;
+  prompt: string;
+  source: 'desktop' | 'android' | 'voice';
+  mode: 'direct' | 'single-agent' | 'multi-agent';
+  plannerMode?: PlannerMode;
+  complexity?: OrchestratorTaskComplexity;
+  planValidated?: boolean;
+  validationWarnings?: string[];
+  projectKey?: string;
+  status: OrchestratorTaskStatus;
+  coordinatorAgentId: string;
+  initiatorPrincipalId: string;
+  planReason: string;
+  summary?: string;
+  finalOutput?: string;
+  validationPassed?: boolean;
+  validationNotes?: string;
+  delegationDepth: number;
+  maxDelegationDepth: number;
+  maxSteps: number;
+  steps: OrchestratorStep[];
+  messages: AgentMessage[];
+  approvalIds: string[];
+  resumedFromStepId?: string;
+  resumedAt?: string;
+  recoveryStatus?: 'none' | 'resumed' | 'requires-review' | 'failed-closed';
+  createdAt: string;
+  startedAt?: string;
+  finishedAt?: string;
+  durationMs?: number;
+  cancelledBy?: string;
+}
+
+export interface OrchestratorPolicyConfig {
+  maxDelegationDepth: number;
+  maxConcurrentSubtasks: number;
+  maxStepsPerTask: number;
+  defaultStepTimeoutMs: number;
+  defaultMaxIterations: number;
+  defaultMaxTokens: number;
+  allowRetryOnce: boolean;
 }
 
 export interface MemoryItem {
@@ -187,14 +494,24 @@ export interface AutomationWorkflow {
   errorHandling: 'halt' | 'notify-and-continue' | 'retry-once';
 }
 
+export interface AutomationStepResult {
+  nodeId: string;
+  label: string;
+  status: 'completed' | 'paused-approval' | 'blocked' | 'cancelled' | 'unsupported' | 'error';
+  detail: string;
+  durationMs: number;
+}
+
 export interface AutomationLog {
   id: string;
   workflowId: string;
   workflowName: string;
-  status: 'completed' | 'paused-approval' | 'blocked' | 'error';
+  status: 'running' | 'completed' | 'paused-approval' | 'blocked' | 'cancelled' | 'unsupported' | 'error';
   summary: string;
   startedAt: string;
   durationMs: number;
+  stepResults?: AutomationStepResult[];
+  cancelledBy?: string;
 }
 
 export interface PairedDevice {
@@ -221,6 +538,7 @@ export interface PairedDevice {
 }
 
 export interface PairingSession {
+  pairingId?: string;
   token: string;
   code: string;
   qrDataUrl: string;
@@ -472,6 +790,7 @@ export interface PrinterCapabilities {
   fanControl?: boolean;
   motionControl?: boolean;
   emergencyStop?: boolean;
+  emergencyStopSemantics?: 'hardware-estop-endpoint' | 'unsupported' | 'read-only-phase';
 }
 
 export interface PrinterProfile {
@@ -635,11 +954,15 @@ export type PrivacyClass = 'personal' | 'project' | 'external' | 'sensitive';
 export type RelationshipType =
   | 'OWNS'
   | 'CONTAINS'
+  | 'PART_OF'
   | 'USES'
   | 'RUNS'
   | 'DEVELOPS'
   | 'WORKS_ON'
   | 'CREATED'
+  | 'CREATED_BY'
+  | 'DECIDED'
+  | 'DERIVED_FROM'
   | 'INTEGRATES'
   | 'CONFIGURED_WITH'
   | 'PREFERS'
@@ -678,6 +1001,8 @@ export interface GraphNode {
   supersedesId: string | null;
   evidenceCount: number;
   freshnessDays: number | null;
+  importance?: number; // 0..1
+  expiresAt?: string | null;
 }
 
 export interface GraphEdge {
@@ -725,12 +1050,49 @@ export interface GraphViewPayload {
   clusters: Array<{ entityType: GraphEntityType; count: number }>;
 }
 
+export interface RetrievalScoreBreakdown {
+  fts: number;
+  vector: number;
+  embedding: number;
+  alias: number;
+  graph: number;
+  recency: number;
+  importance: number;
+  confidence: number;
+  project: number;
+  status: number;
+}
+
 export interface HybridRetrievalHit {
   node: GraphNode;
   score: number;
   reasons: string[];
   hopDistance: number;
   connectedVia?: string;
+  scoreBreakdown?: RetrievalScoreBreakdown;
+}
+
+export interface MemoryAccessAuditEntry {
+  id: string;
+  actor: string;
+  agentId: string | null;
+  action: string;
+  nodeId: string | null;
+  detail: string;
+  timestamp: string;
+}
+
+export interface MemoryExtractionJobStatus {
+  id: string;
+  sourceRef: string;
+  status: 'queued' | 'running' | 'completed' | 'cancelled' | 'failed';
+  savedNodeIds: string[];
+  contradictionIds: string[];
+  linkedEdges: number;
+  skippedReason: string | null;
+  error: string | null;
+  createdAt: string;
+  finishedAt: string | null;
 }
 
 export interface MemoryOverview {
@@ -740,10 +1102,13 @@ export interface MemoryOverview {
   totalNodes: number;
   currentNodes: number;
   outdatedNodes: number;
+  expiredNodes?: number;
   totalEdges: number;
   openContradictions: number;
   externalSources: number;
   workingItems: number;
+  embeddingsCount?: number;
+  auditEventsCount?: number;
   byKind: Record<GraphMemoryKind, number>;
   byStatus: Record<EpistemicStatus, number>;
   projects: string[];
@@ -790,6 +1155,13 @@ export interface SearchProviderConfig {
 
 export type SourceQualityTier = 'official' | 'academic' | 'reputable' | 'community' | 'unknown';
 
+export interface ResearchExtractedClaim {
+  claim: string;
+  evidence: string;
+  confidence: number;
+  category: 'fact' | 'opinion' | 'limitation';
+}
+
 export interface ResearchSourceRecord {
   id: string;
   url: string;
@@ -811,6 +1183,33 @@ export interface ResearchSourceRecord {
   projectKey?: string | null;
   freshnessDays?: number | null;
   expiresAt?: string | null;
+  contentHash?: string | null;
+  duplicateOfSourceId?: string | null;
+  snippetOnly?: boolean;
+  outdatedWarning?: string | null;
+  extractedClaims?: ResearchExtractedClaim[];
+  reliabilityNotes?: string[];
+}
+
+export type ResearchJobState =
+  | 'queued'
+  | 'running'
+  | 'completed'
+  | 'cancelled'
+  | 'failed';
+
+export interface ResearchJobRecord {
+  id: string;
+  query: string;
+  projectKey: string | null;
+  status: ResearchJobState;
+  stage: string;
+  progressPct: number;
+  error: string | null;
+  reportId: string | null;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
 }
 
 export interface ResearchReport {
@@ -825,6 +1224,11 @@ export interface ResearchReport {
   opinions: Array<{ claim: string; sourceIds: string[] }>;
   unverified: string[];
   contradictions: string[];
+  unresolvedQuestions?: string[];
+  limitations?: string[];
+  duplicateSources?: Array<{ sourceId: string; duplicateOfSourceId: string; reason: string }>;
+  status?: ResearchJobState;
+  jobId?: string | null;
   sources: ResearchSourceRecord[];
   memoryContextUsed: Array<{ nodeId: string; name: string; reason: string }>;
   savedFindings?: Array<{ nodeId: string; name: string; projectKey: string | null }>;
@@ -834,9 +1238,23 @@ export interface ResearchReport {
   createdAt: string;
 }
 
+export interface EmergencyStopStatus {
+  appEmergencyStop: boolean;
+  softwareLock: boolean;
+  engagedAt: string | null;
+  engagedBy: string | null;
+  reason: string | null;
+  activeOperationCount: number;
+  printerEmergencySemantics: string;
+}
+
 export interface OpenJarvisState {
   jarvisState: JarvisState;
   emergencyStop: boolean;
+  emergencyStopState?: EmergencyStopStatus;
+  executionPolicy?: {
+    scheduledExecutionEnabled: boolean;
+  };
   automationsKilled: boolean;
   messages: ChatMessage[];
   approvals: ApprovalRequest[];
@@ -845,6 +1263,10 @@ export interface OpenJarvisState {
   routingConfig: AiRoutingConfig;
   agents: AgentProfile[];
   agentRuns: AgentRun[];
+  orchestratorTasks?: OrchestratorTask[];
+  orchestratorPolicy?: OrchestratorPolicyConfig;
+  toolCatalog?: ToolCatalogEntry[];
+  mcpServers?: McpServerStatus[];
   memories: MemoryItem[];
   automations: AutomationWorkflow[];
   automationLogs: AutomationLog[];

@@ -204,6 +204,38 @@ export interface ClientConfigSnapshot {
     hint: string | null;
     updatedAt: string | null;
   }>;
+  networkRuntime?: {
+    effectiveHost: string;
+    effectivePort: number;
+    scope: 'loopback' | 'lan';
+    source: 'default' | 'config' | 'env' | 'fallback';
+    lanEnabled: boolean;
+    warning: string | null;
+  };
+}
+
+export interface AuthPrincipalInfo {
+  id: string;
+  kind: 'owner' | 'desktop' | 'device';
+  deviceId: string | null;
+  label: string;
+  fingerprint: string;
+  expiresAt: string;
+}
+
+export interface AuthStatusInfo {
+  authenticated: boolean;
+  setupRequired: boolean;
+  setupAllowed?: boolean;
+  storeHealthy?: boolean;
+  storeStatus?: 'ok' | 'missing' | 'corrupt' | 'unreadable' | 'dpapi_unavailable';
+  authMode: 'env-password' | 'local-passphrase' | 'setup-required' | 'store-error';
+  principal: AuthPrincipalInfo | null;
+  bindScope: 'loopback' | 'lan';
+  effectiveHost: string;
+  effectivePort: number;
+  lanCompanionEnabled: boolean;
+  bindWarning: string | null;
 }
 
 export interface PrinterProtocolInfo {

@@ -169,9 +169,23 @@ export class ConfigManager {
       schemaVersion: CONFIG_SCHEMA_VERSION,
       updatedAt: new Date().toISOString(),
     };
-    const tmp = `${this.layout.configFile}.${crypto.randomUUID().slice(0, 6)}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(updated, null, 2), 'utf-8');
-    fs.renameSync(tmp, this.layout.configFile);
+    const tmp = `${this.layout.configFile}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(updated, null, 2), { encoding: 'utf-8', mode: 0o600 });
+      fs.renameSync(tmp, this.layout.configFile);
+      try {
+        fs.chmodSync(this.layout.configFile, 0o600);
+      } catch {
+        // chmod may be a no-op on Windows NTFS
+      }
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      } catch {
+        // Ignore cleanup failure
+      }
+      throw err;
+    }
     this.config = updated;
   }
 
