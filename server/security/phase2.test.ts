@@ -358,21 +358,147 @@ test('ai.ts blocks provider=blocked, refuses unconsented cloud vision, and uses 
 
 test('SecretStore v2 uses CSPRNG key, supports DPAPI + legacy v1 migration, fails closed, and wires search secrets', () => {
   const dir = makeTempDir('jarvis-secret-p2-');
+  const unavailableDpapi: DpapiProvider = {
+    available: () => false,
+    protect: () => {
+      throw new Error('DPAPI unavailable in test provider');
+    },
+    unprotect: () => {
+      throw new Error('DPAPI unavailable in test provider');
+    },
+  };
+  const writeLegacyV1Vault = (vaultPath: string, secretValue: string): void => {
+    const machineMaterial = [os.hostname(), os.userInfo().username, process.platform, path.dirname(vaultPath)].join('|');
+    const legacyKey = crypto.scryptSync(machineMaterial, 'jarvis-local-vault-salt-v1', 32);
+    const iv = crypto.randomBytes(12);
+    const c = crypto.createCipheriv('aes-256-gcm', legacyKey, iv);
+    const enc = Buffer.concat([c.update(secretValue, 'utf8'), c.final()]);
+    fs.writeFileSync(
+      vaultPath,
+      JSON.stringify({
+        version: 1,
+        secrets: {
+          braveApiKey: {
+            cipher: 'aes-256-gcm-v1',
+            iv: iv.toString('base64'),
+            tag: c.getAuthTag().toString('base64'),
+            data: enc.toString('base64'),
+            updatedAt: new Date().toISOString(),
+            hint: '••••alue',
+          },
+        },
+      }),
+      'utf-8'
+    );
+  };
+
   try {
-    // 1. Two independent v2 vaults produce distinct random keys
+    // 1a. Default platform provider: two independent v2 vaults decrypt independently
+    //     using either DPAPI-wrapped master keys (Windows) or sibling .key files (non-Windows).
     const vaultA = path.join(dir, 'a.json');
     const vaultB = path.join(dir, 'b.json');
     const storeA = new SecretStore(vaultA);
     const storeB = new SecretStore(vaultB);
     storeA.setSecret('braveApiKey', 'brave-secret-111');
     storeB.setSecret('braveApiKey', 'brave-secret-111');
-    const keyA = fs.readFileSync(`${vaultA}.key`, 'utf-8');
-    const keyB = fs.readFileSync(`${vaultB}.key`, 'utf-8');
-    assert.notEqual(keyA, keyB);
     assert.equal(storeA.getSecret('braveApiKey'), 'brave-secret-111');
+    assert.equal(storeB.getSecret('braveApiKey'), 'brave-secret-111');
+    assert.equal(storeA.getKeyProtection(), storeB.getKeyProtection());
+
+    const rawVaultA = JSON.parse(fs.readFileSync(vaultA, 'utf-8')) as {
+      version: number;
+      keyProtection: string;
+      wrappedKey?: string;
+      secrets: Record<string, { iv: string; data: string }>;
+    };
+    const rawVaultB = JSON.parse(fs.readFileSync(vaultB, 'utf-8')) as {
+      version: number;
+      keyProtection: string;
+      wrappedKey?: string;
+      secrets: Record<string, { iv: string; data: string }>;
+    };
+    assert.equal(rawVaultA.version, 2);
+    assert.equal(rawVaultB.version, 2);
+    assert.notEqual(rawVaultA.secrets.braveApiKey.data, rawVaultB.secrets.braveApiKey.data);
+
+    if (storeA.getKeyProtection() === 'dpapi-current-user') {
+      assert.ok(typeof rawVaultA.wrappedKey === 'string' && rawVaultA.wrappedKey.length > 0);
+      assert.ok(typeof rawVaultB.wrappedKey === 'string' && rawVaultB.wrappedKey.length > 0);
+      assert.notEqual(rawVaultA.wrappedKey, rawVaultB.wrappedKey);
+      assert.equal(fs.existsSync(`${vaultA}.key`), false);
+      assert.equal(fs.existsSync(`${vaultB}.key`), false);
+    } else if (storeA.getKeyProtection() === 'local-key-file') {
+      const keyA = fs.readFileSync(`${vaultA}.key`, 'utf-8').trim();
+      const keyB = fs.readFileSync(`${vaultB}.key`, 'utf-8').trim();
+      assert.equal(Buffer.from(keyA, 'base64').length, 32);
+      assert.equal(Buffer.from(keyB, 'base64').length, 32);
+      assert.notEqual(keyA, keyB);
+      if (process.platform !== 'win32') {
+        assert.equal(fs.statSync(vaultA).mode & 0o777, 0o600);
+        assert.equal(fs.statSync(`${vaultA}.key`).mode & 0o777, 0o600);
+      }
+    }
+
+    const reloadedA = new SecretStore(vaultA);
+    const reloadedB = new SecretStore(vaultB);
+    assert.equal(reloadedA.getSecret('braveApiKey'), 'brave-secret-111');
+    assert.equal(reloadedB.getSecret('braveApiKey'), 'brave-secret-111');
+
+    // 1b. Deterministic DPAPI mode: independent vaults get distinct wrapped & unwrapped master keys
+    const fakeDpapiForPair = makeFakeDpapi();
+    const dpapiVaultA = path.join(dir, 'dpapi-a.json');
+    const dpapiVaultB = path.join(dir, 'dpapi-b.json');
+    const dpapiStoreA = new SecretStore(dpapiVaultA, { dpapiProvider: fakeDpapiForPair.provider });
+    const dpapiStoreB = new SecretStore(dpapiVaultB, { dpapiProvider: fakeDpapiForPair.provider });
+    dpapiStoreA.setSecret('braveApiKey', 'dpapi-secret-aaa');
+    dpapiStoreB.setSecret('braveApiKey', 'dpapi-secret-bbb');
+    assert.equal(dpapiStoreA.getKeyProtection(), 'dpapi-current-user');
+    assert.equal(dpapiStoreB.getKeyProtection(), 'dpapi-current-user');
+    assert.equal(fs.existsSync(`${dpapiVaultA}.key`), false);
+    assert.equal(fs.existsSync(`${dpapiVaultB}.key`), false);
+    const parsedDpapiA = JSON.parse(fs.readFileSync(dpapiVaultA, 'utf-8')) as { wrappedKey?: string };
+    const parsedDpapiB = JSON.parse(fs.readFileSync(dpapiVaultB, 'utf-8')) as { wrappedKey?: string };
+    assert.ok(parsedDpapiA.wrappedKey && parsedDpapiB.wrappedKey);
+    assert.notEqual(parsedDpapiA.wrappedKey, parsedDpapiB.wrappedKey);
+    const unwrappedA = fakeDpapiForPair.provider.unprotect(parsedDpapiA.wrappedKey);
+    const unwrappedB = fakeDpapiForPair.provider.unprotect(parsedDpapiB.wrappedKey);
+    assert.equal(Buffer.from(unwrappedA, 'base64').length, 32);
+    assert.equal(Buffer.from(unwrappedB, 'base64').length, 32);
+    assert.notEqual(unwrappedA, unwrappedB);
+    assert.equal(
+      new SecretStore(dpapiVaultA, { dpapiProvider: fakeDpapiForPair.provider }).getSecret('braveApiKey'),
+      'dpapi-secret-aaa'
+    );
+    assert.equal(
+      new SecretStore(dpapiVaultB, { dpapiProvider: fakeDpapiForPair.provider }).getSecret('braveApiKey'),
+      'dpapi-secret-bbb'
+    );
+
+    // 1c. Deterministic local key-file mode (DPAPI unavailable): separate .key files with distinct CSPRNG keys
+    const fileVaultA = path.join(dir, 'file-a.json');
+    const fileVaultB = path.join(dir, 'file-b.json');
+    const fileStoreA = new SecretStore(fileVaultA, { dpapiProvider: unavailableDpapi });
+    const fileStoreB = new SecretStore(fileVaultB, { dpapiProvider: unavailableDpapi });
+    fileStoreA.setSecret('braveApiKey', 'file-secret-111');
+    fileStoreB.setSecret('braveApiKey', 'file-secret-111');
+    assert.equal(fileStoreA.getKeyProtection(), 'local-key-file');
+    assert.equal(fileStoreB.getKeyProtection(), 'local-key-file');
+    const fileKeyA = fs.readFileSync(`${fileVaultA}.key`, 'utf-8').trim();
+    const fileKeyB = fs.readFileSync(`${fileVaultB}.key`, 'utf-8').trim();
+    assert.equal(Buffer.from(fileKeyA, 'base64').length, 32);
+    assert.equal(Buffer.from(fileKeyB, 'base64').length, 32);
+    assert.notEqual(fileKeyA, fileKeyB);
+    assert.equal(
+      new SecretStore(fileVaultA, { dpapiProvider: unavailableDpapi }).getSecret('braveApiKey'),
+      'file-secret-111'
+    );
+    assert.equal(
+      new SecretStore(fileVaultB, { dpapiProvider: unavailableDpapi }).getSecret('braveApiKey'),
+      'file-secret-111'
+    );
     if (process.platform !== 'win32') {
-      assert.equal(fs.statSync(vaultA).mode & 0o777, 0o600);
-      assert.equal(fs.statSync(`${vaultA}.key`).mode & 0o777, 0o600);
+      assert.equal(fs.statSync(fileVaultA).mode & 0o777, 0o600);
+      assert.equal(fs.statSync(`${fileVaultA}.key`).mode & 0o777, 0o600);
     }
 
     // 2. DPAPI round-trip and dpapi_unavailable fail-closed
@@ -400,49 +526,52 @@ test('SecretStore v2 uses CSPRNG key, supports DPAPI + legacy v1 migration, fail
     assert.throws(() => corruptStore.setSecret('geminiApiKey', 'should-fail'));
     assert.equal(fs.readFileSync(corruptVault, 'utf-8'), '{ not valid json');
 
-    // 4. Missing key file fails closed and preserves vault bytes
+    // 4. Missing key file fails closed and preserves vault bytes (local key-file mode)
     const missingKeyVault = path.join(dir, 'missing-key.json');
-    const mkStore = new SecretStore(missingKeyVault);
+    const mkStore = new SecretStore(missingKeyVault, { dpapiProvider: unavailableDpapi });
     mkStore.setSecret('searxngToken', 'sx-token-77');
+    assert.equal(mkStore.getKeyProtection(), 'local-key-file');
     const mkRaw = fs.readFileSync(missingKeyVault, 'utf-8');
     fs.unlinkSync(`${missingKeyVault}.key`);
-    const mkReloaded = new SecretStore(missingKeyVault);
+    const mkReloaded = new SecretStore(missingKeyVault, { dpapiProvider: unavailableDpapi });
     assert.equal(mkReloaded.getStatus(), 'key_missing');
     assert.throws(() => mkReloaded.deleteSecret('searxngToken'));
     assert.equal(fs.readFileSync(missingKeyVault, 'utf-8'), mkRaw);
 
-    // 5. Legacy v1 read + migration to v2
+    // 5a. Legacy v1 read + migration to v2 (local key-file mode)
     const legacyVault = path.join(dir, 'legacy.json');
-    const machineMaterial = [os.hostname(), os.userInfo().username, process.platform, path.dirname(legacyVault)].join('|');
-    const legacyKey = crypto.scryptSync(machineMaterial, 'jarvis-local-vault-salt-v1', 32);
-    const iv = crypto.randomBytes(12);
-    const c = crypto.createCipheriv('aes-256-gcm', legacyKey, iv);
-    const enc = Buffer.concat([c.update('legacy-secret-value', 'utf8'), c.final()]);
-    fs.writeFileSync(
-      legacyVault,
-      JSON.stringify({
-        version: 1,
-        secrets: {
-          braveApiKey: {
-            cipher: 'aes-256-gcm-v1',
-            iv: iv.toString('base64'),
-            tag: c.getAuthTag().toString('base64'),
-            data: enc.toString('base64'),
-            updatedAt: new Date().toISOString(),
-            hint: '••••alue',
-          },
-        },
-      }),
-      'utf-8'
-    );
-    const legacyStore = new SecretStore(legacyVault);
+    writeLegacyV1Vault(legacyVault, 'legacy-secret-value');
+    const legacyStore = new SecretStore(legacyVault, { dpapiProvider: unavailableDpapi });
     assert.equal(legacyStore.getKeyProtection(), 'legacy-v1');
     assert.equal(legacyStore.getSecret('braveApiKey'), 'legacy-secret-value');
     const mig = legacyStore.migrateToV2();
     assert.equal(mig.migrated, true);
     assert.equal(mig.count, 1);
     assert.equal(legacyStore.getKeyProtection(), 'local-key-file');
+    assert.equal(fs.existsSync(`${legacyVault}.key`), true);
     assert.equal(legacyStore.getSecret('braveApiKey'), 'legacy-secret-value');
+    assert.equal(
+      new SecretStore(legacyVault, { dpapiProvider: unavailableDpapi }).getSecret('braveApiKey'),
+      'legacy-secret-value'
+    );
+
+    // 5b. Legacy v1 read + migration to v2 (DPAPI mode)
+    const legacyDpapiObj = makeFakeDpapi();
+    const legacyDpapiVault = path.join(dir, 'legacy-dpapi.json');
+    writeLegacyV1Vault(legacyDpapiVault, 'legacy-dpapi-secret');
+    const legacyDpapiStore = new SecretStore(legacyDpapiVault, { dpapiProvider: legacyDpapiObj.provider });
+    assert.equal(legacyDpapiStore.getKeyProtection(), 'legacy-v1');
+    assert.equal(legacyDpapiStore.getSecret('braveApiKey'), 'legacy-dpapi-secret');
+    const migDpapi = legacyDpapiStore.migrateToV2();
+    assert.equal(migDpapi.migrated, true);
+    assert.equal(migDpapi.count, 1);
+    assert.equal(legacyDpapiStore.getKeyProtection(), 'dpapi-current-user');
+    assert.equal(fs.existsSync(`${legacyDpapiVault}.key`), false);
+    assert.equal(legacyDpapiStore.getSecret('braveApiKey'), 'legacy-dpapi-secret');
+    assert.equal(
+      new SecretStore(legacyDpapiVault, { dpapiProvider: legacyDpapiObj.provider }).getSecret('braveApiKey'),
+      'legacy-dpapi-secret'
+    );
 
     // 6. SearchProviderRegistry reads secrets from SecretStore
     const memDb = new MemoryDatabase({ dbPath: ':memory:' });
