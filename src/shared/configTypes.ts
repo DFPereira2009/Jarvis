@@ -37,6 +37,9 @@ export interface ClientHardwareReport {
     vendor: 'nvidia' | 'amd' | 'intel' | 'apple' | 'virtual' | 'unknown';
     model: string;
     vramGb: number;
+    vramUsedGb?: number | null;
+    vramFreeGb?: number | null;
+    vramMeasured?: boolean;
     dedicated: boolean;
     driverVersion: string | null;
     backends: AccelerationBackend[];

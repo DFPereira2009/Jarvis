@@ -1,6 +1,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 const VALID_WINDOW_ACTIONS = new Set(['minimize', 'maximize', 'restore', 'close']);
+const VALID_AUDIO_FLOWS = new Set(['render', 'capture']);
 
 function subscribe(channel, callback) {
   if (typeof callback !== 'function') {
@@ -41,6 +42,38 @@ contextBridge.exposeInMainWorld('jarvisDesktop', Object.freeze({
   },
   getWindowState: () => ipcRenderer.invoke('jarvis:get-window-state'),
   quitApp: () => ipcRenderer.invoke('jarvis:quit-app'),
+  getAudioState: () => ipcRenderer.invoke('jarvis:audio-get-state'),
+  setMasterVolume: (volumePct) => {
+    if (typeof volumePct !== 'number' || !Number.isFinite(volumePct)) {
+      return Promise.resolve({ ok: false, error: 'Invalid master volume' });
+    }
+    return ipcRenderer.invoke('jarvis:audio-set-master-volume', volumePct);
+  },
+  setMasterMute: (muted) => {
+    if (typeof muted !== 'boolean') {
+      return Promise.resolve({ ok: false, error: 'Invalid mute flag' });
+    }
+    return ipcRenderer.invoke('jarvis:audio-set-master-mute', muted);
+  },
+  setDefaultAudioDevice: (flow, deviceId) => {
+    if (!VALID_AUDIO_FLOWS.has(flow) || typeof deviceId !== 'string' || !deviceId.trim()) {
+      return Promise.resolve({ ok: false, error: 'Invalid audio device selection' });
+    }
+    return ipcRenderer.invoke('jarvis:audio-set-default-device', flow, deviceId);
+  },
+  setAudioSessionVolume: (sessionId, volumePct) => {
+    if (typeof sessionId !== 'string' || !sessionId.trim() || typeof volumePct !== 'number' || !Number.isFinite(volumePct)) {
+      return Promise.resolve({ ok: false, error: 'Invalid audio session volume' });
+    }
+    return ipcRenderer.invoke('jarvis:audio-set-session-volume', sessionId, volumePct);
+  },
+  setAudioSessionMute: (sessionId, muted) => {
+    if (typeof sessionId !== 'string' || !sessionId.trim() || typeof muted !== 'boolean') {
+      return Promise.resolve({ ok: false, error: 'Invalid audio session mute' });
+    }
+    return ipcRenderer.invoke('jarvis:audio-set-session-mute', sessionId, muted);
+  },
+  onAudioStateChange: (cb) => subscribe('jarvis:audio-state-changed', cb),
   onStartupStatus: (cb) => subscribe('jarvis:startup-status', cb),
   onWindowStateChange: (cb) => subscribe('jarvis:window-state-changed', cb),
 }));

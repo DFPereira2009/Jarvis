@@ -55,7 +55,10 @@
     "test:phase4_1": "tsx --test server/orchestrator/phase4_1.test.ts",
     "test:phase4_2": "tsx --test server/orchestrator/phase4_2.test.ts",
     "test:phase4_3": "tsx --test server/memory/phase4_3.test.ts",
-    "test:all": "npm test && npm run test:auth && npm run test:config && npm run test:memory && npm run test:research && npm run test:security && npm run test:phase3 && npm run test:phase4 && npm run test:phase4_1 && npm run test:phase4_2 && npm run test:phase4_3 && npm run test:printer && npm run test:electron",
+    "test:ai": "tsx --test server/ai-optimization.test.ts",
+    "test:workspace": "tsx --test src/shared/workspace-voice.test.ts",
+    "test:print-studio": "tsx --test server/print-studio/print-studio.test.ts",
+    "test:all": "npm test && npm run test:workspace && npm run test:ai && npm run test:auth && npm run test:config && npm run test:memory && npm run test:research && npm run test:security && npm run test:phase3 && npm run test:phase4 && npm run test:phase4_1 && npm run test:phase4_2 && npm run test:phase4_3 && npm run test:printer && npm run test:print-studio && npm run test:electron",
     "verify": "npm run lint && npm run build && npm run test:all && node scripts/build-electron.mjs --prepare-only --skip-root-install --skip-build"
   },
   "dependencies": {

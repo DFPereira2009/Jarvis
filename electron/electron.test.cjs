@@ -5,6 +5,8 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
+const { EventEmitter } = require('node:events');
+const { PassThrough } = require('node:stream');
 const { pathToFileURL } = require('node:url');
 
 const {
@@ -31,6 +33,14 @@ const {
   assertProductionResources,
   resolveDesktopStorage,
 } = require('./backend-manager.cjs');
+const {
+  validateAudioFlow,
+  validateVolumePct,
+  validateBooleanFlag,
+  validateAudioDeviceId,
+  validateAudioSessionId,
+  AudioMixerManager,
+} = require('./audio-mixer.cjs');
 const crypto = require('node:crypto');
 
 const ELECTRON_DIR = __dirname;
@@ -395,6 +405,7 @@ test('packaging: electron-builder.yml, main.cjs, and loading/error HTML enforce 
     'artifactName: ${productName}-Portable-${version}-${arch}.${ext}',
     '- main.cjs',
     '- preload.cjs',
+    '- audio-mixer.cjs',
     '- backend-manager.cjs',
     '- ipc-handlers.cjs',
     '- security.cjs',
@@ -546,3 +557,338 @@ test('release: prepare-release-notes validates version parity, extracts CHANGELO
     fs.rmSync(tmpReleaseDir, { recursive: true, force: true });
   }
 });
+
+test('audio-mixer preload & ipc: validates channels, rejects untrusted senders and unsafe arguments', async () => {
+  const preloadCode = fs.readFileSync(path.join(ELECTRON_DIR, 'preload.cjs'), 'utf-8');
+  const exposed = {};
+  const invoked = [];
+  const ipcListeners = new Map();
+
+  const sandbox = {
+    require: (id) => {
+      assert.equal(id, 'electron');
+      return {
+        contextBridge: {
+          exposeInMainWorld(key, api) {
+            exposed[key] = api;
+          },
+        },
+        ipcRenderer: {
+          invoke(channel, ...args) {
+            invoked.push({ channel, args });
+            return Promise.resolve({ ok: true });
+          },
+          on(channel, fn) {
+            ipcListeners.set(channel, fn);
+          },
+          removeListener(channel) {
+            ipcListeners.delete(channel);
+          },
+        },
+      };
+    },
+    process: { platform: 'win32' },
+    module: { exports: {} },
+  };
+  vm.runInNewContext(preloadCode, sandbox);
+
+  const api = exposed.jarvisDesktop;
+  assert.ok(api);
+
+  // Invalid client inputs fail before IPC
+  assert.equal((await api.setMasterVolume(Number.NaN)).ok, false);
+  assert.equal((await api.setMasterMute('yes')).ok, false);
+  assert.equal((await api.setDefaultAudioDevice('playback', 'dev-1')).ok, false);
+  assert.equal((await api.setDefaultAudioDevice('render', '   ')).ok, false);
+  assert.equal((await api.setAudioSessionVolume('', 50)).ok, false);
+  assert.equal((await api.setAudioSessionMute('sess-1', 1)).ok, false);
+  assert.equal(invoked.length, 0);
+
+  // Valid calls forward properly
+  await api.getAudioState();
+  await api.setMasterVolume(42);
+  await api.setMasterMute(true);
+  await api.setDefaultAudioDevice('capture', '{0.0.1.00000000}.{mic-1}');
+  await api.setAudioSessionVolume('sess-spotify', 65);
+  await api.setAudioSessionMute('sess-spotify', false);
+  assert.deepEqual(
+    invoked.map((entry) => entry.channel),
+    [
+      'jarvis:audio-get-state',
+      'jarvis:audio-set-master-volume',
+      'jarvis:audio-set-master-mute',
+      'jarvis:audio-set-default-device',
+      'jarvis:audio-set-session-volume',
+      'jarvis:audio-set-session-mute',
+    ]
+  );
+
+  const updates = [];
+  const unsubscribe = api.onAudioStateChange((snap) => updates.push(snap));
+  ipcListeners.get('jarvis:audio-state-changed')?.({}, { supported: true });
+  assert.equal(updates.length, 1);
+  unsubscribe();
+  assert.equal(ipcListeners.has('jarvis:audio-state-changed'), false);
+
+  // Validator unit assertions
+  assert.equal(validateAudioFlow('render').valid, true);
+  assert.equal(validateAudioFlow('capture').valid, true);
+  assert.equal(validateAudioFlow('invalid').valid, false);
+  assert.equal(validateVolumePct(101).valid, false);
+  assert.equal(validateVolumePct(-1).valid, false);
+  assert.equal(validateVolumePct(73.6).value, 74);
+  assert.equal(validateBooleanFlag('true', 'Muted').valid, false);
+  assert.equal(validateAudioDeviceId('{0.0.0.0}.{abc};whoami').valid, false);
+  assert.equal(validateAudioDeviceId('{0.0.0.00000000}.{1234-abcd}').valid, true);
+  assert.equal(validateAudioSessionId('sess\n1').valid, false);
+
+  // IPC handler enforcement
+  const calls = [];
+  const mockMixer = {
+    startMonitoring() {
+      calls.push({ op: 'startMonitoring' });
+    },
+    async getSnapshot() {
+      return { supported: true, platform: 'win32', backend: 'windows-core-audio', playbackDevices: [], recordingDevices: [], master: null, sessions: [], capabilities: {} };
+    },
+    async setMasterVolume(v) {
+      calls.push({ op: 'setMasterVolume', v });
+      return { ok: true };
+    },
+    async setMasterMute(m) {
+      calls.push({ op: 'setMasterMute', m });
+      return { ok: true };
+    },
+    async setDefaultDevice(flow, id) {
+      calls.push({ op: 'setDefaultDevice', flow, id });
+      return { ok: true };
+    },
+    async setSessionVolume(id, v) {
+      calls.push({ op: 'setSessionVolume', id, v });
+      return { ok: true };
+    },
+    async setSessionMute(id, m) {
+      calls.push({ op: 'setSessionMute', id, m });
+      return { ok: true };
+    },
+  };
+
+  const handlers = createIpcHandlers({
+    electronDir: ELECTRON_DIR,
+    getLocalOrigin: () => 'http://127.0.0.1:4100',
+    getMainWindow: () => null,
+    getStartupSnapshot: () => ({ status: 'ready' }),
+    getDataDir: () => os.tmpdir(),
+    getInstallMode: () => 'installed',
+    isDevMode: () => false,
+    retryStartup: async () => ({ ok: true }),
+    restartBackend: async () => ({ ok: true }),
+    openPath: async () => '',
+    showNotification: () => true,
+    quitApp: async () => {},
+    getAudioMixer: () => mockMixer,
+  });
+
+  await assert.rejects(
+    handlers['jarvis:audio-get-state']({ senderFrame: { url: 'https://untrusted.test/' } }),
+    /Unauthorized IPC sender origin/
+  );
+
+  const trustedEvent = { senderFrame: { url: 'http://127.0.0.1:4100/' } };
+  const initialSnap = await handlers['jarvis:audio-get-state'](trustedEvent);
+  assert.equal(initialSnap.supported, true);
+
+  assert.equal((await handlers['jarvis:audio-set-master-volume'](trustedEvent, 150)).ok, false);
+  assert.equal((await handlers['jarvis:audio-set-default-device'](trustedEvent, 'render', 'id;rm -rf /')).ok, false);
+  assert.equal((await handlers['jarvis:audio-set-session-mute'](trustedEvent, 'bad\x00id', true)).ok, false);
+
+  await handlers['jarvis:audio-set-master-volume'](trustedEvent, 58);
+  await handlers['jarvis:audio-set-master-mute'](trustedEvent, true);
+  await handlers['jarvis:audio-set-default-device'](trustedEvent, 'render', '{0.0.0.0}.{speaker}');
+  await handlers['jarvis:audio-set-session-volume'](trustedEvent, 'sess-1', 35);
+  await handlers['jarvis:audio-set-session-mute'](trustedEvent, 'sess-1', true);
+
+  assert.deepEqual(calls, [
+    { op: 'startMonitoring' },
+    { op: 'setMasterVolume', v: 58 },
+    { op: 'setMasterMute', m: true },
+    { op: 'setDefaultDevice', flow: 'render', id: '{0.0.0.0}.{speaker}' },
+    { op: 'setSessionVolume', id: 'sess-1', v: 35 },
+    { op: 'setSessionMute', id: 'sess-1', m: true },
+  ]);
+});
+
+test('audio-mixer: Windows COM worker protocol normalizes devices/sessions, syncs changes, and disposes cleanly', async () => {
+  let spawnedCmd = null;
+  let spawnedArgs = null;
+  const commandsReceived = [];
+  let stdinScriptReceived = '';
+
+  const baseSnapshot = {
+    supported: true,
+    platform: 'win32',
+    backend: 'windows-core-audio',
+    playbackDevices: [
+      { id: '{0.0.0.0}.{spk-1}', name: 'Speakers (Realtek Audio)', flow: 'render', isDefault: true, state: 'active' },
+      { id: '{0.0.0.0}.{hdp-2}', name: 'Headphones (USB DAC)', flow: 'render', isDefault: false, state: 'active' },
+    ],
+    recordingDevices: [
+      { id: '{0.0.1.0}.{mic-1}', name: 'Microphone (Yeti)', flow: 'capture', isDefault: true, state: 'active' },
+    ],
+    master: {
+      deviceId: '{0.0.0.0}.{spk-1}',
+      deviceName: 'Speakers (Realtek Audio)',
+      volumePct: 62,
+      muted: false,
+    },
+    sessions: [
+      { id: 'sess-101', pid: 4412, name: 'Spotify', displayName: 'Spotify', volumePct: 45, muted: false, state: 'active' },
+    ],
+    capabilities: {
+      enumerateDevices: true,
+      masterVolume: true,
+      masterMute: true,
+      setDefaultPlayback: true,
+      setDefaultRecording: true,
+      perAppSessions: true,
+    },
+  };
+
+  let currentSnapshot = JSON.parse(JSON.stringify(baseSnapshot));
+  let fakeChildRef = null;
+
+  const mockSpawn = (cmd, args) => {
+    spawnedCmd = cmd;
+    spawnedArgs = args;
+    const child = new EventEmitter();
+    child.killed = false;
+    child.exitCode = null;
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.stdin = new PassThrough();
+    child.kill = () => {
+      child.killed = true;
+      child.exitCode = 0;
+      child.emit('exit', 0);
+    };
+
+    let buffer = '';
+    let scriptComplete = false;
+    child.stdin.on('data', (chunk) => {
+      const text = chunk.toString('utf8');
+      if (!scriptComplete) {
+        stdinScriptReceived += text;
+        if (stdinScriptReceived.includes('Emit-Line @{ type = \'ready\'') || stdinScriptReceived.includes('CoreAudioBridge]::GetSnapshot()')) {
+          scriptComplete = true;
+          setImmediate(() => {
+            child.stdout.write(`${JSON.stringify({ type: 'ready', snapshot: currentSnapshot })}\n`);
+          });
+        }
+        return;
+      }
+      buffer += text;
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+      for (const rawLine of lines) {
+        const trimmed = rawLine.trim();
+        if (!trimmed || !trimmed.startsWith('{')) continue;
+        const msg = JSON.parse(trimmed);
+        commandsReceived.push(msg);
+        if (msg.action === 'setMasterVolume') {
+          currentSnapshot.master.volumePct = msg.volumePct;
+        } else if (msg.action === 'setMasterMute') {
+          currentSnapshot.master.muted = msg.muted;
+        } else if (msg.action === 'setDefaultDevice') {
+          currentSnapshot.playbackDevices = currentSnapshot.playbackDevices.map((d) => ({
+            ...d,
+            isDefault: d.id === msg.deviceId,
+          }));
+          currentSnapshot.master.deviceId = msg.deviceId;
+        } else if (msg.action === 'setSessionVolume') {
+          currentSnapshot.sessions[0].volumePct = msg.volumePct;
+        } else if (msg.action === 'setSessionMute') {
+          currentSnapshot.sessions[0].muted = msg.muted;
+        }
+        child.stdout.write(`${JSON.stringify({ type: 'response', id: msg.id, ok: true, snapshot: currentSnapshot })}\n`);
+      }
+    });
+
+    fakeChildRef = child;
+    return child;
+  };
+
+  const mixer = new AudioMixerManager({
+    platform: 'win32',
+    spawnFn: mockSpawn,
+    commandTimeoutMs: 2000,
+  });
+
+  const emittedChanges = [];
+  mixer.on('changed', (snap) => emittedChanges.push(snap));
+
+  const snap = await mixer.getSnapshot();
+  assert.equal(spawnedCmd, 'powershell.exe');
+  assert.ok(Array.isArray(spawnedArgs) && spawnedArgs.includes('-Command'));
+  assert.equal(snap.supported, true);
+  assert.equal(snap.backend, 'windows-core-audio');
+  assert.equal(snap.playbackDevices.length, 2);
+  assert.equal(snap.recordingDevices[0].name, 'Microphone (Yeti)');
+  assert.equal(snap.master.volumePct, 62);
+  assert.equal(snap.sessions[0].displayName, 'Spotify');
+
+  const volRes = await mixer.setMasterVolume(80);
+  assert.equal(volRes.ok, true);
+  assert.equal(volRes.snapshot.master.volumePct, 80);
+
+  const muteRes = await mixer.setMasterMute(true);
+  assert.equal(muteRes.ok, true);
+  assert.equal(muteRes.snapshot.master.muted, true);
+
+  const devRes = await mixer.setDefaultDevice('render', '{0.0.0.0}.{hdp-2}');
+  assert.equal(devRes.ok, true);
+  assert.equal(devRes.snapshot.playbackDevices.find((d) => d.isDefault).id, '{0.0.0.0}.{hdp-2}');
+
+  const sessVolRes = await mixer.setSessionVolume('sess-101', 30);
+  assert.equal(sessVolRes.ok, true);
+  assert.equal(sessVolRes.snapshot.sessions[0].volumePct, 30);
+
+  const sessMuteRes = await mixer.setSessionMute('sess-101', true);
+  assert.equal(sessMuteRes.ok, true);
+  assert.equal(sessMuteRes.snapshot.sessions[0].muted, true);
+
+  // Simulate unsolicited OS hardware event (e.g., headphone plug-in)
+  const updatedHardware = JSON.parse(JSON.stringify(currentSnapshot));
+  updatedHardware.master.volumePct = 25;
+  fakeChildRef.stdout.write(`${JSON.stringify({ type: 'event', event: 'changed', snapshot: updatedHardware })}\n`);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(emittedChanges[emittedChanges.length - 1].master.volumePct, 25);
+
+  mixer.dispose();
+  assert.equal(fakeChildRef.killed, true);
+});
+
+test('audio-mixer: returns honest unsupported state without fake devices when OS audio is unavailable', async () => {
+  const darwinMixer = new AudioMixerManager({ platform: 'darwin' });
+  const darwinSnap = await darwinMixer.getSnapshot();
+  assert.equal(darwinSnap.supported, false);
+  assert.equal(darwinSnap.backend, 'unsupported');
+  assert.deepEqual(darwinSnap.playbackDevices, []);
+  assert.deepEqual(darwinSnap.recordingDevices, []);
+  assert.deepEqual(darwinSnap.sessions, []);
+  assert.equal(darwinSnap.master, null);
+  assert.equal((await darwinMixer.setMasterVolume(50)).ok, false);
+  darwinMixer.dispose();
+
+  const headlessLinuxMixer = new AudioMixerManager({
+    platform: 'linux',
+    execFileFn: (_cmd, _args, _opts, cb) => cb(new Error('Connection failure: Connection refused')),
+  });
+  const linuxSnap = await headlessLinuxMixer.getSnapshot();
+  assert.equal(linuxSnap.supported, false);
+  assert.equal(linuxSnap.backend, 'unsupported');
+  assert.match(linuxSnap.reason, /PulseAudio|PipeWire/i);
+  assert.deepEqual(linuxSnap.playbackDevices, []);
+  assert.deepEqual(linuxSnap.sessions, []);
+  headlessLinuxMixer.dispose();
+});
+

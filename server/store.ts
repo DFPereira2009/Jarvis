@@ -186,16 +186,22 @@ function migrateLegacyStoreState(state: OpenJarvisState): boolean {
 
 export class LocalStore {
   private state: OpenJarvisState;
+  private readonly storePath: string;
 
-  constructor() {
-    ensureDirs();
+  constructor(storePath?: string) {
+    this.storePath = storePath ?? STORE_PATH;
+    if (storePath) {
+      fs.mkdirSync(path.dirname(storePath), { recursive: true });
+    } else {
+      ensureDirs();
+    }
     this.state = this.load();
   }
 
   private load(): OpenJarvisState {
     try {
-      if (fs.existsSync(STORE_PATH)) {
-        const raw = fs.readFileSync(STORE_PATH, 'utf-8');
+      if (fs.existsSync(this.storePath)) {
+        const raw = fs.readFileSync(this.storePath, 'utf-8');
         const parsed = JSON.parse(raw) as Partial<OpenJarvisState>;
         const defaults = createInitialState();
         const merged: OpenJarvisState = {
@@ -289,15 +295,13 @@ export class LocalStore {
           }
         }
 
+        const isManual = draft.routingConfig.selectionMode === 'manual';
         const activeExists = draft.models.some(
           (m) => m.id === draft.routingConfig.activeLocalModelId && m.installed
         );
-        if (!activeExists) {
+        if (!isManual && !activeExists) {
           const firstInstalled = draft.models.find((m) => m.provider === 'ollama' && m.installed);
           draft.routingConfig.activeLocalModelId = firstInstalled?.id ?? '';
-          if (firstInstalled) {
-            firstInstalled.loaded = true;
-          }
         }
       }
     });
@@ -309,13 +313,17 @@ export class LocalStore {
 
   public save(next?: OpenJarvisState): void {
     if (next) this.state = next;
-    ensureDirs();
-    const tmp = `${STORE_PATH}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+    if (this.storePath === STORE_PATH) {
+      ensureDirs();
+    } else {
+      fs.mkdirSync(path.dirname(this.storePath), { recursive: true });
+    }
+    const tmp = `${this.storePath}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
     try {
       fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), { encoding: 'utf-8', mode: 0o600 });
-      fs.renameSync(tmp, STORE_PATH);
+      fs.renameSync(tmp, this.storePath);
       try {
-        fs.chmodSync(STORE_PATH, 0o600);
+        fs.chmodSync(this.storePath, 0o600);
       } catch {
         // chmod may be a no-op on Windows NTFS
       }

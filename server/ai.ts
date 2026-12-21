@@ -1,8 +1,15 @@
 import { GoogleGenAI } from '@google/genai';
+import { estimateModelMemoryRequirement } from '../src/shared/core';
 import type {
   AgentProfile,
+  AiErrorCode,
   AutomationWorkflow,
+  DiscoveredOllamaModel,
+  ModelDiagnosticsReport,
+  ModelDiagnosticsStep,
   ModelInfo,
+  OllamaProbeResult,
+  OllamaRuntimeModel,
   OpenJarvisState,
   WorkflowNode,
 } from '../src/shared/types';
@@ -31,38 +38,35 @@ function getGeminiClient(): GoogleGenAI | null {
   return cachedClient.client;
 }
 
-export async function probeOllamaServer(rawUrl: string): Promise<{
-  reachable: boolean;
-  endpoint: string;
-  models: string[];
-  error?: string;
-}> {
+export function validateOllamaEndpoint(rawUrl: string):
+  | { ok: true; endpoint: string }
+  | { ok: false; endpoint: string; error: string; errorCode: AiErrorCode } {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
   } catch {
     return {
-      reachable: false,
+      ok: false,
       endpoint: rawUrl,
-      models: [],
+      errorCode: 'invalid_config',
       error: 'Invalid Ollama URL format. Expected http://127.0.0.1:11434.',
     };
   }
 
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     return {
-      reachable: false,
+      ok: false,
       endpoint: rawUrl,
-      models: [],
+      errorCode: 'invalid_config',
       error: 'Only http:// and https:// endpoints are permitted.',
     };
   }
 
   if (parsed.username || parsed.password) {
     return {
-      reachable: false,
+      ok: false,
       endpoint: parsed.origin,
-      models: [],
+      errorCode: 'invalid_config',
       error: 'Ollama endpoint URL must not contain embedded credentials.',
     };
   }
@@ -77,44 +81,475 @@ export async function probeOllamaServer(rawUrl: string): Promise<{
 
   if (!isLocalHost || host === '169.254.169.254' || host === 'metadata.google.internal') {
     return {
-      reachable: false,
+      ok: false,
       endpoint: parsed.origin,
-      models: [],
+      errorCode: 'invalid_config',
       error: 'For local-first safety, Ollama probe only connects to localhost / 127.0.0.1 / .local hosts.',
     };
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 1600);
+  return { ok: true, endpoint: parsed.origin };
+}
+
+function classifyFetchError(
+  err: unknown,
+  externalSignal?: AbortSignal
+): { error: string; errorCode: AiErrorCode; retryable: boolean } {
+  if (externalSignal?.aborted) {
+    const reason =
+      typeof externalSignal.reason === 'string' && externalSignal.reason.trim()
+        ? externalSignal.reason
+        : 'Request cancelled.';
+    return { error: reason, errorCode: 'aborted', retryable: true };
+  }
+  const msg = err instanceof Error ? err.message : String(err || 'Unknown network error');
+  if (/timed?\s*out/i.test(msg)) {
+    return { error: msg, errorCode: 'timeout', retryable: true };
+  }
+  if (err instanceof Error && err.name === 'AbortError') {
+    return { error: 'Request timed out while waiting for the model provider.', errorCode: 'timeout', retryable: true };
+  }
+  if (/ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|fetch failed|network|socket hang up/i.test(msg)) {
+    return {
+      error: 'Could not connect to Ollama. Ensure Ollama is installed and running (`ollama serve`).',
+      errorCode: 'connection_failed',
+      retryable: true,
+    };
+  }
+  return { error: msg, errorCode: 'provider_error', retryable: true };
+}
+
+function classifyOllamaHttpError(
+  status: number,
+  bodyText: string,
+  modelId: string
+): { error: string; errorCode: AiErrorCode; retryable: boolean } {
+  let detail = '';
   try {
-    const resp = await fetch(`${parsed.origin}/api/tags`, {
+    const parsed = JSON.parse(bodyText) as { error?: string };
+    if (typeof parsed.error === 'string' && parsed.error.trim()) {
+      detail = parsed.error.trim();
+    }
+  } catch {
+    detail = bodyText.trim().slice(0, 240);
+  }
+
+  const combined = `${detail}`.toLowerCase();
+  if (status === 404 || (combined.includes('model') && combined.includes('not found'))) {
+    return {
+      error: detail || `Model "${modelId}" is not installed in Ollama. Run \`ollama pull ${modelId}\` and refresh.`,
+      errorCode: 'model_not_found',
+      retryable: false,
+    };
+  }
+  if (/context|too many tokens|num_ctx/i.test(combined)) {
+    return {
+      error: detail || `Prompt exceeded the context window configured for "${modelId}".`,
+      errorCode: 'context_overflow',
+      retryable: false,
+    };
+  }
+  if (/out of memory|cannot allocate|insufficient memory|oom/i.test(combined)) {
+    return {
+      error: detail || `Insufficient RAM/VRAM to load "${modelId}". Try a smaller quantization or unload idle models.`,
+      errorCode: 'provider_error',
+      retryable: false,
+    };
+  }
+  return {
+    error: detail ? `Ollama HTTP ${status} for ${modelId}: ${detail}` : `Ollama returned HTTP ${status} for ${modelId}.`,
+    errorCode: 'provider_error',
+    retryable: status >= 500 || status === 429,
+  };
+}
+
+function inferModelStrengths(id: string): string[] {
+  const lower = id.toLowerCase();
+  if (/coder|code|starcoder|codellama/.test(lower)) return ['coding', 'general'];
+  if (/vision|llava|-vl|minicpm-v|moondream/.test(lower)) return ['vision', 'ocr'];
+  if (/r1|qwq|reason|think/.test(lower)) return ['reasoning', 'analysis'];
+  return ['general'];
+}
+
+function inferModelDisplayName(id: string): string {
+  const [repo, tag] = id.split(':');
+  const cleanRepo = repo
+    .replace(/[-_]+/g, ' ')
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+  return tag ? `${cleanRepo} (${tag})` : cleanRepo;
+}
+
+export async function probeOllamaServer(
+  rawUrl: string,
+  options: { timeoutMs?: number; includeRunning?: boolean } = {}
+): Promise<OllamaProbeResult> {
+  const validation = validateOllamaEndpoint(rawUrl);
+  if (!validation.ok) {
+    return {
+      reachable: false,
+      endpoint: validation.endpoint,
+      models: [],
+      detailedModels: [],
+      runningModels: [],
+      psAvailable: false,
+      latencyMs: 0,
+      error: validation.error,
+      errorCode: validation.errorCode,
+    };
+  }
+
+  const startedAt = Date.now();
+  const timeoutMs = Math.max(500, Math.min(15_000, options.timeoutMs ?? 3000));
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(`Ollama probe timed out after ${timeoutMs} ms.`), timeoutMs);
+  timer.unref?.();
+
+  try {
+    const resp = await fetch(`${validation.endpoint}/api/tags`, {
       method: 'GET',
       redirect: 'error',
       signal: controller.signal,
     });
+    const latencyMs = Date.now() - startedAt;
     if (!resp.ok) {
+      const bodyText = await resp.text().catch(() => '');
+      const classified = classifyOllamaHttpError(resp.status, bodyText, 'Ollama');
       return {
         reachable: false,
-        endpoint: parsed.origin,
+        endpoint: validation.endpoint,
         models: [],
-        error: `Ollama returned HTTP ${resp.status}.`,
+        detailedModels: [],
+        runningModels: [],
+        psAvailable: false,
+        latencyMs,
+        error: classified.error,
+        errorCode: classified.errorCode,
       };
     }
-    const data = (await resp.json()) as { models?: Array<{ name?: string }> };
-    const names = (data.models ?? [])
-      .map((m) => m.name)
-      .filter((n): n is string => typeof n === 'string' && n.length > 0);
+
+    const data = (await resp.json()) as {
+      models?: Array<{
+        name?: string;
+        model?: string;
+        size?: number;
+        digest?: string;
+        modified_at?: string;
+        details?: {
+          family?: string;
+          parameter_size?: string;
+          quantization_level?: string;
+        };
+      }>;
+    };
+
+    const detailedModels: DiscoveredOllamaModel[] = (data.models ?? [])
+      .map((m): DiscoveredOllamaModel | null => {
+        const id = (m.name || m.model || '').trim();
+        if (!id) return null;
+        const sizeBytes = Number(m.size ?? 0);
+        const sizeGb = Number.isFinite(sizeBytes) && sizeBytes > 0 ? Number((sizeBytes / 1024 ** 3).toFixed(2)) : 0;
+        return {
+          id,
+          name: inferModelDisplayName(id),
+          sizeGb,
+          parameterSize: m.details?.parameter_size?.trim() || null,
+          quantization: m.details?.quantization_level?.trim() || 'Unknown',
+          family: m.details?.family?.trim() || 'Local Ollama',
+          digest: m.digest,
+          modifiedAt: m.modified_at,
+        };
+      })
+      .filter((item): item is DiscoveredOllamaModel => item !== null);
+
+    let runningModels: OllamaRuntimeModel[] = [];
+    let psAvailable = false;
+    if (options.includeRunning !== false) {
+      try {
+        const psResp = await fetch(`${validation.endpoint}/api/ps`, {
+          method: 'GET',
+          redirect: 'error',
+          signal: controller.signal,
+        });
+        if (psResp.ok) {
+          psAvailable = true;
+          const psData = (await psResp.json()) as {
+            models?: Array<{
+              name?: string;
+              model?: string;
+              size?: number;
+              size_vram?: number;
+              expires_at?: string;
+            }>;
+          };
+          runningModels = (psData.models ?? [])
+            .map((m): OllamaRuntimeModel | null => {
+              const id = (m.name || m.model || '').trim();
+              if (!id) return null;
+              const sizeBytes = Number(m.size ?? 0);
+              const vramBytes = Number(m.size_vram ?? 0);
+              return {
+                id,
+                name: inferModelDisplayName(id),
+                sizeGb: Number.isFinite(sizeBytes) && sizeBytes > 0 ? Number((sizeBytes / 1024 ** 3).toFixed(2)) : 0,
+                sizeVramGb:
+                  Number.isFinite(vramBytes) && vramBytes > 0 ? Number((vramBytes / 1024 ** 3).toFixed(2)) : 0,
+                expiresAt: typeof m.expires_at === 'string' ? m.expires_at : null,
+              };
+            })
+            .filter((item): item is OllamaRuntimeModel => item !== null);
+        }
+      } catch {
+        // Older Ollama versions may not expose /api/ps; keep reachable=true
+        psAvailable = false;
+      }
+    }
+
     return {
       reachable: true,
-      endpoint: parsed.origin,
-      models: names,
+      endpoint: validation.endpoint,
+      models: detailedModels.map((m) => m.id),
+      detailedModels,
+      runningModels,
+      psAvailable,
+      latencyMs,
     };
-  } catch {
+  } catch (err) {
+    const classified = classifyFetchError(err);
     return {
       reachable: false,
-      endpoint: parsed.origin,
+      endpoint: validation.endpoint,
       models: [],
-      error: 'No local Ollama daemon detected at this address. Install or start Ollama (`ollama serve`), or verify the configured endpoint.',
+      detailedModels: [],
+      runningModels: [],
+      psAvailable: false,
+      latencyMs: Date.now() - startedAt,
+      error: classified.error,
+      errorCode: classified.errorCode,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function syncOllamaModelsIntoState(
+  draft: OpenJarvisState,
+  probe: OllamaProbeResult,
+  hardware?: {
+    vramGb?: number;
+    ramGb?: number;
+    vramMeasured?: boolean;
+    vramFreeGb?: number | null;
+    availableRamGb?: number | null;
+  }
+): void {
+  const checkedAt = new Date().toISOString();
+  const hw = {
+    vramGb: hardware?.vramGb ?? draft.routingConfig.hardwareProfile.vramGb,
+    ramGb: hardware?.ramGb ?? draft.routingConfig.hardwareProfile.ramGb,
+    vramMeasured: hardware?.vramMeasured,
+    vramFreeGb: hardware?.vramFreeGb,
+    availableRamGb: hardware?.availableRamGb,
+  };
+
+  draft.routingConfig.lastOllamaProbeAt = checkedAt;
+
+  if (!probe.reachable) {
+    draft.routingConfig.lastOllamaStatus = 'offline';
+    draft.routingConfig.lastOllamaError = probe.error ?? 'Ollama is unreachable.';
+    for (const model of draft.models) {
+      if (model.provider === 'ollama') {
+        model.loaded = false;
+        model.runtimeLoaded = false;
+        model.runtimeVramGb = null;
+        model.runtimeSizeGb = null;
+        model.runtimeExpiresAt = null;
+        model.lastCheckedAt = checkedAt;
+        model.availabilityStatus = 'offline';
+        const est = estimateModelMemoryRequirement(model, hw, draft.routingConfig.defaultContextWindow);
+        model.estimatedRamGb = est.estimatedRamGb;
+        model.vramVerified = est.vramVerified;
+        model.compatibility = est.compatibility;
+        model.compatibilityReason = est.reason;
+      }
+    }
+    return;
+  }
+
+  draft.routingConfig.ollamaUrl = probe.endpoint;
+  draft.routingConfig.lastOllamaStatus = 'running';
+  draft.routingConfig.lastOllamaError = null;
+
+  const discoveredList: DiscoveredOllamaModel[] =
+    probe.detailedModels && probe.detailedModels.length > 0
+      ? probe.detailedModels
+      : probe.models.map((id) => ({
+          id,
+          name: inferModelDisplayName(id),
+          sizeGb: 0,
+          parameterSize: null,
+          quantization: 'Unknown',
+          family: 'Local Ollama',
+        }));
+
+  const discoveredMap = new Map(discoveredList.map((m) => [m.id, m]));
+  const runningMap = new Map((probe.runningModels ?? []).map((m) => [m.id, m]));
+
+  // Update existing Ollama models honestly
+  for (const model of draft.models) {
+    if (model.provider !== 'ollama') continue;
+    const discovered = discoveredMap.get(model.id);
+    const running = runningMap.get(model.id);
+
+    if (discovered) {
+      model.installed = true;
+      model.source = model.source ?? 'discovered';
+      if (discovered.sizeGb > 0) model.sizeGb = discovered.sizeGb;
+      if (discovered.family && discovered.family !== 'Local Ollama') model.family = discovered.family;
+      if (discovered.quantization && discovered.quantization !== 'Unknown') {
+        model.quantization = discovered.quantization;
+      }
+      if (discovered.parameterSize) model.parameterSize = discovered.parameterSize;
+      model.runtimeLoaded = Boolean(running);
+      model.loaded = Boolean(running);
+      model.runtimeVramGb = running ? running.sizeVramGb : null;
+      model.runtimeSizeGb = running ? running.sizeGb : null;
+      model.runtimeExpiresAt = running ? running.expiresAt : null;
+      model.availabilityStatus = 'available';
+      model.lastCheckedAt = checkedAt;
+      model.lastError = null;
+    } else {
+      model.installed = false;
+      model.loaded = false;
+      model.runtimeLoaded = false;
+      model.runtimeVramGb = null;
+      model.runtimeSizeGb = null;
+      model.runtimeExpiresAt = null;
+      model.availabilityStatus = 'missing';
+      model.lastCheckedAt = checkedAt;
+    }
+
+    const est = estimateModelMemoryRequirement(model, hw, draft.routingConfig.defaultContextWindow);
+    model.estimatedRamGb = est.estimatedRamGb;
+    model.vramVerified = est.vramVerified;
+    model.compatibility = est.compatibility;
+    model.compatibilityReason = est.reason;
+  }
+
+  // Dynamically add newly discovered Ollama models missing from catalog
+  for (const dm of discoveredList) {
+    if (draft.models.some((m) => m.id === dm.id)) continue;
+    const running = runningMap.get(dm.id);
+    const estVram = dm.sizeGb > 0 ? Number((dm.sizeGb * 1.15).toFixed(1)) : 2.0;
+    const newModel: ModelInfo = {
+      id: dm.id,
+      name: dm.name,
+      provider: 'ollama',
+      family: dm.family || 'Local Ollama',
+      sizeGb: dm.sizeGb,
+      vramRequiredGb: hw.vramGb > 0 ? estVram : 0,
+      ramRequiredGb: dm.sizeGb > 0 ? Math.max(2, Math.ceil(dm.sizeGb * 1.35)) : 4,
+      contextLength: 8192,
+      strengths: inferModelStrengths(dm.id),
+      installed: true,
+      loaded: Boolean(running),
+      runtimeLoaded: Boolean(running),
+      runtimeVramGb: running ? running.sizeVramGb : null,
+      runtimeSizeGb: running ? running.sizeGb : null,
+      runtimeExpiresAt: running ? running.expiresAt : null,
+      quantization: dm.quantization || 'Unknown',
+      parameterSize: dm.parameterSize,
+      supportsVision: /vision|llava|-vl|moondream/i.test(dm.id),
+      source: 'discovered',
+      availabilityStatus: 'available',
+      lastCheckedAt: checkedAt,
+      lastError: null,
+    };
+    const est = estimateModelMemoryRequirement(newModel, hw, draft.routingConfig.defaultContextWindow);
+    newModel.estimatedRamGb = est.estimatedRamGb;
+    newModel.vramVerified = est.vramVerified;
+    newModel.compatibility = est.compatibility;
+    newModel.compatibilityReason = est.reason;
+    draft.models.unshift(newModel);
+  }
+
+  // Keep user's manual selection untouched (never silently overwrite!)
+  // Only update activeLocalModelId automatically when in auto mode or if unset.
+  if (draft.routingConfig.selectionMode !== 'manual') {
+    const activeStillInstalled = draft.models.some(
+      (m) => m.provider === 'ollama' && m.id === draft.routingConfig.activeLocalModelId && m.installed
+    );
+    if (!activeStillInstalled) {
+      const best = draft.models.find(
+        (m) => m.provider === 'ollama' && m.installed && m.compatibility !== 'incompatible'
+      ) ?? draft.models.find((m) => m.provider === 'ollama' && m.installed);
+      draft.routingConfig.activeLocalModelId = best?.id ?? '';
+    }
+  }
+}
+
+export async function unloadOllamaModel(
+  rawUrl: string,
+  modelId: string,
+  options: { timeoutMs?: number } = {}
+): Promise<{
+  ok: boolean;
+  endpoint: string;
+  modelId: string;
+  error?: string;
+  errorCode?: AiErrorCode;
+}> {
+  const cleanId = modelId.trim();
+  if (!cleanId) {
+    return { ok: false, endpoint: rawUrl, modelId, error: 'Model ID is required.', errorCode: 'invalid_config' };
+  }
+  const validation = validateOllamaEndpoint(rawUrl);
+  if (!validation.ok) {
+    return {
+      ok: false,
+      endpoint: validation.endpoint,
+      modelId: cleanId,
+      error: validation.error,
+      errorCode: validation.errorCode,
+    };
+  }
+  const timeoutMs = Math.max(1000, Math.min(30_000, options.timeoutMs ?? 8000));
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(`Unload request timed out after ${timeoutMs} ms.`), timeoutMs);
+  timer.unref?.();
+
+  try {
+    const resp = await fetch(`${validation.endpoint}/api/generate`, {
+      method: 'POST',
+      redirect: 'error',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model: cleanId,
+        prompt: '',
+        keep_alive: 0,
+        stream: false,
+      }),
+    });
+    if (!resp.ok) {
+      const bodyText = await resp.text().catch(() => '');
+      const classified = classifyOllamaHttpError(resp.status, bodyText, cleanId);
+      return {
+        ok: false,
+        endpoint: validation.endpoint,
+        modelId: cleanId,
+        error: classified.error,
+        errorCode: classified.errorCode,
+      };
+    }
+    return { ok: true, endpoint: validation.endpoint, modelId: cleanId };
+  } catch (err) {
+    const classified = classifyFetchError(err);
+    return {
+      ok: false,
+      endpoint: validation.endpoint,
+      modelId: cleanId,
+      error: classified.error,
+      errorCode: classified.errorCode,
     };
   } finally {
     clearTimeout(timer);
@@ -127,16 +562,17 @@ export interface AiGenerationOptions {
   maxTokens?: number;
   contextWindow?: number;
   temperature?: number;
+  keepAlive?: string;
   skipProbe?: boolean;
   systemInstructionOverride?: string;
 }
 
 function createLinkedController(
   externalSignal?: AbortSignal,
-  timeoutMs = 20_000
+  timeoutMs = 60_000
 ): { controller: AbortController; cleanup: () => void } {
   const controller = new AbortController();
-  const safeTimeout = Math.max(100, Math.min(120_000, timeoutMs));
+  const safeTimeout = Math.max(100, Math.min(180_000, timeoutMs));
   const timer = setTimeout(() => {
     controller.abort(`Model inference timed out after ${safeTimeout} ms.`);
   }, safeTimeout);
@@ -169,7 +605,22 @@ export async function generateOllamaCompletion(
   systemPrompt: string,
   userPrompt: string,
   options: AiGenerationOptions = {}
-): Promise<{ ok: true; text: string } | { ok: false; error: string }> {
+): Promise<
+  | { ok: true; text: string; latencyMs: number; doneReason?: string; evalCount?: number }
+  | { ok: false; error: string; errorCode: AiErrorCode; retryable: boolean; latencyMs: number }
+> {
+  const startedAt = Date.now();
+  const cleanModelId = modelId.trim();
+  if (!cleanModelId) {
+    return {
+      ok: false,
+      error: 'No Ollama model ID provided.',
+      errorCode: 'invalid_config',
+      retryable: false,
+      latencyMs: 0,
+    };
+  }
+
   if (options.signal?.aborted) {
     return {
       ok: false,
@@ -177,19 +628,48 @@ export async function generateOllamaCompletion(
         typeof options.signal.reason === 'string'
           ? options.signal.reason
           : 'Ollama completion cancelled before execution.',
+      errorCode: 'aborted',
+      retryable: true,
+      latencyMs: 0,
     };
   }
 
-  let endpoint = ollamaUrl;
+  const endpointCheck = validateOllamaEndpoint(ollamaUrl);
+  if (!endpointCheck.ok) {
+    return {
+      ok: false,
+      error: endpointCheck.error,
+      errorCode: endpointCheck.errorCode,
+      retryable: false,
+      latencyMs: Date.now() - startedAt,
+    };
+  }
+  let endpoint = endpointCheck.endpoint;
+
   if (!options.skipProbe) {
-    const probe = await probeOllamaServer(ollamaUrl);
+    const probe = await probeOllamaServer(endpoint, { timeoutMs: Math.min(3500, options.timeoutMs ?? 3500), includeRunning: false });
     if (!probe.reachable) {
-      return { ok: false, error: probe.error ?? 'Ollama unreachable.' };
+      return {
+        ok: false,
+        error: probe.error ?? 'Ollama unreachable.',
+        errorCode: probe.errorCode ?? 'connection_failed',
+        retryable: probe.errorCode !== 'invalid_config',
+        latencyMs: Date.now() - startedAt,
+      };
+    }
+    if (probe.models.length > 0 && !probe.models.includes(cleanModelId)) {
+      return {
+        ok: false,
+        error: `Model "${cleanModelId}" is not installed in Ollama. Run \`ollama pull ${cleanModelId}\` and refresh.`,
+        errorCode: 'model_not_found',
+        retryable: false,
+        latencyMs: Date.now() - startedAt,
+      };
     }
     endpoint = probe.endpoint;
   }
 
-  const { controller, cleanup } = createLinkedController(options.signal, options.timeoutMs ?? 20_000);
+  const { controller, cleanup } = createLinkedController(options.signal, options.timeoutMs ?? 60_000);
   try {
     const ollamaOptions: Record<string, number> = {};
     if (typeof options.contextWindow === 'number' && options.contextWindow > 0) {
@@ -208,8 +688,9 @@ export async function generateOllamaCompletion(
       headers: { 'Content-Type': 'application/json' },
       signal: controller.signal,
       body: JSON.stringify({
-        model: modelId,
+        model: cleanModelId,
         stream: false,
+        ...(options.keepAlive ? { keep_alive: options.keepAlive } : {}),
         ...(Object.keys(ollamaOptions).length > 0 ? { options: ollamaOptions } : {}),
         messages: [
           { role: 'system', content: systemPrompt },
@@ -218,16 +699,57 @@ export async function generateOllamaCompletion(
       }),
     });
     if (!resp.ok) {
-      return { ok: false, error: `Ollama returned HTTP ${resp.status} for ${modelId}.` };
+      const bodyText = await resp.text().catch(() => '');
+      const classified = classifyOllamaHttpError(resp.status, bodyText, cleanModelId);
+      return {
+        ok: false,
+        error: classified.error,
+        errorCode: classified.errorCode,
+        retryable: classified.retryable,
+        latencyMs: Date.now() - startedAt,
+      };
     }
-    const data = (await resp.json()) as { message?: { content?: string } };
+    const data = (await resp.json()) as {
+      message?: { content?: string };
+      done_reason?: string;
+      eval_count?: number;
+      error?: string;
+    };
+    if (data.error) {
+      const classified = classifyOllamaHttpError(500, JSON.stringify({ error: data.error }), cleanModelId);
+      return {
+        ok: false,
+        error: classified.error,
+        errorCode: classified.errorCode,
+        retryable: classified.retryable,
+        latencyMs: Date.now() - startedAt,
+      };
+    }
     const text = data.message?.content?.trim();
-    if (!text) return { ok: false, error: 'Ollama returned an empty response.' };
-    return { ok: true, text };
+    if (!text) {
+      return {
+        ok: false,
+        error: `Ollama returned an empty response for "${cleanModelId}".`,
+        errorCode: 'empty_response',
+        retryable: true,
+        latencyMs: Date.now() - startedAt,
+      };
+    }
+    return {
+      ok: true,
+      text,
+      latencyMs: Date.now() - startedAt,
+      doneReason: data.done_reason,
+      evalCount: typeof data.eval_count === 'number' ? data.eval_count : undefined,
+    };
   } catch (err) {
+    const classified = classifyFetchError(err, options.signal);
     return {
       ok: false,
-      error: err instanceof Error ? err.message : 'Ollama inference failed.',
+      error: classified.error,
+      errorCode: classified.errorCode,
+      retryable: classified.retryable,
+      latencyMs: Date.now() - startedAt,
     };
   } finally {
     cleanup();
@@ -269,8 +791,13 @@ export async function generateJarvisReply(params: {
   maxTokens?: number;
   contextWindow?: number;
   temperature?: number;
+  keepAlive?: string;
   systemInstructionOverride?: string;
-}): Promise<{ ok: true; text: string; executedBy: string } | { ok: false; error: string }> {
+}): Promise<
+  | { ok: true; text: string; executedBy: string; latencyMs: number }
+  | { ok: false; error: string; errorCode: AiErrorCode; retryable: boolean; latencyMs: number }
+> {
+  const startedAt = Date.now();
   const {
     state,
     prompt,
@@ -286,6 +813,7 @@ export async function generateJarvisReply(params: {
     maxTokens,
     contextWindow,
     temperature,
+    keepAlive,
     systemInstructionOverride,
   } = params;
 
@@ -293,6 +821,9 @@ export async function generateJarvisReply(params: {
     return {
       ok: false,
       error: 'Request blocked by local-first privacy policy. Cloud transmission was not authorized.',
+      errorCode: 'policy_blocked',
+      retryable: false,
+      latencyMs: 0,
     };
   }
 
@@ -303,6 +834,9 @@ export async function generateJarvisReply(params: {
         typeof signal.reason === 'string'
           ? signal.reason
           : 'Inference aborted before model call.',
+      errorCode: 'aborted',
+      retryable: true,
+      latencyMs: 0,
     };
   }
 
@@ -332,18 +866,30 @@ export async function generateJarvisReply(params: {
       prompt,
       {
         signal,
-        timeoutMs: timeoutMs ?? agent.timeoutMs ?? 20_000,
+        timeoutMs: timeoutMs ?? Math.max(agent.timeoutMs ?? 0, 60_000),
         maxTokens: maxTokens ?? agent.maxTokens,
-        contextWindow: contextWindow ?? agent.contextWindow,
+        contextWindow: contextWindow ?? state.routingConfig.defaultContextWindow ?? agent.contextWindow,
         temperature,
+        keepAlive: keepAlive ?? state.routingConfig.ollamaKeepAlive,
       }
     );
     if (localRes.ok) {
-      return { ok: true, text: localRes.text, executedBy: `ollama:${modelId}` };
+      return {
+        ok: true,
+        text: localRes.text,
+        executedBy: `ollama:${modelId}`,
+        latencyMs: localRes.latencyMs,
+      };
     }
     // Never silently fall back from local Ollama to cloud unless explicitly authorized for this request
-    if (!state.routingConfig.cloudEnabled || !allowCloudFallback) {
-      return { ok: false, error: localRes.error };
+    if (!state.routingConfig.cloudEnabled || !allowCloudFallback || state.routingConfig.selectionMode === 'manual') {
+      return {
+        ok: false,
+        error: localRes.error,
+        errorCode: localRes.errorCode,
+        retryable: localRes.retryable,
+        latencyMs: localRes.latencyMs,
+      };
     }
   }
 
@@ -351,6 +897,9 @@ export async function generateJarvisReply(params: {
     return {
       ok: false,
       error: 'Cloud provider is disabled by local-first policy.',
+      errorCode: 'policy_blocked',
+      retryable: false,
+      latencyMs: Date.now() - startedAt,
     };
   }
 
@@ -359,12 +908,22 @@ export async function generateJarvisReply(params: {
     return {
       ok: false,
       error:
-        'Neither local Ollama nor the optional cloud adapter is currently available. Start Ollama on this machine or configure GEMINI_API_KEY in Settings > AI & Hardware.',
+        'Cloud AI adapter is not configured (GEMINI_API_KEY missing). Configure it in Settings or switch to a local Ollama model.',
+      errorCode: 'invalid_config',
+      retryable: false,
+      latencyMs: Date.now() - startedAt,
     };
   }
 
+  const cloudModels = state.models.filter((m: ModelInfo) => m.provider === 'cloud');
   const selectedCloudModel =
-    state.models.find((m: ModelInfo) => m.provider === 'cloud')?.id ?? 'gemini-helium';
+    (modelId && cloudModels.some((m) => m.id === modelId) ? modelId : null) ??
+    (state.routingConfig.activeCloudModelId &&
+    cloudModels.some((m) => m.id === state.routingConfig.activeCloudModelId)
+      ? state.routingConfig.activeCloudModelId
+      : null) ??
+    cloudModels[0]?.id ??
+    'gemini-helium';
 
   try {
     const input =
@@ -393,12 +952,21 @@ export async function generateJarvisReply(params: {
           typeof signal.reason === 'string'
             ? signal.reason
             : 'Inference aborted before output could be accepted.',
+        errorCode: 'aborted',
+        retryable: true,
+        latencyMs: Date.now() - startedAt,
       };
     }
 
     const text = interaction.output_text?.trim();
     if (!text) {
-      return { ok: false, error: 'AI backend returned an empty response.' };
+      return {
+        ok: false,
+        error: `Cloud model "${selectedCloudModel}" returned an empty response.`,
+        errorCode: 'empty_response',
+        retryable: true,
+        latencyMs: Date.now() - startedAt,
+      };
     }
 
     return {
@@ -408,10 +976,389 @@ export async function generateJarvisReply(params: {
         useProvider === 'ollama'
           ? `cloud-fallback:${selectedCloudModel}`
           : `cloud:${selectedCloudModel}`,
+      latencyMs: Date.now() - startedAt,
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Cloud adapter call failed.';
-    return { ok: false, error: msg };
+    return {
+      ok: false,
+      error: msg,
+      errorCode: /timed?\s*out/i.test(msg) ? 'timeout' : 'provider_error',
+      retryable: true,
+      latencyMs: Date.now() - startedAt,
+    };
+  }
+}
+
+export async function runModelDiagnostics(params: {
+  state: OpenJarvisState;
+  modelId?: string;
+  provider?: 'ollama' | 'cloud';
+  timeoutMs?: number;
+  probeFn?: (url: string) => Promise<OllamaProbeResult>;
+  completeOllamaFn?: typeof generateOllamaCompletion;
+  cloudResponder?: (modelId: string) => Promise<
+    | { ok: true; text: string; latencyMs: number }
+    | { ok: false; error: string; errorCode: AiErrorCode }
+  >;
+}): Promise<ModelDiagnosticsReport> {
+  const startedAt = Date.now();
+  const checkedAt = new Date().toISOString();
+  const { state } = params;
+  const selectionMode: 'auto' | 'manual' =
+    state.routingConfig.selectionMode === 'manual' ? 'manual' : 'auto';
+
+  const targetModelId =
+    params.modelId?.trim() ||
+    (selectionMode === 'manual'
+      ? state.routingConfig.manualModelId || ''
+      : state.routingConfig.activeLocalModelId || state.routingConfig.activeCloudModelId || '');
+
+  const modelRecord = state.models.find((m) => m.id === targetModelId);
+  const provider: 'ollama' | 'cloud' | 'none' =
+    params.provider ??
+    modelRecord?.provider ??
+    (selectionMode === 'manual' && state.routingConfig.manualProvider
+      ? state.routingConfig.manualProvider
+      : targetModelId && state.models.some((m) => m.provider === 'cloud' && m.id === targetModelId)
+        ? 'cloud'
+        : 'ollama');
+
+  const modelName = modelRecord?.name ?? (targetModelId || 'Not selected');
+  const steps: ModelDiagnosticsStep[] = [];
+
+  if (!targetModelId) {
+    steps.push(
+      { id: 'connectivity', label: 'Provider connectivity', status: 'skipped', detail: 'No target model selected.' },
+      { id: 'availability', label: 'Model availability', status: 'fail', detail: 'Select a model or refresh Ollama to discover installed models.' },
+      { id: 'inference', label: 'Short inference test', status: 'skipped', detail: 'Skipped because no model is selected.' },
+      { id: 'completion', label: 'Completion & latency', status: 'skipped', detail: 'Skipped.' }
+    );
+    return {
+      ok: false,
+      provider: 'none',
+      modelId: '',
+      modelName: 'No model selected',
+      selectionMode,
+      checkedAt,
+      totalLatencyMs: Date.now() - startedAt,
+      apiConnected: false,
+      modelAvailable: false,
+      modelResponded: false,
+      errorCode: 'invalid_config',
+      error: 'No target model is selected for diagnostics.',
+      steps,
+    };
+  }
+
+  if (provider === 'ollama') {
+    const probe = await (params.probeFn
+      ? params.probeFn(state.routingConfig.ollamaUrl)
+      : probeOllamaServer(state.routingConfig.ollamaUrl, { timeoutMs: 4000 }));
+
+    if (!probe.reachable) {
+      steps.push(
+        {
+          id: 'connectivity',
+          label: 'Ollama API connectivity',
+          status: 'fail',
+          detail: probe.error ?? `Cannot reach ${state.routingConfig.ollamaUrl}.`,
+          latencyMs: probe.latencyMs,
+        },
+        { id: 'availability', label: 'Model availability', status: 'skipped', detail: 'Skipped — Ollama is unreachable.' },
+        { id: 'inference', label: 'Short inference test', status: 'skipped', detail: 'Skipped — Ollama is unreachable.' },
+        { id: 'completion', label: 'Completion & latency', status: 'skipped', detail: 'Skipped.' }
+      );
+      return {
+        ok: false,
+        provider: 'ollama',
+        modelId: targetModelId,
+        modelName,
+        selectionMode,
+        checkedAt,
+        totalLatencyMs: Date.now() - startedAt,
+        apiConnected: false,
+        modelAvailable: false,
+        modelResponded: false,
+        errorCode: probe.errorCode ?? 'connection_failed',
+        error: probe.error ?? 'Ollama is unreachable.',
+        steps,
+      };
+    }
+
+    steps.push({
+      id: 'connectivity',
+      label: 'Ollama API connectivity',
+      status: 'pass',
+      detail: `Connected to ${probe.endpoint} (${probe.models.length} installed model(s)).`,
+      latencyMs: probe.latencyMs,
+    });
+
+    const isInstalled = probe.models.includes(targetModelId);
+    if (!isInstalled) {
+      steps.push(
+        {
+          id: 'availability',
+          label: 'Model availability',
+          status: 'fail',
+          detail: `Model "${targetModelId}" is not installed on Ollama. Run \`ollama pull ${targetModelId}\`.`,
+        },
+        { id: 'inference', label: 'Short inference test', status: 'skipped', detail: 'Skipped — model not installed.' },
+        { id: 'completion', label: 'Completion & latency', status: 'skipped', detail: 'Skipped.' }
+      );
+      return {
+        ok: false,
+        provider: 'ollama',
+        modelId: targetModelId,
+        modelName,
+        selectionMode,
+        checkedAt,
+        totalLatencyMs: Date.now() - startedAt,
+        apiConnected: true,
+        modelAvailable: false,
+        modelResponded: false,
+        errorCode: 'model_not_found',
+        error: `Ollama API responded, but model "${targetModelId}" is not installed.`,
+        steps,
+      };
+    }
+
+    steps.push({
+      id: 'availability',
+      label: 'Model availability',
+      status: 'pass',
+      detail: `Model "${targetModelId}" is installed and listed by /api/tags.`,
+    });
+
+    const completeFn = params.completeOllamaFn ?? generateOllamaCompletion;
+    const infRes = await completeFn(
+      probe.endpoint,
+      targetModelId,
+      'You are a health check responder.',
+      'Reply with exactly OK.',
+      {
+        skipProbe: true,
+        timeoutMs: params.timeoutMs ?? 45_000,
+        maxTokens: 16,
+        contextWindow: Math.min(state.routingConfig.defaultContextWindow ?? 2048, 2048),
+        keepAlive: state.routingConfig.ollamaKeepAlive,
+      }
+    );
+
+    if (!infRes.ok) {
+      steps.push(
+        {
+          id: 'inference',
+          label: 'Short inference test',
+          status: 'fail',
+          detail: infRes.error,
+          latencyMs: infRes.latencyMs,
+        },
+        { id: 'completion', label: 'Completion & latency', status: 'fail', detail: 'Model did not produce a valid response.' }
+      );
+      return {
+        ok: false,
+        provider: 'ollama',
+        modelId: targetModelId,
+        modelName,
+        selectionMode,
+        checkedAt,
+        totalLatencyMs: Date.now() - startedAt,
+        apiConnected: true,
+        modelAvailable: true,
+        modelResponded: false,
+        errorCode: infRes.errorCode,
+        error: infRes.error,
+        steps,
+      };
+    }
+
+    steps.push(
+      {
+        id: 'inference',
+        label: 'Short inference test',
+        status: 'pass',
+        detail: `Model responded with: "${infRes.text.slice(0, 64)}"`,
+        latencyMs: infRes.latencyMs,
+      },
+      {
+        id: 'completion',
+        label: 'Completion & latency',
+        status: 'pass',
+        detail: `Completed in ${infRes.latencyMs} ms.`,
+        latencyMs: infRes.latencyMs,
+      }
+    );
+    return {
+      ok: true,
+      provider: 'ollama',
+      modelId: targetModelId,
+      modelName,
+      selectionMode,
+      checkedAt,
+      totalLatencyMs: Date.now() - startedAt,
+      apiConnected: true,
+      modelAvailable: true,
+      modelResponded: true,
+      sampleResponse: infRes.text.slice(0, 80),
+      steps,
+    };
+  }
+
+  // Cloud provider diagnostics
+  if (!state.routingConfig.cloudEnabled) {
+    steps.push(
+      { id: 'connectivity', label: 'Cloud policy check', status: 'fail', detail: 'Cloud provider is disabled by local-first policy.' },
+      { id: 'availability', label: 'Model availability', status: 'skipped', detail: 'Skipped — cloud disabled.' },
+      { id: 'inference', label: 'Short inference test', status: 'skipped', detail: 'Skipped.' },
+      { id: 'completion', label: 'Completion & latency', status: 'skipped', detail: 'Skipped.' }
+    );
+    return {
+      ok: false,
+      provider: 'cloud',
+      modelId: targetModelId,
+      modelName,
+      selectionMode,
+      checkedAt,
+      totalLatencyMs: Date.now() - startedAt,
+      apiConnected: false,
+      modelAvailable: false,
+      modelResponded: false,
+      errorCode: 'policy_blocked',
+      error: 'Cloud provider is disabled in AI Control Center.',
+      steps,
+    };
+  }
+
+  const ai = params.cloudResponder ? null : getGeminiClient();
+  if (!params.cloudResponder && !ai) {
+    steps.push(
+      { id: 'connectivity', label: 'Cloud API key check', status: 'fail', detail: 'GEMINI_API_KEY is not configured.' },
+      { id: 'availability', label: 'Model availability', status: 'skipped', detail: 'Skipped — credentials missing.' },
+      { id: 'inference', label: 'Short inference test', status: 'skipped', detail: 'Skipped.' },
+      { id: 'completion', label: 'Completion & latency', status: 'skipped', detail: 'Skipped.' }
+    );
+    return {
+      ok: false,
+      provider: 'cloud',
+      modelId: targetModelId,
+      modelName,
+      selectionMode,
+      checkedAt,
+      totalLatencyMs: Date.now() - startedAt,
+      apiConnected: false,
+      modelAvailable: false,
+      modelResponded: false,
+      errorCode: 'invalid_config',
+      error: 'Cloud API key is not configured.',
+      steps,
+    };
+  }
+
+  steps.push(
+    { id: 'connectivity', label: 'Cloud API credentials', status: 'pass', detail: 'Cloud adapter credentials are configured.' },
+    { id: 'availability', label: 'Model availability', status: 'pass', detail: `Selected cloud model "${targetModelId}".` }
+  );
+
+  const infStart = Date.now();
+  try {
+    let text: string;
+    let latencyMs: number;
+    if (params.cloudResponder) {
+      const custom = await params.cloudResponder(targetModelId);
+      if (!custom.ok) {
+        steps.push(
+          { id: 'inference', label: 'Short inference test', status: 'fail', detail: custom.error },
+          { id: 'completion', label: 'Completion & latency', status: 'fail', detail: 'Cloud model did not respond.' }
+        );
+        return {
+          ok: false,
+          provider: 'cloud',
+          modelId: targetModelId,
+          modelName,
+          selectionMode,
+          checkedAt,
+          totalLatencyMs: Date.now() - startedAt,
+          apiConnected: true,
+          modelAvailable: true,
+          modelResponded: false,
+          errorCode: custom.errorCode,
+          error: custom.error,
+          steps,
+        };
+      }
+      text = custom.text;
+      latencyMs = custom.latencyMs;
+    } else {
+      const interaction = await ai!.interactions.create({
+        model: targetModelId,
+        input: 'Reply with exactly OK.',
+        system_instruction: 'Health check responder.',
+        store: false,
+      });
+      text = interaction.output_text?.trim() ?? '';
+      latencyMs = Date.now() - infStart;
+    }
+    if (!text) {
+      steps.push(
+        { id: 'inference', label: 'Short inference test', status: 'fail', detail: 'Empty cloud response.', latencyMs },
+        { id: 'completion', label: 'Completion & latency', status: 'fail', detail: 'No output text returned.' }
+      );
+      return {
+        ok: false,
+        provider: 'cloud',
+        modelId: targetModelId,
+        modelName,
+        selectionMode,
+        checkedAt,
+        totalLatencyMs: Date.now() - startedAt,
+        apiConnected: true,
+        modelAvailable: true,
+        modelResponded: false,
+        errorCode: 'empty_response',
+        error: 'Cloud model returned an empty response.',
+        steps,
+      };
+    }
+    steps.push(
+      { id: 'inference', label: 'Short inference test', status: 'pass', detail: `Cloud model responded with: "${text.slice(0, 64)}"`, latencyMs },
+      { id: 'completion', label: 'Completion & latency', status: 'pass', detail: `Completed in ${latencyMs} ms.`, latencyMs }
+    );
+    return {
+      ok: true,
+      provider: 'cloud',
+      modelId: targetModelId,
+      modelName,
+      selectionMode,
+      checkedAt,
+      totalLatencyMs: Date.now() - startedAt,
+      apiConnected: true,
+      modelAvailable: true,
+      modelResponded: true,
+      sampleResponse: text.slice(0, 80),
+      steps,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Cloud diagnostics call failed.';
+    steps.push(
+      { id: 'inference', label: 'Short inference test', status: 'fail', detail: msg, latencyMs: Date.now() - infStart },
+      { id: 'completion', label: 'Completion & latency', status: 'fail', detail: 'Cloud request failed.' }
+    );
+    return {
+      ok: false,
+      provider: 'cloud',
+      modelId: targetModelId,
+      modelName,
+      selectionMode,
+      checkedAt,
+      totalLatencyMs: Date.now() - startedAt,
+      apiConnected: true,
+      modelAvailable: false,
+      modelResponded: false,
+      errorCode: 'provider_error',
+      error: msg,
+      steps,
+    };
   }
 }
 

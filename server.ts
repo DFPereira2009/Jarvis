@@ -48,6 +48,7 @@ import { validateCameraUrl } from './server/printers/security';
 import {
   applyPerformanceProfile,
   buildOptimizerReport,
+  rollbackOptimization,
   runOptimizerAction,
 } from './server/optimizer';
 import {
@@ -55,7 +56,10 @@ import {
   generateJarvisReply,
   generateWorkflowFromText,
   probeOllamaServer,
+  runModelDiagnostics,
   setGeminiSecretResolver,
+  syncOllamaModelsIntoState,
+  unloadOllamaModel,
 } from './server/ai';
 import { CloudConsentManager, filterMemoryHitsForCloud } from './server/security/consent';
 import {
@@ -74,6 +78,8 @@ import { ToolExecutionRunner } from './server/orchestrator/tool-runner';
 import { AgentOrchestrator } from './server/orchestrator/orchestrator';
 import { registerCanonicalToolHandlers } from './server/orchestrator/local-tools';
 import { McpManager } from './server/mcp/manager';
+import { PrintStudioManager } from './server/print-studio/manager';
+import { createPrintStudioRouter } from './server/print-studio/routes';
 import {
   validateAgentUpdate,
   validateAppearancePatch,
@@ -291,6 +297,13 @@ hydrateInitialGraphFromState(memoryDb, store.getState());
 const knowledgeGraph = new KnowledgeGraphStore(memoryDb);
 const consentManager = new CloudConsentManager();
 const executionControl = new ExecutionControlManager(store.getState().emergencyStop);
+const printStudioManager = new PrintStudioManager({
+  rootDir: path.join(STORAGE_LAYOUT.root, 'print-studio'),
+  secrets: configManager.secrets,
+  printerManager,
+  executionControl,
+  store,
+});
 const approvalEngine = new ApprovalExecutionEngine({
   store,
   control: executionControl,
@@ -954,11 +967,24 @@ app.post('/api/system/optimizer/profile', async (req: AuthenticatedRequest, res)
     res.status(400).json({ error: 'Invalid performance profile.' });
     return;
   }
-  const result = applyPerformanceProfile(profile, store);
+  const result = await applyPerformanceProfile(profile, store);
   syncClients();
   const state = enrichStateWithSecurity();
   const report = await buildOptimizerReport(state, getRealSystemMetrics(state));
   res.json({ ...result, report, state });
+});
+
+app.post('/api/system/optimizer/rollback', async (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  if (executionControl.isLocked()) {
+    res.status(423).json({ error: 'Emergency Stop is active. Release it before restoring settings.' });
+    return;
+  }
+  const result = rollbackOptimization(store);
+  syncClients();
+  const state = enrichStateWithSecurity();
+  const report = await buildOptimizerReport(state, getRealSystemMetrics(state));
+  res.status(result.ok ? 200 : 409).json({ ...result, report, state });
 });
 
 app.post('/api/system/optimizer/run', async (req: AuthenticatedRequest, res) => {
@@ -1181,10 +1207,14 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
 
   const isEmergencyLocked = executionControl.isLocked();
   const risk = classifyActionRisk(trimmed, state.permissionRules, isEmergencyLocked);
+  const isManualMode = state.routingConfig.selectionMode === 'manual';
   const previewRoute = selectModelRoute(trimmed, state.models, state.routingConfig, {
     hasImage: typeof imageBase64 === 'string' && imageBase64.length > 0,
     hasAttachment: typeof attachmentName === 'string' && attachmentName.length > 0,
     consentGranted: false,
+    ...(isManualMode && state.routingConfig.manualModelId
+      ? { preferredModelId: state.routingConfig.manualModelId }
+      : {}),
   });
 
   // Emergency Stop hard guard
@@ -1292,6 +1322,49 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
   }
 
   // Evaluate operation-scoped, payload-bound cloud consent gate (bare consentGranted booleans are ignored)
+  // Fail loudly in manual mode when the chosen model is missing/offline/blocked — never silently substitute.
+  if (isManualMode && route.provider === 'blocked' && !route.requiresConsent) {
+    const blockedMsg: ChatMessage = {
+      id: `msg-${crypto.randomUUID().slice(0, 8)}`,
+      role: 'assistant',
+      text: route.reason,
+      timestamp: new Date().toISOString(),
+      agentId: agent.id,
+      agentName: agent.name,
+      source: safeSource,
+      routing: route,
+      errorCode: route.errorCode ?? 'model_not_found',
+      retryable: route.errorCode === 'connection_failed' || route.errorCode === 'timeout',
+    };
+    store.update((draft) => {
+      draft.messages.push(blockedMsg);
+      draft.jarvisState = 'ERROR';
+    });
+    store.addAudit(
+      'Model Router',
+      'manual_model_blocked',
+      0,
+      'blocked',
+      `Manual model "${route.modelId}" blocked (${route.errorCode ?? 'unavailable'}): ${route.reason}`
+    );
+    syncClients();
+    const status =
+      route.errorCode === 'model_not_found' || route.errorCode === 'not_installed'
+        ? 409
+        : route.errorCode === 'connection_failed'
+          ? 503
+          : 400;
+    res.status(status).json({
+      error: route.reason,
+      errorCode: route.errorCode ?? 'model_not_found',
+      retryable: Boolean(blockedMsg.retryable),
+      routing: route,
+      message: blockedMsg,
+      state: enrichStateWithSecurity(),
+    });
+    return;
+  }
+
   const consentPayload = {
     operation: 'chat' as const,
     prompt: trimmed,
@@ -1300,13 +1373,24 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
     imageBase64: typeof imageBase64 === 'string' && imageBase64 ? imageBase64 : undefined,
     imageMimeType: typeof imageMimeType === 'string' && imageMimeType ? imageMimeType : undefined,
   };
-  const consentDecision = consentManager.evaluateCloudRequest({
-    routingConfig: state.routingConfig,
-    models: state.models,
-    payload: consentPayload,
-    consentToken: typeof consentToken === 'string' ? consentToken : undefined,
-    consentDenied: Boolean(consentDenied),
-  });
+  const consentDecision =
+    isManualMode && route.provider === 'ollama'
+      ? {
+          allowed: true as const,
+          mode: 'local' as const,
+          sensitiveCategories: route.sensitiveDetected,
+          statusCode: 200,
+          code: 'LOCAL_OK',
+          reason: route.reason,
+          challenge: undefined,
+        }
+      : consentManager.evaluateCloudRequest({
+          routingConfig: state.routingConfig,
+          models: state.models,
+          payload: consentPayload,
+          consentToken: typeof consentToken === 'string' ? consentToken : undefined,
+          consentDenied: Boolean(consentDenied),
+        });
 
   if (!consentDecision.allowed) {
     const noticeMsg: ChatMessage = {
@@ -1487,26 +1571,62 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
     .filter(Boolean)
     .join('\n\n');
 
+  const chatAbortController = new AbortController();
+  let responseFinished = false;
+  res.on('finish', () => {
+    responseFinished = true;
+  });
+  req.on('close', () => {
+    if (!responseFinished && !chatAbortController.signal.aborted) {
+      chatAbortController.abort('Client cancelled chat request.');
+    }
+  });
+
+  const targetProvider: 'ollama' | 'cloud' =
+    isManualMode && (route.provider === 'ollama' || route.provider === 'cloud')
+      ? route.provider
+      : consentDecision.mode === 'local'
+        ? 'ollama'
+        : 'cloud';
+
   const aiResult = await generateJarvisReply({
     state: store.getState(),
     prompt: trimmed,
     agent,
-    useProvider: consentDecision.mode === 'local' ? 'ollama' : 'cloud',
+    useProvider: targetProvider,
     modelId: route.modelId,
     imageBase64,
     imageMimeType,
     extraContext,
     allowCloudFallback: false,
+    signal: chatAbortController.signal,
+    keepAlive: state.routingConfig.ollamaKeepAlive,
+    contextWindow: state.routingConfig.defaultContextWindow,
   });
 
+  const checkedAt = new Date().toISOString();
+
   if (!aiResult.ok) {
+    store.update((draft) => {
+      const m = draft.models.find((item) => item.id === route.modelId);
+      if (m) {
+        m.lastCheckedAt = checkedAt;
+        m.lastLatencyMs = aiResult.latencyMs;
+        m.lastError = aiResult.error;
+      }
+      if (aiResult.errorCode === 'connection_failed') {
+        draft.routingConfig.lastOllamaStatus = 'offline';
+        draft.routingConfig.lastOllamaError = aiResult.error;
+      }
+    });
+
     // If real web research succeeded, return the honest citation-backed report even when no LLM backend is running
-    if (fallbackResearchSummary) {
+    if (fallbackResearchSummary && aiResult.errorCode !== 'aborted') {
       const groundedMsg: ChatMessage = {
         id: `msg-${crypto.randomUUID().slice(0, 8)}`,
         role: 'assistant',
         text: fallbackResearchSummary,
-        timestamp: new Date().toISOString(),
+        timestamp: checkedAt,
         agentId: 'agent-research',
         agentName: 'J.O.C.A.S.T.A.',
         source,
@@ -1521,23 +1641,49 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
       res.json({ message: groundedMsg, state: enrichStateWithSecurity() });
       return;
     }
+
+    if (chatAbortController.signal.aborted && responseFinished) {
+      return;
+    }
+
     const errMsg: ChatMessage = {
       id: `msg-${crypto.randomUUID().slice(0, 8)}`,
       role: 'assistant',
       text: aiResult.error,
-      timestamp: new Date().toISOString(),
+      timestamp: checkedAt,
       agentId: agent.id,
       agentName: agent.name,
       source,
-      routing: route,
+      routing: { ...route, errorCode: aiResult.errorCode },
+      errorCode: aiResult.errorCode,
+      retryable: aiResult.retryable,
       toolActions,
     };
     store.update((draft) => {
       draft.messages.push(errMsg);
-      draft.jarvisState = 'ERROR';
+      draft.jarvisState = aiResult.errorCode === 'aborted' ? 'IDLE' : 'ERROR';
     });
     syncClients();
-    res.status(502).json({ error: aiResult.error, message: errMsg, state: enrichStateWithSecurity() });
+    if (!res.headersSent) {
+      const httpStatus =
+        aiResult.errorCode === 'timeout'
+          ? 504
+          : aiResult.errorCode === 'aborted'
+            ? 499
+            : aiResult.errorCode === 'model_not_found' || aiResult.errorCode === 'not_installed'
+              ? 409
+              : aiResult.errorCode === 'invalid_config'
+                ? 400
+                : 502;
+      res.status(httpStatus).json({
+        error: aiResult.error,
+        errorCode: aiResult.errorCode,
+        retryable: aiResult.retryable,
+        routing: { ...route, errorCode: aiResult.errorCode },
+        message: errMsg,
+        state: enrichStateWithSecurity(),
+      });
+    }
     return;
   }
 
@@ -1554,7 +1700,7 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
     id: `msg-${crypto.randomUUID().slice(0, 8)}`,
     role: 'assistant',
     text: aiResult.text,
-    timestamp: new Date().toISOString(),
+    timestamp: checkedAt,
     agentId: agent.id,
     agentName: agent.name,
     source,
@@ -1569,6 +1715,17 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
   };
 
   store.update((draft) => {
+    const m = draft.models.find((item) => item.id === route.modelId);
+    if (m) {
+      m.lastCheckedAt = checkedAt;
+      m.lastLatencyMs = aiResult.latencyMs;
+      m.lastError = null;
+      if (aiResult.executedBy.startsWith('ollama:')) {
+        m.availabilityStatus = 'available';
+        draft.routingConfig.lastOllamaStatus = 'running';
+        draft.routingConfig.lastOllamaError = null;
+      }
+    }
     draft.messages.push(replyMsg);
     draft.jarvisState = 'IDLE';
   });
@@ -1577,10 +1734,10 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
     risk.action,
     risk.level,
     'allowed',
-    `Executed via ${aiResult.executedBy} (${route.complexity})`
+    `Executed via ${aiResult.executedBy} (${route.complexity}, ${aiResult.latencyMs} ms)`
   );
   syncClients();
-  res.json({ message: replyMsg, state: enrichStateWithSecurity() });
+  res.json({ message: replyMsg, latencyMs: aiResult.latencyMs, state: enrichStateWithSecurity() });
 });
 
 // --- Approvals (Cryptographically Bound Real Execution Engine) ---
@@ -1741,58 +1898,135 @@ app.put('/api/models/config', (req: AuthenticatedRequest, res) => {
 
 app.post('/api/models/ollama/probe', async (req, res) => {
   const url = String(req.body?.url || store.getState().routingConfig.ollamaUrl);
-  const result = await probeOllamaServer(url);
-  if (result.reachable) {
-    store.update((draft) => {
-      draft.routingConfig.ollamaUrl = result.endpoint;
-      for (const name of result.models) {
-        const existing = draft.models.find((m) => m.id === name);
-        if (existing) existing.installed = true;
-      }
-    });
-    syncClients();
-  }
-  res.json(result);
+  const result = await probeOllamaServer(url, { includeRunning: true, timeoutMs: 3500 });
+  store.update((draft) => {
+    syncOllamaModelsIntoState(draft, result);
+  });
+  syncClients();
+  res.json({ ...result, state: enrichStateWithSecurity() });
 });
 
-app.post('/api/models/:id/toggle-load', (req, res) => {
-  const { id } = req.params;
-  let updated = false;
-  store.update((draft) => {
-    const model = draft.models.find((m) => m.id === id);
-    if (!model) return;
-    if (!model.loaded && model.provider === 'ollama') {
-      // Unload others if VRAM exceeds 12GB budget
-      const activeVram = draft.models
-        .filter((m) => m.provider === 'ollama' && m.loaded)
-        .reduce((s, m) => s + m.vramRequiredGb, 0);
-      if (activeVram + model.vramRequiredGb > draft.routingConfig.hardwareProfile.vramGb) {
-        draft.models.forEach((m) => {
-          if (m.provider === 'ollama' && m.id !== id) m.loaded = false;
-        });
+app.post('/api/models/ollama/unload', async (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const modelId = String(req.body?.modelId || '').trim();
+  if (!modelId) {
+    res.status(400).json({ error: 'modelId is required.' });
+    return;
+  }
+  const unloadRes = await unloadOllamaModel(store.getState().routingConfig.ollamaUrl, modelId);
+  if (unloadRes.ok) {
+    store.update((draft) => {
+      const m = draft.models.find((item) => item.id === modelId);
+      if (m) {
+        m.loaded = false;
+        m.runtimeLoaded = false;
+        m.runtimeVramGb = null;
+        m.runtimeExpiresAt = null;
       }
-      draft.routingConfig.activeLocalModelId = model.id;
-    }
-    model.loaded = !model.loaded;
-    updated = true;
+    });
+    store.addAudit('AI Control', 'ollama_unload', 1, 'allowed', `Sent keep_alive: 0 to unload ${modelId}.`);
+    syncClients();
+  }
+  res.status(unloadRes.ok ? 200 : 502).json({ ...unloadRes, state: enrichStateWithSecurity() });
+});
+
+app.post('/api/models/diagnostics', async (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const modelId = typeof req.body?.modelId === 'string' ? req.body.modelId.trim() : undefined;
+  const provider =
+    req.body?.provider === 'ollama' || req.body?.provider === 'cloud'
+      ? (req.body.provider as 'ollama' | 'cloud')
+      : undefined;
+  const report = await runModelDiagnostics({
+    state: store.getState(),
+    modelId: modelId || undefined,
+    provider,
   });
-  if (!updated) {
+  store.update((draft) => {
+    const target = draft.models.find((m) => m.id === report.modelId);
+    if (target) {
+      target.lastCheckedAt = report.checkedAt;
+      if (report.modelResponded) {
+        const infStep = report.steps.find((s) => s.id === 'inference');
+        target.lastLatencyMs = infStep?.latencyMs ?? report.totalLatencyMs;
+        target.lastError = null;
+        target.availabilityStatus = 'available';
+      } else {
+        target.lastError = report.error ?? 'Diagnostics check failed.';
+      }
+    }
+    if (report.provider === 'ollama') {
+      draft.routingConfig.lastOllamaStatus = report.apiConnected ? 'running' : 'offline';
+      draft.routingConfig.lastOllamaError = report.apiConnected ? null : report.error ?? null;
+      draft.routingConfig.lastOllamaProbeAt = report.checkedAt;
+    }
+  });
+  syncClients();
+  res.json({ report, state: enrichStateWithSecurity() });
+});
+
+app.post('/api/models/:id/toggle-load', async (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const { id } = req.params;
+  const current = store.getState();
+  const model = current.models.find((m) => m.id === id);
+  if (!model) {
     res.status(404).json({ error: 'Model not found.' });
     return;
   }
+  if (model.provider === 'ollama' && (model.runtimeLoaded || model.loaded)) {
+    const unloadRes = await unloadOllamaModel(current.routingConfig.ollamaUrl, model.id);
+    if (!unloadRes.ok) {
+      res.status(502).json({
+        error: unloadRes.error ?? `Failed to unload "${model.id}" from Ollama.`,
+        errorCode: unloadRes.errorCode ?? 'connection_failed',
+      });
+      return;
+    }
+    store.update((draft) => {
+      const target = draft.models.find((m) => m.id === id);
+      if (target) {
+        target.loaded = false;
+        target.runtimeLoaded = false;
+        target.runtimeVramGb = null;
+        target.runtimeExpiresAt = null;
+      }
+    });
+    syncClients();
+    res.json(enrichStateWithSecurity());
+    return;
+  }
+  store.update((draft) => {
+    const target = draft.models.find((m) => m.id === id);
+    if (!target) return;
+    if (target.provider === 'ollama') {
+      draft.routingConfig.activeLocalModelId = target.id;
+      if (draft.routingConfig.selectionMode === 'manual') {
+        draft.routingConfig.manualModelId = target.id;
+        draft.routingConfig.manualProvider = 'ollama';
+      }
+    } else {
+      draft.routingConfig.activeCloudModelId = target.id;
+      if (draft.routingConfig.selectionMode === 'manual') {
+        draft.routingConfig.manualModelId = target.id;
+        draft.routingConfig.manualProvider = 'cloud';
+      }
+    }
+  });
   syncClients();
-  res.json(store.getState());
+  res.json(enrichStateWithSecurity());
 });
 
-app.post('/api/models/:id/install', (req, res) => {
+app.post('/api/models/:id/install', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
   const { id } = req.params;
-  store.update((draft) => {
-    const model = draft.models.find((m) => m.id === id);
-    if (model) model.installed = true;
+  const safeId = id.replace(/[^a-zA-Z0-9._:/-]/g, '');
+  res.status(409).json({
+    ok: false,
+    errorCode: 'not_installed',
+    pullCommand: `ollama pull ${safeId}`,
+    error: `Jarvis does not mark unpulled models as installed. Run \`ollama pull ${safeId}\` in a terminal, then click Refresh Ollama.`,
   });
-  store.addAudit('AI Control', 'mark_model_installed', 1, 'allowed', `Marked ${id} ready in catalog (run \`ollama pull ${id}\` locally on Windows).`);
-  syncClients();
-  res.json(store.getState());
 });
 
 // --- Vision ---
@@ -3966,6 +4200,16 @@ app.get('/api/printers/:id/camera', (req, res) => {
   upstream.end();
 });
 
+app.use(
+  '/api/print-studio',
+  createPrintStudioRouter({
+    manager: printStudioManager,
+    store,
+    executionControl,
+    isExternalAuthorized: () => isExternalIntegrationsAuthorized(),
+  })
+);
+
 // --- Integrations / MCP ---
 app.post('/api/integrations/:id/check', (req: AuthenticatedRequest, res) => {
   if (!requireExternalIntegrationsAuth(req, res)) return;
@@ -4229,6 +4473,7 @@ async function start(): Promise<void> {
     extractionQueue.shutdown();
     researchAgent.shutdown();
     mcpManager.shutdown();
+    printStudioManager.dispose();
     printerManager.shutdown();
     memoryDb.close();
 

@@ -1,8 +1,28 @@
 import React, { useRef, useState } from 'react';
-import { Eye, HardDrive, RefreshCw, UploadCloud } from 'lucide-react';
+import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  Cloud,
+  Cpu,
+  Eye,
+  HardDrive,
+  Loader2,
+  RefreshCw,
+  Terminal,
+  UploadCloud,
+  XCircle,
+} from 'lucide-react';
 import type { ClientConfigSnapshot } from '../shared/configTypes';
-import type { OpenJarvisState } from '../shared/types';
+import { estimateModelMemoryRequirement } from '../shared/core';
+import type {
+  ModelDiagnosticsReport,
+  ModelInfo,
+  OllamaProbeResult,
+  OpenJarvisState,
+} from '../shared/types';
 import { apiFetch } from '../utils/apiClient';
+import { GlassSurface, SectionHeader } from './ui/GlassPrimitives';
 
 interface AiControlViewProps {
   state: OpenJarvisState;
@@ -10,14 +30,34 @@ interface AiControlViewProps {
   onRefresh: () => Promise<void>;
 }
 
+function compatibilityBadge(status?: ModelInfo['compatibility']): {
+  label: string;
+  className: string;
+} {
+  switch (status) {
+    case 'recommended':
+      return { label: 'Recommended', className: 'text-emerald-300' };
+    case 'compatible':
+      return { label: 'Compatible', className: 'text-sky-300' };
+    case 'tight':
+      return { label: 'Tight Fit', className: 'text-amber-300' };
+    case 'incompatible':
+      return { label: 'Incompatible', className: 'text-rose-400' };
+    default:
+      return { label: 'Unknown', className: 'text-slate-400' };
+  }
+}
+
 export function AiControlView({ state, configSnapshot, onRefresh }: AiControlViewProps) {
   const [ollamaUrl, setOllamaUrl] = useState(state.routingConfig.ollamaUrl);
-  const [probeStatus, setProbeStatus] = useState<{
-    reachable: boolean;
-    message: string;
-    models: string[];
-  } | null>(null);
+  const [probeResult, setProbeResult] = useState<OllamaProbeResult | null>(null);
   const [probing, setProbing] = useState(false);
+  const [savingConfig, setSavingConfig] = useState(false);
+  const [configError, setConfigError] = useState<string | null>(null);
+  const [unloadingId, setUnloadingId] = useState<string | null>(null);
+
+  const [diagnostics, setDiagnostics] = useState<ModelDiagnosticsReport | null>(null);
+  const [runningDiagnostics, setRunningDiagnostics] = useState(false);
 
   const [visionPrompt, setVisionPrompt] = useState(
     'Identifica os elementos principais, texto visível (OCR) e recomendações práticas.'
@@ -27,50 +67,135 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
   const [analyzing, setAnalyzing] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
+  const selectionMode: 'auto' | 'manual' =
+    state.routingConfig.selectionMode === 'manual' ? 'manual' : 'auto';
+  const hw = state.routingConfig.hardwareProfile;
+  const hwReport = configSnapshot?.hardware;
+  const vramMeasured = Boolean(hwReport?.gpu.vramMeasured);
+  const localModels = state.models.filter((m) => m.provider === 'ollama');
+  const installedLocalModels = localModels.filter((m) => m.installed);
+  const missingCatalogModels = localModels.filter((m) => !m.installed);
+  const cloudModels = state.models.filter((m) => m.provider === 'cloud');
+
+  const selectedModelId =
+    selectionMode === 'manual'
+      ? state.routingConfig.manualModelId || ''
+      : state.routingConfig.activeLocalModelId ||
+        (state.routingConfig.cloudEnabled ? state.routingConfig.activeCloudModelId : '');
+  const selectedModel = state.models.find((m) => m.id === selectedModelId) ?? null;
+
+  const selectedEstimate = selectedModel
+    ? estimateModelMemoryRequirement(
+        selectedModel,
+        {
+          vramGb: hwReport?.gpu.vramGb ?? hw.vramGb,
+          ramGb: hwReport?.memory.totalGb ?? hw.ramGb,
+          vramMeasured,
+          vramFreeGb: hwReport?.gpu.vramFreeGb ?? null,
+          availableRamGb: hwReport?.memory.availableGb ?? null,
+        },
+        state.routingConfig.defaultContextWindow
+      )
+    : null;
+
   const updateConfig = async (patch: Record<string, unknown>) => {
-    await apiFetch('/api/models/config', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-    });
-    await onRefresh();
+    setSavingConfig(true);
+    setConfigError(null);
+    try {
+      const resp = await apiFetch('/api/models/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const data = (await resp.json()) as { error?: string };
+      if (!resp.ok) {
+        setConfigError(data.error || `Failed to save config (HTTP ${resp.status}).`);
+        return;
+      }
+      await onRefresh();
+    } catch (err) {
+      setConfigError(err instanceof Error ? err.message : 'Failed to update AI settings.');
+    } finally {
+      setSavingConfig(false);
+    }
   };
 
   const probeOllama = async () => {
     setProbing(true);
+    setConfigError(null);
     try {
       const resp = await apiFetch('/api/models/ollama/probe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: ollamaUrl }),
       });
-      const data = (await resp.json()) as {
-        reachable: boolean;
-        endpoint: string;
-        models: string[];
-        error?: string;
-      };
-      setProbeStatus({
-        reachable: data.reachable,
-        message: data.reachable
-          ? `Connected to Ollama at ${data.endpoint} (${data.models.length} model(s) discovered).`
-          : data.error || 'Ollama not detected.',
-        models: data.models ?? [],
-      });
+      const data = (await resp.json()) as OllamaProbeResult;
+      setProbeResult(data);
       await onRefresh();
+    } catch (err) {
+      setConfigError(err instanceof Error ? err.message : 'Ollama probe failed.');
     } finally {
       setProbing(false);
     }
   };
 
-  const toggleLoad = async (id: string) => {
-    await apiFetch(`/api/models/${encodeURIComponent(id)}/toggle-load`, { method: 'POST' });
-    await onRefresh();
+  const handleSelectManualModel = async (model: ModelInfo) => {
+    await updateConfig({
+      selectionMode: 'manual',
+      manualModelId: model.id,
+      manualProvider: model.provider,
+      ...(model.provider === 'ollama'
+        ? { activeLocalModelId: model.id }
+        : { activeCloudModelId: model.id }),
+    });
   };
 
-  const markInstalled = async (id: string) => {
-    await apiFetch(`/api/models/${encodeURIComponent(id)}/install`, { method: 'POST' });
-    await onRefresh();
+  const handleUnload = async (modelId: string) => {
+    setUnloadingId(modelId);
+    setConfigError(null);
+    try {
+      const resp = await apiFetch('/api/models/ollama/unload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ modelId }),
+      });
+      const data = (await resp.json()) as { ok?: boolean; error?: string };
+      if (!resp.ok || data.ok === false) {
+        setConfigError(data.error || `Could not unload ${modelId} from Ollama.`);
+      }
+      await onRefresh();
+    } catch (err) {
+      setConfigError(err instanceof Error ? err.message : 'Unload request failed.');
+    } finally {
+      setUnloadingId(null);
+    }
+  };
+
+  const runDiagnostics = async (modelOverride?: { id: string; provider: 'ollama' | 'cloud' }) => {
+    setRunningDiagnostics(true);
+    setConfigError(null);
+    try {
+      const resp = await apiFetch('/api/models/diagnostics', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(
+          modelOverride
+            ? { modelId: modelOverride.id, provider: modelOverride.provider }
+            : {}
+        ),
+      });
+      const data = (await resp.json()) as { report?: ModelDiagnosticsReport; error?: string };
+      if (!resp.ok || !data.report) {
+        setConfigError(data.error || 'Diagnostics failed.');
+        return;
+      }
+      setDiagnostics(data.report);
+      await onRefresh();
+    } catch (err) {
+      setConfigError(err instanceof Error ? err.message : 'Diagnostics request failed.');
+    } finally {
+      setRunningDiagnostics(false);
+    }
   };
 
   const handleVisionUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -107,227 +232,512 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
     e.target.value = '';
   };
 
-  const hw = state.routingConfig.hardwareProfile;
-  const hwReport = configSnapshot?.hardware;
-  const swReport = configSnapshot?.software;
-  const allocatedVram = state.models
-    .filter((m) => m.provider === 'ollama' && m.loaded)
-    .reduce((sum, m) => sum + m.vramRequiredGb, 0);
-  const hasVramBudget = hw.vramGb > 0;
-  const vramBarPct = hasVramBudget ? Math.min(100, (allocatedVram / hw.vramGb) * 100) : 0;
+  const ollamaOnline = probeResult
+    ? probeResult.reachable
+    : state.routingConfig.lastOllamaStatus === 'running';
 
   return (
-    <div className="space-y-6">
-      <div className="border-b border-slate-800/80 pb-4">
-        <h1 className="font-display text-2xl font-semibold tracking-tight text-slate-100">
-          AI Control Center
-        </h1>
-        <p className="mt-1 text-sm text-slate-400">
-          Hardware-aware orchestration for {hw.os} · {hw.gpu} ({hasVramBudget ? `${hw.vramGb} GB VRAM` : 'System RAM / CPU'}) · {hw.ramGb} GB RAM · {hw.cpu}
-        </p>
-        {hwReport && (
-          <p className="mt-1 text-xs text-sky-300/90">
-            Recommendation ({hwReport.aiRecommendation.tier} tier ·{' '}
-            {hwReport.aiRecommendation.preferredBackend.toUpperCase()}):{' '}
-            {hwReport.aiRecommendation.summary}
+    <div className="space-y-5">
+      {/* Header */}
+      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-sky-200/10 pb-4">
+        <div>
+          <h1 className="font-display text-2xl font-semibold tracking-tight text-slate-100">
+            AI Models &amp; Control
+          </h1>
+          <p className="mt-1 text-xs text-slate-400">
+            {hw.os} · {hw.gpu} ({hw.vramGb > 0 ? `${hw.vramGb} GB VRAM${vramMeasured ? ' measured' : ' unverified free'}` : 'CPU / System RAM'}) · {hw.ramGb} GB RAM · {hw.cpu}
           </p>
-        )}
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void probeOllama()}
+            disabled={probing}
+            className="flex items-center gap-1.5 rounded-xl border border-sky-200/15 bg-slate-900/55 px-3.5 py-2 text-xs font-medium text-slate-100 hover:border-sky-300/40 disabled:opacity-50 whitespace-nowrap"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${probing ? 'animate-spin' : ''}`} />
+            Refresh Ollama
+          </button>
+          <button
+            type="button"
+            onClick={() => void runDiagnostics()}
+            disabled={runningDiagnostics}
+            className="flex items-center gap-1.5 rounded-xl bg-sky-400 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-300 disabled:opacity-50 whitespace-nowrap"
+          >
+            {runningDiagnostics ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Activity className="h-3.5 w-3.5" />
+            )}
+            Run Diagnostics
+          </button>
+        </div>
       </div>
 
-      {/* Ollama Probe + Routing Policies */}
-      <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
-        <section className="rounded-xl border border-slate-800/80 bg-[#0B111C] p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <h2 className="font-display text-base font-semibold text-slate-100">
-              Ollama Local Inference Engine
-            </h2>
-            <HardDrive className="h-4 w-4 text-cyan-400" />
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <input
-              type="text"
-              value={ollamaUrl}
-              onChange={(e) => setOllamaUrl(e.target.value)}
-              aria-label="Ollama endpoint URL"
-              className="flex-1 min-w-[200px] rounded-lg border border-slate-700 bg-[#06090F] px-3 py-2 font-mono text-xs text-slate-100"
-            />
+      {configError && (
+        <div
+          role="alert"
+          className="rounded-xl border border-rose-400/35 bg-rose-950/30 px-4 py-2.5 text-xs text-rose-200"
+        >
+          {configError}
+        </div>
+      )}
+
+      {/* Mode Selection + Selected Model Summary */}
+      <div className="grid grid-cols-1 gap-5 xl:grid-cols-[1.2fr_1fr]">
+        <GlassSurface className="p-5 space-y-4">
+          <SectionHeader title="Selection Mode" meta="Persisted" />
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <button
               type="button"
-              onClick={() => void probeOllama()}
-              disabled={probing}
-              className="flex items-center gap-1.5 rounded-lg bg-cyan-500 px-3.5 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400 whitespace-nowrap"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${probing ? 'animate-spin' : ''}`} />
-              Probe Local Ollama
-            </button>
-          </div>
-          {(probeStatus || swReport) && (
-            <div
-              className={`rounded-lg border px-3.5 py-2.5 text-xs ${
-                (probeStatus ? probeStatus.reachable : swReport?.ollama.serviceRunning)
-                  ? 'border-emerald-500/40 bg-emerald-950/20 text-emerald-200'
-                  : 'border-amber-500/40 bg-amber-950/20 text-amber-200'
+              disabled={savingConfig}
+              onClick={() => void updateConfig({ selectionMode: 'auto' })}
+              className={`rounded-2xl border p-4 text-left transition-all ${
+                selectionMode === 'auto'
+                  ? 'border-sky-300/55 bg-sky-400/12 text-slate-100'
+                  : 'border-sky-200/10 bg-slate-950/35 text-slate-300 hover:border-sky-300/30'
               }`}
             >
-              {probeStatus ? probeStatus.message : swReport?.ollama.guidance}
+              <div className="flex items-center justify-between">
+                <span className="text-sm font-semibold">Automatic (Recommended)</span>
+                {selectionMode === 'auto' && <CheckCircle2 className="h-4 w-4 text-sky-300" />}
+              </div>
+              <p className="mt-1.5 text-xs text-slate-400">
+                Picks the best actually installed local model fitting your hardware and task, respecting cloud privacy rules.
+              </p>
+            </button>
+
+            <button
+              type="button"
+              disabled={savingConfig}
+              onClick={() =>
+                void updateConfig({
+                  selectionMode: 'manual',
+                  manualModelId:
+                    state.routingConfig.manualModelId ||
+                    selectedModelId ||
+                    installedLocalModels[0]?.id ||
+                    cloudModels[0]?.id ||
+                    null,
+                  manualProvider:
+                    state.routingConfig.manualProvider ||
+                    selectedModel?.provider ||
+                    (installedLocalModels.length > 0 ? 'ollama' : 'cloud'),
+                })
+              }
+              className={`rounded-2xl border p-4 text-left transition-all ${
+                selectionMode === 'manual'
+                  ? 'border-sky-300/55 bg-sky-400/12 text-slate-100'
+                  : 'border-sky-200/10 bg-slate-950/35 text-slate-300 hover:border-sky-300/30'
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-sm font-semibold">Manual Selection</span>
+                {selectionMode === 'manual' && <CheckCircle2 className="h-4 w-4 text-sky-300" />}
+              </div>
+              <p className="mt-1.5 text-xs text-slate-400">
+                Strictly locks Jarvis to your chosen model. Never silently switches to another model if unavailable.
+              </p>
+            </button>
+          </div>
+
+          {/* Ollama Endpoint */}
+          <div className="space-y-2 border-t border-sky-200/10 pt-4">
+            <label className="text-xs font-medium text-slate-300" htmlFor="ollama-url-input">
+              Local Ollama Endpoint
+            </label>
+            <div className="flex flex-wrap gap-2">
+              <input
+                id="ollama-url-input"
+                type="text"
+                value={ollamaUrl}
+                onChange={(e) => setOllamaUrl(e.target.value)}
+                className="min-w-[200px] flex-1 rounded-xl border border-sky-200/15 bg-[#050c19] px-3 py-2 font-mono text-xs text-slate-100 focus:border-sky-400/50 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => void updateConfig({ ollamaUrl })}
+                disabled={savingConfig || ollamaUrl === state.routingConfig.ollamaUrl}
+                className="rounded-xl border border-sky-200/15 bg-slate-900/60 px-3 py-2 text-xs font-medium text-slate-200 hover:border-sky-300/40 disabled:opacity-45"
+              >
+                Save URL
+              </button>
+            </div>
+            <div
+              className={`rounded-xl border px-3.5 py-2.5 text-xs ${
+                ollamaOnline
+                  ? 'border-emerald-400/30 bg-emerald-950/25 text-emerald-200'
+                  : 'border-amber-400/30 bg-amber-950/25 text-amber-200'
+              }`}
+            >
+              {probeResult
+                ? probeResult.reachable
+                  ? `Connected to ${probeResult.endpoint} · ${probeResult.models.length} installed model(s), ${probeResult.runningModels?.length ?? 0} loaded in memory${probeResult.latencyMs !== undefined ? ` (${probeResult.latencyMs} ms)` : ''}.`
+                  : probeResult.error || 'Ollama is unreachable.'
+                : state.routingConfig.lastOllamaStatus === 'running'
+                  ? `Ollama online (${installedLocalModels.length} installed model(s)).`
+                  : state.routingConfig.lastOllamaStatus === 'offline'
+                    ? state.routingConfig.lastOllamaError || 'Ollama offline. Start `ollama serve` and click Refresh Ollama.'
+                    : 'Ollama not yet probed this session. Click Refresh Ollama to discover installed local models.'}
+            </div>
+          </div>
+        </GlassSurface>
+
+        {/* Model Information Panel */}
+        <GlassSurface className="p-5 space-y-3">
+          <SectionHeader
+            title="Active Model Info"
+            meta={selectionMode === 'manual' ? 'Manual lock' : 'Auto target'}
+          />
+          {selectedModel && selectedEstimate ? (
+            <div className="space-y-3">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-base font-semibold text-slate-100 truncate">
+                    {selectedModel.name}
+                  </div>
+                  <div className="font-mono text-[11px] text-slate-400 truncate">
+                    {selectedModel.id}
+                  </div>
+                </div>
+                <span
+                  className={`shrink-0 font-mono text-[11px] font-semibold ${
+                    compatibilityBadge(selectedEstimate.compatibility).className
+                  }`}
+                >
+                  {compatibilityBadge(selectedEstimate.compatibility).label}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5 text-xs">
+                <div className="rounded-xl border border-sky-200/10 bg-slate-950/35 p-2.5">
+                  <div className="text-[10px] text-slate-400">Provider / Mode</div>
+                  <div className="mt-0.5 font-medium text-slate-100 capitalize">
+                    {selectedModel.provider === 'ollama' ? 'Local (Ollama)' : 'Cloud API'}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-sky-200/10 bg-slate-950/35 p-2.5">
+                  <div className="text-[10px] text-slate-400">Memory Estimate</div>
+                  <div className="mt-0.5 font-mono text-slate-100 tabular-nums">
+                    {selectedModel.provider === 'cloud'
+                      ? 'Remote'
+                      : `~${selectedEstimate.estimatedRamGb} GB RAM`}
+                    {selectedModel.provider === 'ollama' && !selectedEstimate.vramVerified && (
+                      <span className="ml-1 text-[10px] text-amber-300">(est.)</span>
+                    )}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-sky-200/10 bg-slate-950/35 p-2.5">
+                  <div className="text-[10px] text-slate-400">Context Window</div>
+                  <div className="mt-0.5 font-mono text-slate-100 tabular-nums">
+                    {(state.routingConfig.defaultContextWindow ?? selectedModel.contextLength).toLocaleString()} tok
+                    <span className="text-[10px] text-slate-400"> / {Math.round(selectedModel.contextLength / 1024)}k max</span>
+                  </div>
+                </div>
+                <div className="rounded-xl border border-sky-200/10 bg-slate-950/35 p-2.5">
+                  <div className="text-[10px] text-slate-400">Status / Latency</div>
+                  <div className="mt-0.5 font-mono text-slate-100 tabular-nums">
+                    {selectedModel.installed ? (selectedModel.runtimeLoaded ? 'Loaded' : 'Installed') : 'Missing'}
+                    {typeof selectedModel.lastLatencyMs === 'number'
+                      ? ` · ${selectedModel.lastLatencyMs} ms`
+                      : ''}
+                  </div>
+                </div>
+              </div>
+
+              <p className="text-[11px] leading-relaxed text-slate-300">
+                {selectedEstimate.reason}
+              </p>
+
+              {selectedModel.lastError && (
+                <div className="flex items-start gap-2 rounded-xl border border-rose-400/30 bg-rose-950/25 px-3 py-2 text-[11px] text-rose-200">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>{selectedModel.lastError}</span>
+                </div>
+              )}
+
+              {selectedModel.provider === 'ollama' && selectedModel.runtimeLoaded && (
+                <button
+                  type="button"
+                  onClick={() => void handleUnload(selectedModel.id)}
+                  disabled={unloadingId !== null}
+                  className="rounded-xl border border-sky-200/15 bg-slate-900/60 px-3 py-1.5 text-xs text-slate-200 hover:border-sky-300/40"
+                >
+                  {unloadingId === selectedModel.id ? 'Unloading…' : 'Unload from Ollama memory'}
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="rounded-xl border border-amber-400/25 bg-amber-950/20 p-4 text-xs text-amber-200">
+              No active model is currently installed or selected. Start Ollama and click Refresh Ollama, or enable the optional Cloud adapter below.
+            </div>
+          )}
+        </GlassSurface>
+      </div>
+
+      {/* Diagnostics Result */}
+      {diagnostics && (
+        <GlassSurface className="p-5 space-y-3">
+          <SectionHeader
+            title={`Diagnostics · ${diagnostics.modelName}`}
+            meta={diagnostics.ok ? `OK (${diagnostics.totalLatencyMs} ms)` : `Failed (${diagnostics.errorCode ?? 'error'})`}
+          />
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+            {diagnostics.steps.map((step) => (
+              <div
+                key={step.id}
+                className={`rounded-xl border p-3 text-xs ${
+                  step.status === 'pass'
+                    ? 'border-emerald-400/30 bg-emerald-950/20'
+                    : step.status === 'fail'
+                      ? 'border-rose-400/35 bg-rose-950/25'
+                      : 'border-sky-200/10 bg-slate-950/35'
+                }`}
+              >
+                <div className="flex items-center gap-1.5 font-semibold text-slate-100">
+                  {step.status === 'pass' ? (
+                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-300 shrink-0" />
+                  ) : step.status === 'fail' ? (
+                    <XCircle className="h-3.5 w-3.5 text-rose-300 shrink-0" />
+                  ) : (
+                    <AlertTriangle className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                  )}
+                  <span className="truncate">{step.label}</span>
+                </div>
+                <p className="mt-1 text-[11px] text-slate-300 leading-snug">{step.detail}</p>
+              </div>
+            ))}
+          </div>
+          {!diagnostics.ok && diagnostics.apiConnected && !diagnostics.modelResponded && (
+            <p className="text-[11px] text-amber-200">
+              Note: API connectivity succeeded, but the target model did not complete inference.
+            </p>
+          )}
+        </GlassSurface>
+      )}
+
+      {/* Separated Local (Ollama) & Cloud Model Lists */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+        {/* Local Ollama */}
+        <GlassSurface className="p-5 space-y-3">
+          <div className="flex items-center justify-between">
+            <SectionHeader title="Local Models (Ollama)" meta={`${installedLocalModels.length} installed`} />
+            <Cpu className="h-4 w-4 text-sky-300" />
+          </div>
+
+          {installedLocalModels.length === 0 ? (
+            <div className="rounded-xl border border-sky-200/10 bg-slate-950/35 p-4 text-xs text-slate-400">
+              No installed Ollama models detected yet. Start Ollama (`ollama serve`), pull a model such as <span className="font-mono text-sky-200">ollama pull qwen2.5:3b</span>, then click <strong>Refresh Ollama</strong>.
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {installedLocalModels.map((m) => {
+                const isSelected = selectionMode === 'manual' && state.routingConfig.manualModelId === m.id;
+                const badge = compatibilityBadge(m.compatibility);
+                return (
+                  <div
+                    key={m.id}
+                    className={`rounded-xl border p-3 transition-colors ${
+                      isSelected
+                        ? 'border-sky-300/55 bg-sky-400/12'
+                        : 'border-sky-200/10 bg-slate-950/35 hover:border-sky-300/30'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-medium text-slate-100">{m.name}</span>
+                          {m.runtimeLoaded && (
+                            <span className="font-mono text-[10px] text-emerald-300">
+                              loaded{m.runtimeVramGb ? ` (${m.runtimeVramGb} GB VRAM)` : ''}
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-0.5 font-mono text-[11px] text-slate-400 truncate">
+                          {m.id} · {m.quantization}{m.sizeGb > 0 ? ` · ${m.sizeGb} GB` : ''}
+                        </div>
+                        <div className={`mt-1 text-[11px] ${badge.className}`}>
+                          {badge.label}{m.compatibilityReason ? ` — ${m.compatibilityReason}` : ''}
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 flex-col items-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleSelectManualModel(m)}
+                          disabled={savingConfig}
+                          className={`rounded-lg px-3 py-1 text-xs font-medium whitespace-nowrap ${
+                            isSelected
+                              ? 'bg-sky-400 text-slate-950 font-semibold'
+                              : 'border border-sky-200/20 bg-slate-900/70 text-slate-200 hover:border-sky-300/50'
+                          }`}
+                        >
+                          {isSelected ? 'Selected' : 'Use'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void runDiagnostics({ id: m.id, provider: 'ollama' })}
+                          disabled={runningDiagnostics}
+                          className="text-[10px] text-slate-400 hover:text-sky-200 underline"
+                        >
+                          Test
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           )}
 
-          <div className="border-t border-slate-800/70 pt-3">
-            <div className="flex items-center justify-between text-xs text-slate-400">
-              <span>VRAM Budget ({hw.gpu})</span>
-              <span className="font-mono text-slate-200 tabular-nums">
-                {hasVramBudget ? `${allocatedVram.toFixed(1)} / ${hw.vramGb} GB` : `CPU / ${hw.ramGb} GB RAM`}
-              </span>
-            </div>
-            <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-800">
-              <div
-                className={`h-full transition-all ${
-                  hasVramBudget && allocatedVram > hw.vramGb ? 'bg-rose-500' : 'bg-cyan-400'
-                }`}
-                style={{ width: `${vramBarPct}%` }}
-              />
-            </div>
-          </div>
-        </section>
+          {missingCatalogModels.length > 0 && (
+            <details className="border-t border-sky-200/10 pt-3">
+              <summary className="cursor-pointer text-xs font-medium text-slate-400 hover:text-slate-200">
+                Reference catalog models not installed ({missingCatalogModels.length})
+              </summary>
+              <div className="mt-2.5 space-y-2">
+                {missingCatalogModels.map((m) => (
+                  <div
+                    key={m.id}
+                    className="flex items-center justify-between gap-2 rounded-xl border border-sky-200/8 bg-slate-950/25 px-3 py-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-medium text-slate-300 truncate">{m.name}</div>
+                      <div className="flex items-center gap-1 font-mono text-[10px] text-slate-500">
+                        <Terminal className="h-3 w-3 shrink-0" />
+                        <span className="truncate">ollama pull {m.id}</span>
+                      </div>
+                    </div>
+                    <span className="shrink-0 font-mono text-[10px] text-slate-500">
+                      ~{m.ramRequiredGb} GB RAM
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </details>
+          )}
+        </GlassSurface>
 
-        <section className="rounded-xl border border-slate-800/80 bg-[#0B111C] p-5 space-y-3">
-          <h2 className="font-display text-base font-semibold text-slate-100">
-            Model Router Policies
-          </h2>
-          {[
-            {
-              key: 'preferLocal',
-              label: '1. Prefer local Ollama models whenever available',
-              checked: state.routingConfig.preferLocal,
-            },
-            {
-              key: 'hardwareAwareRouting',
-              label: '2. Fit local models strictly to detected GPU VRAM & system RAM',
-              checked: state.routingConfig.hardwareAwareRouting,
-            },
-            {
-              key: 'cloudEnabled',
-              label: '3. Allow optional cloud fallback provider when configured',
-              checked: state.routingConfig.cloudEnabled,
-            },
-            {
-              key: 'requireSensitiveConsent',
-              label: '4. Pause and request consent before sending sensitive data to cloud',
-              checked: state.routingConfig.requireSensitiveConsent,
-            },
-            {
-              key: 'explainSelection',
-              label: '5. Show routing explanation on every assistant response',
-              checked: state.routingConfig.explainSelection,
-            },
-          ].map((policy) => (
-            <label
-              key={policy.key}
-              className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-slate-800/70 bg-[#06090F] px-3.5 py-2.5 text-xs text-slate-200"
-            >
-              <span>{policy.label}</span>
-              <input
-                type="checkbox"
-                checked={policy.checked}
-                onChange={(e) => void updateConfig({ [policy.key]: e.target.checked })}
-                className="h-4 w-4 accent-cyan-400"
-              />
-            </label>
-          ))}
-        </section>
+        {/* Cloud Providers + Policies */}
+        <div className="space-y-5">
+          <GlassSurface className="p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <SectionHeader title="Cloud Models (Optional)" meta={state.routingConfig.cloudEnabled ? 'Enabled' : 'Disabled'} />
+              <Cloud className="h-4 w-4 text-sky-300" />
+            </div>
+
+            {cloudModels.map((m) => {
+              const isSelected = selectionMode === 'manual' && state.routingConfig.manualModelId === m.id;
+              return (
+                <div
+                  key={m.id}
+                  className={`rounded-xl border p-3 transition-colors ${
+                    isSelected
+                      ? 'border-sky-300/55 bg-sky-400/12'
+                      : 'border-sky-200/10 bg-slate-950/35 hover:border-sky-300/30'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-sm font-medium text-slate-100">{m.name}</div>
+                      <div className="mt-0.5 font-mono text-[11px] text-slate-400">
+                        {m.id} · {Math.round(m.contextLength / 1024)}k ctx
+                      </div>
+                      {!state.routingConfig.cloudEnabled && (
+                        <div className="mt-1 text-[11px] text-amber-300">
+                          Enable Cloud Fallback below to use this model.
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex shrink-0 flex-col items-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void handleSelectManualModel(m)}
+                        disabled={savingConfig || !state.routingConfig.cloudEnabled}
+                        className={`rounded-lg px-3 py-1 text-xs font-medium whitespace-nowrap disabled:opacity-45 ${
+                          isSelected
+                            ? 'bg-sky-400 text-slate-950 font-semibold'
+                            : 'border border-sky-200/20 bg-slate-900/70 text-slate-200 hover:border-sky-300/50'
+                        }`}
+                      >
+                        {isSelected ? 'Selected' : 'Use'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void runDiagnostics({ id: m.id, provider: 'cloud' })}
+                        disabled={runningDiagnostics || !state.routingConfig.cloudEnabled}
+                        className="text-[10px] text-slate-400 hover:text-sky-200 underline disabled:opacity-45"
+                      >
+                        Test
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </GlassSurface>
+
+          <GlassSurface className="p-5 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <SectionHeader title="Routing &amp; Privacy Policies" meta="Safe defaults" />
+              <HardDrive className="h-4 w-4 text-sky-300" />
+            </div>
+            {[
+              {
+                key: 'preferLocal',
+                label: 'Prefer local Ollama models whenever available',
+                checked: state.routingConfig.preferLocal,
+              },
+              {
+                key: 'hardwareAwareRouting',
+                label: 'Filter Auto mode to models fitting detected RAM/VRAM',
+                checked: state.routingConfig.hardwareAwareRouting,
+              },
+              {
+                key: 'cloudEnabled',
+                label: 'Allow optional cloud provider (requires consent for sensitive data)',
+                checked: state.routingConfig.cloudEnabled,
+              },
+              {
+                key: 'requireSensitiveConsent',
+                label: 'Pause and confirm before sending sensitive data to cloud',
+                checked: state.routingConfig.requireSensitiveConsent,
+              },
+              {
+                key: 'explainSelection',
+                label: 'Explain model selection on each response',
+                checked: state.routingConfig.explainSelection,
+              },
+            ].map((policy) => (
+              <label
+                key={policy.key}
+                className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-sky-200/10 bg-slate-950/35 px-3.5 py-2 text-xs text-slate-200"
+              >
+                <span>{policy.label}</span>
+                <input
+                  type="checkbox"
+                  checked={policy.checked}
+                  disabled={savingConfig}
+                  onChange={(e) => void updateConfig({ [policy.key]: e.target.checked })}
+                  className="h-4 w-4 accent-sky-400"
+                />
+              </label>
+            ))}
+          </GlassSurface>
+        </div>
       </div>
 
-      {/* Model Catalog Table */}
-      <section className="rounded-xl border border-slate-800/80 bg-[#0B111C] overflow-hidden">
-        <div className="border-b border-slate-800/80 px-5 py-3.5">
-          <h2 className="font-display text-base font-semibold text-slate-100">
-            Model Catalog & Hardware Fit
-          </h2>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-slate-800/80 text-slate-400">
-              <tr>
-                <th className="px-5 py-3 font-medium">Model</th>
-                <th className="px-4 py-3 font-medium">Provider</th>
-                <th className="px-4 py-3 font-medium text-right">VRAM</th>
-                <th className="px-4 py-3 font-medium text-right">Context</th>
-                <th className="px-4 py-3 font-medium">Hardware Fit</th>
-                <th className="px-4 py-3 font-medium">Strengths</th>
-                <th className="px-5 py-3 font-medium text-right">Action</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-800/60">
-              {state.models.map((m) => {
-                const fitsVram = hw.vramGb > 0 ? m.vramRequiredGb <= hw.vramGb : m.ramRequiredGb <= hw.ramGb * 0.65;
-                const fits = m.provider === 'cloud' || fitsVram;
-                return (
-                  <tr key={m.id} className="hover:bg-slate-900/40">
-                    <td className="px-5 py-3">
-                      <div className="font-medium text-slate-100">{m.name}</div>
-                      <div className="font-mono text-[11px] text-slate-500">{m.id}</div>
-                    </td>
-                    <td className="px-4 py-3 capitalize text-slate-300">{m.provider}</td>
-                    <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-300">
-                      {m.provider === 'cloud' ? '0 GB' : `${m.vramRequiredGb} GB`}
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-300">
-                      {(m.contextLength / 1024).toFixed(0)}k
-                    </td>
-                    <td className={`px-4 py-3 font-medium ${fits ? 'text-emerald-300' : 'text-rose-400'}`}>
-                      {m.provider === 'cloud'
-                        ? 'Cloud'
-                        : fits
-                          ? hw.vramGb > 0
-                            ? 'Optimal'
-                            : 'CPU RAM Fit'
-                          : 'Exceeds Budget'}
-                    </td>
-                    <td className="px-4 py-3 text-slate-400">{m.strengths.join(', ')}</td>
-                    <td className="px-5 py-3 text-right">
-                      {m.installed ? (
-                        <button
-                          type="button"
-                          onClick={() => void toggleLoad(m.id)}
-                          className={`rounded-lg px-3 py-1.5 text-xs font-medium whitespace-nowrap ${
-                            m.loaded
-                              ? 'border border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-                              : 'border border-slate-700 bg-slate-900 text-slate-200 hover:border-cyan-500/40'
-                          }`}
-                        >
-                          {m.loaded ? 'Active · Unload' : 'Load'}
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => void markInstalled(m.id)}
-                          className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-300 hover:border-cyan-500/40 whitespace-nowrap"
-                        >
-                          Stage Pull
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      </section>
-
       {/* Vision & OCR Analyzer */}
-      <section className="rounded-xl border border-slate-800/80 bg-[#0B111C] p-5 space-y-4">
+      <GlassSurface className="p-5 space-y-4">
         <div className="flex items-center justify-between">
           <div>
             <h2 className="font-display text-base font-semibold text-slate-100">
-              Vision & Screenshot Analyzer
+              Vision &amp; Screenshot Analyzer
             </h2>
             <p className="text-xs text-slate-400">
-              Upload any screenshot or document image for OCR and visual understanding
+              Upload a screenshot or image for OCR and visual analysis (requires cloud consent)
             </p>
           </div>
-          <Eye className="h-4 w-4 text-cyan-400" />
+          <Eye className="h-4 w-4 text-sky-300" />
         </div>
         <div className="flex flex-wrap gap-2">
           <input
@@ -335,30 +745,30 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
             value={visionPrompt}
             onChange={(e) => setVisionPrompt(e.target.value)}
             aria-label="Vision prompt"
-            className="flex-1 min-w-[240px] rounded-lg border border-slate-700 bg-[#06090F] px-3 py-2 text-sm text-slate-100"
+            className="min-w-[240px] flex-1 rounded-xl border border-sky-200/15 bg-[#050c19] px-3 py-2 text-sm text-slate-100"
           />
           <input ref={fileRef} type="file" accept="image/*" onChange={handleVisionUpload} className="hidden" />
           <button
             type="button"
             disabled={analyzing}
             onClick={() => fileRef.current?.click()}
-            className="flex items-center gap-1.5 rounded-lg bg-cyan-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400 disabled:bg-slate-800"
+            className="flex items-center gap-1.5 rounded-xl bg-sky-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-300 disabled:bg-slate-800"
           >
             <UploadCloud className="h-4 w-4" />
             {analyzing ? 'Analyzing…' : 'Upload & Analyze'}
           </button>
         </div>
         {visionError && (
-          <p className="rounded-lg border border-rose-500/40 bg-rose-950/20 p-3 text-xs text-rose-200">
+          <p className="rounded-xl border border-rose-400/35 bg-rose-950/25 p-3 text-xs text-rose-200">
             {visionError}
           </p>
         )}
         {visionResult && (
-          <div className="rounded-lg border border-slate-800 bg-[#06090F] p-4 text-sm leading-relaxed text-slate-200 whitespace-pre-wrap">
+          <div className="rounded-xl border border-sky-200/10 bg-[#050c19] p-4 text-sm leading-relaxed text-slate-200 whitespace-pre-wrap">
             {visionResult}
           </div>
         )}
-      </section>
+      </GlassSurface>
     </div>
   );
 }

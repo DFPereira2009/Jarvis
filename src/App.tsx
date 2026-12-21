@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Bot,
@@ -10,17 +10,25 @@ import {
   LogOut,
   Mic,
   MicOff,
+  Moon,
   OctagonAlert,
   Printer,
   Settings,
   Smartphone,
+  Sun,
   Workflow,
 } from 'lucide-react';
 import { useOpenJarvis } from './hooks/useOpenJarvis';
 import { useVoiceEngine } from './hooks/useVoiceEngine';
 import { useDesktopBridge } from './hooks/useDesktopBridge';
 import { apiFetch } from './utils/apiClient';
+import {
+  getAgentThemeCssVars,
+  resolveActiveAgent,
+  resolveAgentTheme,
+} from './shared/agentThemes';
 import { AuthGate } from './components/AuthGate';
+import { AgentEmblem } from './components/AgentEmblem';
 import { JarvisHud } from './components/JarvisHud';
 import { DashboardView } from './components/DashboardView';
 import { AgentsView } from './components/AgentsView';
@@ -28,7 +36,7 @@ import { AutomationView } from './components/AutomationView';
 import { MemoryView } from './components/MemoryView';
 import { AiControlView } from './components/AiControlView';
 import { OptimizerView } from './components/OptimizerView';
-import { PrintersView } from './components/PrintersView';
+import { PrintStudioView } from './components/print-studio/PrintStudioView';
 import { ResearchView } from './components/ResearchView';
 import { DevicesView } from './components/DevicesView';
 import { SettingsView } from './components/SettingsView';
@@ -49,7 +57,7 @@ const NAV_ITEMS: Array<{
   { id: 'memory', label: 'Memory', icon: Brain },
   { id: 'ai', label: 'AI Control', icon: Cpu },
   { id: 'optimizer', label: 'Optimize', icon: Gauge },
-  { id: 'printers', label: 'Printers', icon: Printer },
+  { id: 'printers', label: '3D Studio', icon: Printer },
   { id: 'research', label: 'Research', icon: Globe },
   { id: 'devices', label: 'Devices', icon: Smartphone },
   { id: 'settings', label: 'Settings', icon: Settings },
@@ -76,7 +84,10 @@ export default function App() {
     error,
     setError,
     sending,
+    lastChatError,
     sendCommand,
+    cancelCommand,
+    retryLastCommand,
     decideApproval,
     cancelApproval,
     cancelAutomation,
@@ -100,6 +111,73 @@ export default function App() {
   const mainRef = useRef<HTMLElement | null>(null);
   const [clock, setClock] = useState(new Date());
 
+  const [selectedAgentId, setSelectedAgentId] = useState<string>(() => {
+    if (typeof window !== 'undefined') {
+      return window.localStorage.getItem('jarvis.selectedAgentId') || 'agent-main';
+    }
+    return 'agent-main';
+  });
+
+  const [colorScheme, setColorScheme] = useState<'dark' | 'light'>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = window.localStorage.getItem('jarvis.colorScheme');
+      if (saved === 'light' || saved === 'dark') return saved;
+    }
+    return 'dark';
+  });
+
+  const selectedAgentIdRef = useRef(selectedAgentId);
+  useEffect(() => {
+    selectedAgentIdRef.current = selectedAgentId;
+  }, [selectedAgentId]);
+
+  useEffect(() => {
+    const serverAgentId = state?.appearance?.selectedAgentId;
+    if (serverAgentId && typeof serverAgentId === 'string') {
+      setSelectedAgentId(serverAgentId);
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem('jarvis.selectedAgentId', serverAgentId);
+      }
+    }
+  }, [state?.appearance?.selectedAgentId]);
+
+  useEffect(() => {
+    const serverScheme = state?.appearance?.colorScheme;
+    if (serverScheme === 'dark' || serverScheme === 'light') {
+      setColorScheme(serverScheme);
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem('jarvis.colorScheme', serverScheme);
+      }
+    }
+  }, [state?.appearance?.colorScheme]);
+
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.classList.toggle('dark', colorScheme === 'dark');
+      document.documentElement.classList.toggle('light', colorScheme === 'light');
+      document.documentElement.dataset.theme = colorScheme;
+    }
+  }, [colorScheme]);
+
+  const activeAgent = useMemo(
+    () => resolveActiveAgent(state?.agents ?? [], selectedAgentId),
+    [selectedAgentId, state?.agents]
+  );
+  const activeTheme = useMemo(
+    () => resolveAgentTheme(activeAgent.id, activeAgent),
+    [activeAgent]
+  );
+  const activeThemeVars = useMemo(
+    () => getAgentThemeCssVars(activeTheme, colorScheme),
+    [activeTheme, colorScheme]
+  );
+
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.title = `${activeAgent.name} — Personal AI Operating System`;
+    }
+  }, [activeAgent.name]);
+
   useEffect(() => {
     mainRef.current?.scrollTo({ top: 0 });
   }, [activeTab]);
@@ -117,7 +195,10 @@ export default function App() {
 
   const handleVoiceCommand = useCallback(
     async (text: string) => {
-      const res = await sendCommand(text, { source: 'voice' });
+      const res = await sendCommand(text, {
+        agentId: selectedAgentIdRef.current,
+        source: 'voice',
+      });
       const replyText = res.message?.text;
       if (replyText && state?.voiceSettings.spokenConfirmations) {
         voice.speak(replyText);
@@ -144,7 +225,10 @@ export default function App() {
         source?: 'desktop' | 'voice' | 'android';
       }
     ) => {
-      const res = await sendCommand(text, opts);
+      const res = await sendCommand(text, {
+        ...opts,
+        agentId: opts?.agentId ?? selectedAgentIdRef.current,
+      });
       if (
         opts?.source === 'voice' &&
         res.message?.text &&
@@ -156,6 +240,38 @@ export default function App() {
     },
     [sendCommand, state?.voiceSettings.spokenConfirmations, voice]
   );
+
+  const handleSelectAgent = useCallback(
+    (agentId: string) => {
+      setSelectedAgentId(agentId);
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem('jarvis.selectedAgentId', agentId);
+      }
+      void apiFetch('/api/settings/appearance', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ selectedAgentId: agentId }),
+      })
+        .then(() => refreshState())
+        .catch(() => {});
+    },
+    [refreshState]
+  );
+
+  const handleToggleColorScheme = useCallback(() => {
+    const next: 'dark' | 'light' = colorScheme === 'dark' ? 'light' : 'dark';
+    setColorScheme(next);
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem('jarvis.colorScheme', next);
+    }
+    void apiFetch('/api/settings/appearance', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ colorScheme: next }),
+    })
+      .then(() => refreshState())
+      .catch(() => {});
+  }, [colorScheme, refreshState]);
 
   const handleToggleMode = async (mode: 'standard' | 'compact' | 'fullscreen') => {
     await apiFetch('/api/settings/appearance', {
@@ -253,37 +369,52 @@ export default function App() {
   }
 
   const pendingCount = state.approvals.filter((a) => a.status === 'pending').length;
+  const activeTone = activeTheme.tokens[colorScheme];
 
   return (
-    <div className="spatial-canvas flex min-h-screen flex-col text-slate-100">
+    <div
+      style={activeThemeVars as React.CSSProperties}
+      data-agent-workspace={activeAgent.id}
+      className="spatial-canvas flex min-h-screen flex-col text-slate-900 dark:text-slate-100"
+    >
       {/* Slim Atmospheric Top Bar */}
-      <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-sky-200/8 px-4 md:px-7">
-        <div className="flex items-center gap-3 shrink-0">
-          <span className="font-display text-sm font-semibold tracking-[0.06em] text-slate-100 whitespace-nowrap">
-            Jarvis
+      <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-slate-300/60 px-4 dark:border-sky-200/8 md:px-7">
+        <div className="flex items-center gap-2.5 shrink-0">
+          <AgentEmblem
+            variant={activeTheme.emblem.variant}
+            accentColor={activeTheme.primaryAccent}
+            size={18}
+          />
+          <span
+            data-testid="topbar-agent-name"
+            className={`font-display text-sm font-semibold tracking-[0.06em] whitespace-nowrap ${activeTone.titleText}`}
+          >
+            {activeAgent.name}
           </span>
-          <span className="hidden text-slate-600 sm:inline" aria-hidden="true">
+          <span className="hidden text-slate-400 dark:text-slate-600 sm:inline" aria-hidden="true">
             ·
           </span>
           <span
             className={`hidden text-xs font-medium whitespace-nowrap sm:inline ${
               state.emergencyStop
-                ? 'text-rose-300'
+                ? 'text-rose-600 dark:text-rose-300'
                 : wsConnected
-                  ? 'text-emerald-300'
-                  : 'text-amber-300'
+                  ? 'text-emerald-600 dark:text-emerald-300'
+                  : 'text-amber-600 dark:text-amber-300'
             }`}
           >
             {state.emergencyStop ? 'Stopped' : wsConnected ? 'Online' : 'Syncing'}
           </span>
           {authStatus && (
             <>
-              <span className="hidden text-slate-700 lg:inline" aria-hidden="true">
+              <span className="hidden text-slate-400 dark:text-slate-700 lg:inline" aria-hidden="true">
                 ·
               </span>
               <span
                 className={`hidden font-mono text-[11px] whitespace-nowrap lg:inline ${
-                  authStatus.bindScope === 'lan' ? 'text-amber-300' : 'text-slate-400'
+                  authStatus.bindScope === 'lan'
+                    ? 'text-amber-600 dark:text-amber-300'
+                    : 'text-slate-600 dark:text-slate-400'
                 }`}
               >
                 {authStatus.effectiveHost}:{authStatus.effectivePort}
@@ -292,30 +423,39 @@ export default function App() {
           )}
         </div>
 
-        <div className="hidden items-center gap-3 font-mono text-xs text-slate-400 md:flex tabular-nums">
+        <div className="hidden items-center gap-3 font-mono text-xs text-slate-600 dark:text-slate-400 md:flex tabular-nums">
           <span>{clock.toLocaleDateString('pt-PT')}</span>
-          <span className="text-slate-600" aria-hidden="true">
+          <span className="text-slate-400 dark:text-slate-600" aria-hidden="true">
             ·
           </span>
-          <span className="text-slate-200">{clock.toLocaleTimeString('pt-PT')}</span>
+          <span className="text-slate-900 dark:text-slate-200">{clock.toLocaleTimeString('pt-PT')}</span>
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
           <PWAInstallButton />
           <button
             type="button"
+            onClick={handleToggleColorScheme}
+            aria-label={colorScheme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+            title={colorScheme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+            className="flex items-center justify-center rounded-xl border border-slate-300/80 bg-white/70 p-1.5 text-slate-700 transition-colors hover:text-slate-950 dark:border-sky-200/15 dark:bg-slate-900/50 dark:text-slate-300 dark:hover:text-white"
+          >
+            {colorScheme === 'dark' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+          </button>
+          <button
+            type="button"
             onClick={() => void handleToggleMicKill()}
             aria-label={state.voiceSettings.micKilled ? 'Enable microphone' : 'Disable microphone'}
             className={`flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
               state.voiceSettings.micKilled
-                ? 'border-amber-400/40 bg-amber-950/35 text-amber-200'
-                : 'border-sky-200/15 bg-slate-900/50 text-slate-200 hover:border-sky-300/40 hover:text-white'
+                ? 'border-amber-500/40 bg-amber-500/15 text-amber-800 dark:bg-amber-950/35 dark:text-amber-200'
+                : 'border-slate-300/80 bg-white/70 text-slate-800 hover:border-slate-400 dark:border-sky-200/15 dark:bg-slate-900/50 dark:text-slate-200 dark:hover:border-sky-300/40 dark:hover:text-white'
             }`}
           >
             {state.voiceSettings.micKilled ? (
               <MicOff className="h-3.5 w-3.5" />
             ) : (
-              <Mic className="h-3.5 w-3.5 text-sky-300" />
+              <Mic className="h-3.5 w-3.5" style={{ color: activeTheme.primaryAccent }} />
             )}
             <span>{state.voiceSettings.micKilled ? 'Mic off' : 'Mic'}</span>
           </button>
@@ -339,7 +479,7 @@ export default function App() {
               onClick={() => void logout()}
               aria-label="Lock session"
               title="Lock session"
-              className="flex items-center justify-center rounded-xl border border-sky-200/15 bg-slate-900/50 p-1.5 text-slate-300 hover:border-sky-300/40 hover:text-white"
+              className="flex items-center justify-center rounded-xl border border-slate-300/80 bg-white/70 p-1.5 text-slate-700 hover:text-slate-950 dark:border-sky-200/15 dark:bg-slate-900/50 dark:text-slate-300 dark:hover:border-sky-300/40 dark:hover:text-white"
             >
               <LogOut className="h-3.5 w-3.5" />
             </button>
@@ -351,7 +491,7 @@ export default function App() {
       {state.emergencyStop && (
         <div
           role="alert"
-          className="flex flex-wrap items-center justify-between gap-2 border-b border-rose-500/35 bg-rose-950/55 px-6 py-2.5 text-xs text-rose-100"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-rose-500/35 bg-rose-950/85 px-6 py-2.5 text-xs text-rose-100"
         >
           <span>
             Software Emergency Stop active: active ops were signalled to cancel, automations and normal tool/printer jobs are locked. Authorized hardware printer E-Stop remains available on capable printers. Software lock does not guarantee physical safety.
@@ -392,10 +532,16 @@ export default function App() {
             transcript={voice.transcript}
             voiceNotice={voice.voiceNotice}
             audioLevel={voice.audioLevel}
+            selectedAgentId={activeAgent.id}
+            onSelectAgent={handleSelectAgent}
+            colorScheme={colorScheme}
             onStartVoice={voice.startListening}
             onStopVoice={voice.stopListening}
             onStopSpeaking={voice.stopSpeaking}
             onSend={handleSend}
+            onCancelSend={cancelCommand}
+            onRetryLast={retryLastCommand}
+            lastChatError={lastChatError}
             onDecideApproval={decideApproval}
             onCancelApproval={cancelApproval}
             onToggleMode={handleToggleMode}
@@ -417,6 +563,11 @@ export default function App() {
         {activeTab === 'agents' && (
           <AgentsView
             state={state}
+            activeWorkspaceAgentId={activeAgent.id}
+            onSelectWorkspaceAgent={(id) => {
+              handleSelectAgent(id);
+              setActiveTab('hud');
+            }}
             onRefresh={refreshState}
             onRunOrchestration={runOrchestration}
             onCancelOrchestration={cancelOrchestration}
@@ -449,7 +600,7 @@ export default function App() {
           <OptimizerView state={state} metrics={metrics} onRefresh={refreshState} />
         )}
         {activeTab === 'printers' && (
-          <PrintersView
+          <PrintStudioView
             printers={printers}
             protocols={printerProtocols}
             lanAuthorized={Boolean(configSnapshot?.config.permissions.lanDiscoveryAuthorized)}
@@ -513,29 +664,31 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => setActiveTab(item.id)}
-                className={`relative flex items-center gap-1.5 rounded-2xl px-3.5 py-2 text-xs font-medium transition-all whitespace-nowrap shrink-0 ${
+                className={`relative flex items-center gap-1.5 rounded-2xl border px-3.5 py-2 text-xs font-medium transition-all whitespace-nowrap shrink-0 ${
                   isActive
-                    ? 'bg-sky-400/18 text-sky-100 shadow-[inset_0_0_0_1px_rgba(125,211,252,0.34),0_0_16px_rgba(56,189,248,0.18)]'
-                    : 'text-slate-400 hover:bg-sky-500/8 hover:text-slate-100'
+                    ? `${activeTone.activeBg} ${activeTone.activeBorder} ${activeTone.titleText}`
+                    : 'border-transparent text-slate-600 hover:bg-slate-200/60 hover:text-slate-950 dark:text-slate-400 dark:hover:bg-sky-500/8 dark:hover:text-slate-100'
                 }`}
               >
-                <Icon className={`h-3.5 w-3.5 ${isActive ? 'text-sky-300' : ''}`} />
+                <Icon
+                  className={`h-3.5 w-3.5 ${isActive ? activeTone.accentText : ''}`}
+                />
                 <span>{item.label}</span>
                 {item.id === 'dashboard' && pendingCount > 0 && (
-                  <span className="ml-0.5 font-mono text-[10px] font-semibold text-amber-300 tabular-nums">
+                  <span className="ml-0.5 font-mono text-[10px] font-semibold text-amber-600 dark:text-amber-300 tabular-nums">
                     {pendingCount}
                   </span>
                 )}
               </button>
             );
           })}
-          <span className="mx-1 h-5 w-px shrink-0 bg-sky-200/12" aria-hidden="true" />
+          <span className="mx-1 h-5 w-px shrink-0 bg-slate-300/70 dark:bg-sky-200/12" aria-hidden="true" />
           <button
             type="button"
             onClick={() => setAndroidMode(true)}
-            className="flex items-center gap-1.5 rounded-2xl px-3.5 py-2 text-xs font-medium text-sky-200 transition-colors hover:bg-sky-500/12 hover:text-white whitespace-nowrap shrink-0"
+            className={`flex items-center gap-1.5 rounded-2xl px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${activeTone.accentText}`}
           >
-            <Smartphone className="h-3.5 w-3.5 text-sky-300" />
+            <Smartphone className="h-3.5 w-3.5" />
             <span>Android</span>
           </button>
         </nav>

@@ -63,6 +63,93 @@ export interface RoutingDecision {
   requiresConsent: boolean;
   sensitiveDetected: string[];
   estimatedVramGb: number;
+  selectionMode?: 'auto' | 'manual';
+  errorCode?: AiErrorCode;
+  fallbackApplied?: boolean;
+  compatibility?: ModelCompatibilityStatus;
+  memoryEstimateGb?: number;
+}
+
+export type AiErrorCode =
+  | 'connection_failed'
+  | 'model_not_found'
+  | 'not_installed'
+  | 'timeout'
+  | 'aborted'
+  | 'invalid_config'
+  | 'context_overflow'
+  | 'provider_error'
+  | 'empty_response'
+  | 'policy_blocked';
+
+export type ModelAvailabilityStatus =
+  | 'available'
+  | 'missing'
+  | 'offline'
+  | 'incompatible'
+  | 'unconfigured';
+
+export type ModelCompatibilityStatus =
+  | 'recommended'
+  | 'compatible'
+  | 'tight'
+  | 'incompatible'
+  | 'unknown';
+
+export interface OllamaRuntimeModel {
+  id: string;
+  name: string;
+  sizeGb: number;
+  sizeVramGb: number;
+  expiresAt: string | null;
+}
+
+export interface DiscoveredOllamaModel {
+  id: string;
+  name: string;
+  sizeGb: number;
+  parameterSize: string | null;
+  quantization: string;
+  family: string;
+  digest?: string;
+  modifiedAt?: string;
+}
+
+export interface OllamaProbeResult {
+  reachable: boolean;
+  endpoint: string;
+  models: string[];
+  detailedModels?: DiscoveredOllamaModel[];
+  runningModels?: OllamaRuntimeModel[];
+  psAvailable?: boolean;
+  latencyMs?: number;
+  error?: string;
+  errorCode?: AiErrorCode;
+}
+
+export interface ModelDiagnosticsStep {
+  id: 'connectivity' | 'availability' | 'inference' | 'completion';
+  label: string;
+  status: 'pass' | 'fail' | 'skipped';
+  detail: string;
+  latencyMs?: number;
+}
+
+export interface ModelDiagnosticsReport {
+  ok: boolean;
+  provider: 'ollama' | 'cloud' | 'none';
+  modelId: string;
+  modelName: string;
+  selectionMode: 'auto' | 'manual';
+  checkedAt: string;
+  totalLatencyMs: number;
+  apiConnected: boolean;
+  modelAvailable: boolean;
+  modelResponded: boolean;
+  errorCode?: AiErrorCode;
+  error?: string;
+  sampleResponse?: string;
+  steps: ModelDiagnosticsStep[];
 }
 
 export interface ModelInfo {
@@ -80,6 +167,20 @@ export interface ModelInfo {
   quantization: string;
   supportsVision?: boolean;
   supportsTools?: boolean;
+  source?: 'discovered' | 'catalog' | 'cloud';
+  parameterSize?: string | null;
+  estimatedRamGb?: number | null;
+  vramVerified?: boolean;
+  runtimeLoaded?: boolean;
+  runtimeVramGb?: number | null;
+  runtimeSizeGb?: number | null;
+  runtimeExpiresAt?: string | null;
+  lastLatencyMs?: number | null;
+  lastCheckedAt?: string | null;
+  lastError?: string | null;
+  availabilityStatus?: ModelAvailabilityStatus;
+  compatibility?: ModelCompatibilityStatus;
+  compatibilityReason?: string;
 }
 
 export interface AiRoutingConfig {
@@ -91,6 +192,14 @@ export interface AiRoutingConfig {
   ollamaUrl: string;
   activeLocalModelId: string;
   activeCloudModelId: string;
+  selectionMode?: 'auto' | 'manual';
+  manualModelId?: string | null;
+  manualProvider?: 'ollama' | 'cloud' | null;
+  ollamaKeepAlive?: string;
+  defaultContextWindow?: number;
+  lastOllamaStatus?: 'unknown' | 'running' | 'offline' | 'error';
+  lastOllamaError?: string | null;
+  lastOllamaProbeAt?: string | null;
   hardwareProfile: {
     os: string;
     gpu: string;
@@ -111,6 +220,8 @@ export interface ChatMessage {
   routing?: RoutingDecision;
   approvalId?: string;
   attachmentName?: string;
+  errorCode?: AiErrorCode;
+  retryable?: boolean;
   toolActions?: Array<{
     name: string;
     level: PermissionLevel;
@@ -635,6 +746,8 @@ export interface AppearanceSettings {
   mode: 'standard' | 'compact' | 'fullscreen';
   reducedMotion: boolean;
   showRoutingExplanation: boolean;
+  selectedAgentId?: string;
+  colorScheme?: 'dark' | 'light';
 }
 
 export interface SystemMetrics {
@@ -719,17 +832,91 @@ export interface OptimizerReport {
     totalGb: number;
     allocatedGb: number;
     usagePct: number;
+    measured?: boolean;
+    freeGb?: number | null;
+    usedGb?: number | null;
     loadedModels: Array<{
       id: string;
       name: string;
       vramGb: number;
       isActive: boolean;
+      verified?: boolean;
     }>;
   };
+  hardware?: {
+    cpuModel: string;
+    cpuCores: number;
+    ramTotalGb: number;
+    ramAvailableGb: number;
+    ramUsedGb: number;
+    gpuVendor: string;
+    gpuModel: string;
+    vramTotalGb: number;
+    vramUsedGb: number | null;
+    vramFreeGb: number | null;
+    vramMeasured: boolean;
+    note: string;
+  };
+  ollamaReachable?: boolean;
+  ollamaStatusMessage?: string;
+  runningOllamaModels?: Array<{
+    id: string;
+    name: string;
+    sizeGb: number;
+    vramGb: number;
+    expiresAt: string | null;
+    isActive: boolean;
+  }>;
+  modelPerformance?: Array<{
+    id: string;
+    name: string;
+    provider: 'ollama' | 'cloud';
+    contextLength: number;
+    sizeGb: number;
+    quantization: string;
+    estimatedRamGb: number | null;
+    vramVerified: boolean;
+    compatibility: ModelCompatibilityStatus;
+    compatibilityReason: string;
+    lastLatencyMs: number | null;
+    installed: boolean;
+    runtimeLoaded: boolean;
+  }>;
+  suggestedPullModels?: Array<{
+    id: string;
+    label: string;
+    estimatedRamGb: number;
+    reason: string;
+    installed: boolean;
+  }>;
+  appliedOptimizations?: AppliedOptimizationRecord[];
+  lastOptimizationSnapshot?: OptimizationSnapshot | null;
   activeRoutinesCount: number;
   processes: OptimizerProcess[];
   recommendations: OptimizerRecommendation[];
   recentActions: AuditEntry[];
+}
+
+export interface OptimizationSnapshot {
+  capturedAt: string;
+  reason: string;
+  performanceProfile: PerformanceProfile;
+  ollamaKeepAlive?: string;
+  defaultContextWindow?: number;
+  hardwareAwareRouting: boolean;
+  selectionMode?: 'auto' | 'manual';
+  activeLocalModelId: string;
+  automationPauseStates: Array<{ id: string; paused: boolean }>;
+}
+
+export interface AppliedOptimizationRecord {
+  id: string;
+  label: string;
+  appliedAt: string;
+  before: Record<string, string | number | boolean | null>;
+  after: Record<string, string | number | boolean | null>;
+  note?: string;
+  rollbackAvailable: boolean;
 }
 
 export type PrinterProviderId =
@@ -1282,6 +1469,8 @@ export interface OpenJarvisState {
   voiceSettings: VoiceSettings;
   appearance: AppearanceSettings;
   performanceProfile?: PerformanceProfile;
+  optimizationSnapshot?: OptimizationSnapshot | null;
+  appliedOptimizations?: AppliedOptimizationRecord[];
   lastBackupAt?: string;
 }
 
@@ -1311,6 +1500,61 @@ export interface JarvisDesktopWindowState {
   isFocused: boolean;
 }
 
+export type AudioFlow = 'render' | 'capture';
+
+export interface AudioDeviceInfo {
+  id: string;
+  name: string;
+  flow: AudioFlow;
+  isDefault: boolean;
+  state: 'active' | 'disabled' | 'unplugged' | 'unknown';
+}
+
+export interface AudioMasterState {
+  deviceId: string | null;
+  deviceName: string | null;
+  volumePct: number | null;
+  muted: boolean | null;
+}
+
+export interface AudioSessionInfo {
+  id: string;
+  pid: number;
+  name: string;
+  displayName: string;
+  volumePct: number | null;
+  muted: boolean | null;
+  state: 'active' | 'inactive' | 'expired';
+}
+
+export interface NativeAudioCapabilities {
+  enumerateDevices: boolean;
+  masterVolume: boolean;
+  masterMute: boolean;
+  setDefaultPlayback: boolean;
+  setDefaultRecording: boolean;
+  perAppSessions: boolean;
+}
+
+export interface NativeAudioSnapshot {
+  supported: boolean;
+  platform: string;
+  backend: 'windows-core-audio' | 'linux-pulse' | 'unsupported' | 'browser-unavailable';
+  reason?: string;
+  updatedAt: string;
+  playbackDevices: AudioDeviceInfo[];
+  recordingDevices: AudioDeviceInfo[];
+  master: AudioMasterState | null;
+  sessions: AudioSessionInfo[];
+  capabilities: NativeAudioCapabilities;
+}
+
+export interface NativeAudioActionResult {
+  ok: boolean;
+  error?: string;
+  snapshot?: NativeAudioSnapshot;
+}
+
 export interface JarvisDesktopBridge {
   readonly isDesktop: true;
   readonly platform: string;
@@ -1329,6 +1573,22 @@ export interface JarvisDesktopBridge {
   ) => Promise<{ ok: boolean; isMaximized?: boolean; error?: string }>;
   getWindowState: () => Promise<JarvisDesktopWindowState>;
   quitApp: () => Promise<void>;
+  getAudioState: () => Promise<NativeAudioSnapshot>;
+  setMasterVolume: (volumePct: number) => Promise<NativeAudioActionResult>;
+  setMasterMute: (muted: boolean) => Promise<NativeAudioActionResult>;
+  setDefaultAudioDevice: (
+    flow: AudioFlow,
+    deviceId: string
+  ) => Promise<NativeAudioActionResult>;
+  setAudioSessionVolume: (
+    sessionId: string,
+    volumePct: number
+  ) => Promise<NativeAudioActionResult>;
+  setAudioSessionMute: (
+    sessionId: string,
+    muted: boolean
+  ) => Promise<NativeAudioActionResult>;
+  onAudioStateChange: (cb: (snapshot: NativeAudioSnapshot) => void) => () => void;
   onStartupStatus: (cb: (status: JarvisDesktopStartupStatus) => void) => () => void;
   onWindowStateChange: (cb: (state: JarvisDesktopWindowState) => void) => () => void;
 }
@@ -1338,3 +1598,6 @@ declare global {
     jarvisDesktop?: JarvisDesktopBridge;
   }
 }
+
+export * from './printStudioTypes';
+

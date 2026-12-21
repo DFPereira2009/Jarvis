@@ -14,6 +14,7 @@ import {
   MAX_TEMP_SAMPLES,
   type PrinterAdapter,
   type PrinterCommandExecutionResult,
+  type PrinterGcodeUploadResult,
   type PrinterIdentifyInfo,
   type PrinterTestResult,
 } from './adapter';
@@ -79,7 +80,7 @@ export class MoonrakerAdapter implements PrinterAdapter {
       readTelemetry: true,
       cameraStream: Boolean(profile.cameraEnabled),
       fileList: true,
-      uploadGcode: false,
+      uploadGcode: allowWrites,
       printControl: allowWrites,
       pauseResume: allowWrites,
       cancelPrint: allowWrites,
@@ -523,6 +524,101 @@ export class MoonrakerAdapter implements PrinterAdapter {
     );
     void this.pollOnce();
     return { ...auth, executed: true };
+  }
+
+  public async uploadGcodeFile(
+    filename: string,
+    content: Buffer,
+    options: { confirmed?: boolean; emergencyStop?: boolean; startAfterUpload?: boolean }
+  ): Promise<PrinterGcodeUploadResult> {
+    const auth = authorizePrinterCommand(
+      { type: 'upload_gcode', filename },
+      {
+        readOnlyPhase: this.readOnlyPhase,
+        confirmed: options.confirmed,
+        emergencyStop: options.emergencyStop,
+        capabilities: this.capabilities,
+      }
+    );
+    if (!auth.allowed) {
+      this.pushLog('warn', `Blocked upload_gcode: ${auth.reason}`);
+      return auth;
+    }
+
+    if (options.startAfterUpload) {
+      const startAuth = authorizePrinterCommand(
+        { type: 'start_print', filename },
+        {
+          readOnlyPhase: this.readOnlyPhase,
+          confirmed: options.confirmed,
+          emergencyStop: options.emergencyStop,
+          capabilities: this.capabilities,
+        }
+      );
+      if (!startAuth.allowed) {
+        this.pushLog('warn', `Blocked start_print on upload: ${startAuth.reason}`);
+        return startAuth;
+      }
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(this.options.httpTimeoutMs, 15000));
+    try {
+      const form = new FormData();
+      form.append('root', 'gcodes');
+      if (options.startAfterUpload) {
+        form.append('print', 'true');
+      }
+      const blob = new Blob([new Uint8Array(content)], { type: 'text/plain' });
+      form.append('file', blob, filename);
+
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      const key = this.options.getApiKey?.();
+      if (key && key.trim()) {
+        headers['X-Api-Key'] = key.trim();
+      }
+
+      const resp = await fetch(
+        `http://${this.profile.host}:${this.profile.httpPort}/server/files/upload`,
+        {
+          method: 'POST',
+          redirect: 'error',
+          signal: controller.signal,
+          headers,
+          body: form,
+        }
+      );
+
+      if (resp.status === 401 || resp.status === 403) {
+        const msg = `Moonraker authentication failed on upload (HTTP ${resp.status}).`;
+        this.pushLog('error', msg);
+        return { ...auth, allowed: false, code: 'UPSTREAM_ERROR', reason: msg, upstreamError: msg };
+      }
+      if (!resp.ok) {
+        const msg = `Moonraker upload failed with HTTP ${resp.status}.`;
+        this.pushLog('error', msg);
+        return { ...auth, allowed: false, code: 'UPSTREAM_ERROR', reason: msg, upstreamError: msg };
+      }
+
+      this.pushLog(
+        'info',
+        `Uploaded G-code "${filename}" to Moonraker${options.startAfterUpload ? ' and started print' : ''}.`
+      );
+      void this.listFiles();
+      void this.pollOnce();
+      return {
+        ...auth,
+        uploaded: true,
+        remoteFilename: filename,
+        startedPrint: Boolean(options.startAfterUpload),
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Moonraker G-code upload failed.';
+      this.pushLog('error', msg);
+      return { ...auth, allowed: false, code: 'UPSTREAM_ERROR', reason: msg, upstreamError: msg };
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   public dispose(): void {

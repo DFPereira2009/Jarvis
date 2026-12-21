@@ -74,14 +74,14 @@ export function CircularGauge({
             className="transition-[stroke-dashoffset] duration-500 ease-out"
           />
         </svg>
-        <span className="absolute font-mono text-[13px] font-semibold text-slate-100 tabular-nums">
+        <span className="absolute font-mono text-[13px] font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
           {clamped}%
         </span>
       </div>
       <div className="leading-tight">
-        <div className="text-[11px] font-medium text-slate-200">{label}</div>
+        <div className="text-[11px] font-medium text-slate-800 dark:text-slate-200">{label}</div>
         {sublabel && (
-          <div className="mt-0.5 font-mono text-[10px] text-slate-400 tabular-nums">
+          <div className="mt-0.5 font-mono text-[10px] text-slate-600 dark:text-slate-400 tabular-nums">
             {sublabel}
           </div>
         )}
@@ -105,7 +105,7 @@ export function ProgressRail({ value, tone = 'cyan', className = '' }: ProgressR
         ? 'linear-gradient(90deg, #d97706 0%, #fbbf24 100%)'
         : tone === 'rose'
           ? 'linear-gradient(90deg, #e11d48 0%, #f87171 100%)'
-          : 'linear-gradient(90deg, #0284c7 0%, #38bdf8 65%, #67e8f9 100%)';
+          : 'linear-gradient(90deg, var(--jarvis-accent-2) 0%, var(--jarvis-accent) 100%)';
 
   return (
     <div className={`glass-bar-track ${className}`}>
@@ -126,8 +126,16 @@ interface SectionHeaderProps {
 export function SectionHeader({ title, meta, action }: SectionHeaderProps) {
   return (
     <div className="flex items-center justify-between gap-2">
-      <h2 className="text-[13px] font-semibold text-slate-100 tracking-[-0.01em]">{title}</h2>
-      {action ? action : meta ? <span className="font-mono text-[11px] text-slate-400 tabular-nums">{meta}</span> : null}
+      <h2 className="text-[13px] font-semibold tracking-[-0.01em] text-slate-900 dark:text-slate-100">
+        {title}
+      </h2>
+      {action ? (
+        action
+      ) : meta ? (
+        <span className="font-mono text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
+          {meta}
+        </span>
+      ) : null}
     </div>
   );
 }

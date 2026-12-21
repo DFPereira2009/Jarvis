@@ -167,6 +167,7 @@ function assertElectronSourceFiles() {
   const requiredFiles = [
     'main.cjs',
     'preload.cjs',
+    'audio-mixer.cjs',
     'backend-manager.cjs',
     'ipc-handlers.cjs',
     'security.cjs',

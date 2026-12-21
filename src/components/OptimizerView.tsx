@@ -8,6 +8,7 @@ import {
   Loader2,
   Play,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -217,10 +218,50 @@ export function OptimizerView({ state, metrics, onRefresh }: OptimizerViewProps)
 
   const handleUnloadModel = async (modelId: string) => {
     setBusyKey(`model:${modelId}`);
+    setFeedback(null);
     try {
-      await apiFetch(`/api/models/${encodeURIComponent(modelId)}/toggle-load`, { method: 'POST' });
+      const resp = await apiFetch('/api/models/ollama/unload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ modelId }),
+      });
+      const data = (await resp.json()) as { ok?: boolean; error?: string };
+      if (!resp.ok || data.ok === false) {
+        setFeedback({
+          text: data.error || `Could not unload ${modelId} from Ollama.`,
+          tone: 'rose',
+        });
+      } else {
+        setFeedback({ text: `Sent keep_alive: 0 to unload ${modelId} from Ollama.`, tone: 'ok' });
+      }
       await onRefresh();
       await loadReport();
+    } catch (err) {
+      setFeedback({
+        text: err instanceof Error ? err.message : 'Failed to unload model.',
+        tone: 'rose',
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleRollback = async () => {
+    if (busyKey) return;
+    setBusyKey('rollback');
+    setFeedback(null);
+    try {
+      const resp = await apiFetch('/api/system/optimizer/rollback', { method: 'POST' });
+      const data = (await resp.json()) as { summary?: string; error?: string; report?: OptimizerReport };
+      if (!resp.ok) throw new Error(data.error || 'Could not restore previous settings.');
+      if (data.report) setReport(data.report);
+      setFeedback({ text: data.summary || 'Restored previous settings.', tone: 'ok' });
+      await onRefresh();
+    } catch (err) {
+      setFeedback({
+        text: err instanceof Error ? err.message : 'Rollback failed.',
+        tone: 'rose',
+      });
     } finally {
       setBusyKey(null);
     }
@@ -258,7 +299,23 @@ export function OptimizerView({ state, metrics, onRefresh }: OptimizerViewProps)
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {report?.lastOptimizationSnapshot && (
+            <button
+              type="button"
+              onClick={() => void handleRollback()}
+              disabled={busyKey !== null || state.emergencyStop}
+              className="flex items-center gap-1.5 rounded-xl border border-amber-400/35 bg-amber-950/30 px-3.5 py-2 text-xs font-medium text-amber-200 transition-colors hover:border-amber-300/60 disabled:opacity-50"
+            >
+              {busyKey === 'rollback' ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RotateCcw className="h-3.5 w-3.5" />
+              )}
+              <span>Restore Previous</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => void loadReport()}
@@ -584,11 +641,24 @@ export function OptimizerView({ state, metrics, onRefresh }: OptimizerViewProps)
 
           <div className="space-y-2 border-t border-sky-200/8 pt-4">
             <SectionHeader
-              title="Loaded Local Models"
-              meta={`${report?.vram.allocatedGb ?? 0}/${report?.vram.totalGb ?? 0} GB`}
+              title="Running Ollama Models (/api/ps)"
+              meta={
+                report?.ollamaReachable
+                  ? report.vram.measured
+                    ? `${report.vram.freeGb ?? '?'} / ${report.vram.totalGb} GB free`
+                    : `${report.runningOllamaModels?.length ?? 0} resident`
+                  : 'Offline'
+              }
             />
+            {report?.ollamaStatusMessage && (
+              <p className="text-[11px] text-slate-400">{report.ollamaStatusMessage}</p>
+            )}
             {(report?.vram.loadedModels.length ?? 0) === 0 ? (
-              <p className="text-xs text-slate-400">No Ollama models currently occupying VRAM.</p>
+              <p className="text-xs text-slate-400">
+                {report?.ollamaReachable
+                  ? 'No models currently resident in Ollama memory.'
+                  : 'Start Ollama to inspect live loaded models and unload VRAM.'}
+              </p>
             ) : (
               <div className="space-y-1.5">
                 {report?.vram.loadedModels.map((model) => (
@@ -606,7 +676,7 @@ export function OptimizerView({ state, metrics, onRefresh }: OptimizerViewProps)
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
                       <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                        {model.vramGb} GB
+                        {model.vramGb} GB{model.verified ? '' : ' est.'}
                       </span>
                       <button
                         type="button"
@@ -621,7 +691,45 @@ export function OptimizerView({ state, metrics, onRefresh }: OptimizerViewProps)
                 ))}
               </div>
             )}
+            {report?.hardware && (
+              <p className="text-[10px] text-slate-500">
+                GPU: {report.hardware.gpuModel} · VRAM{' '}
+                {report.hardware.vramMeasured
+                  ? `${report.hardware.vramUsedGb ?? '?'} used / ${report.hardware.vramFreeGb ?? '?'} free / ${report.hardware.vramTotalGb} GB`
+                  : `${report.hardware.vramTotalGb > 0 ? `${report.hardware.vramTotalGb} GB total (free VRAM unverified)` : 'not detected — CPU/RAM mode'}`}
+              </p>
+            )}
           </div>
+
+          {(report?.appliedOptimizations?.length ?? 0) > 0 && (
+            <div className="space-y-2 border-t border-sky-200/8 pt-4">
+              <SectionHeader title="Applied Optimizations (Before / After)" meta="Real changes" />
+              <div className="space-y-2">
+                {report?.appliedOptimizations?.slice(0, 3).map((item) => (
+                  <div
+                    key={item.id}
+                    className="rounded-xl border border-sky-200/10 bg-slate-950/30 px-3 py-2 text-[11px]"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-slate-200">
+                      <span className="font-medium truncate">{item.label}</span>
+                      <span className="font-mono text-[10px] text-slate-500 shrink-0">
+                        {new Date(item.appliedAt).toLocaleTimeString('pt-PT')}
+                      </span>
+                    </div>
+                    <div className="mt-1 grid grid-cols-2 gap-2 font-mono text-[10px] text-slate-400">
+                      <div className="truncate">
+                        Before: {Object.entries(item.before).map(([k, v]) => `${k}=${String(v)}`).join(', ')}
+                      </div>
+                      <div className="truncate text-sky-300">
+                        After: {Object.entries(item.after).map(([k, v]) => `${k}=${String(v)}`).join(', ')}
+                      </div>
+                    </div>
+                    {item.note && <div className="mt-1 text-[10px] text-amber-200/90">{item.note}</div>}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           <div className="space-y-2 border-t border-sky-200/8 pt-4">
             <SectionHeader title="Recent Optimization Log" meta="F.R.I.D.A.Y." />

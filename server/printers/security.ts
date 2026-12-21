@@ -376,6 +376,7 @@ export function authorizePrinterCommand(
   // Phase 3 safety gate: hardware emergency_stop is immediate (no confirmation delay)
   // when authorized and supported; all other state-changing commands require confirmation.
   const needsConfirmation =
+    cmd.type === 'upload_gcode' ||
     cmd.type === 'start_print' ||
     cmd.type === 'pause_print' ||
     cmd.type === 'resume_print' ||

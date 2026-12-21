@@ -15,6 +15,7 @@ const { BackendManager, resolveDesktopStorage } = require('./backend-manager.cjs
 const { configureSessionSecurity, attachNavigationGuards } = require('./security.cjs');
 const { loadWindowState, saveWindowState } = require('./window-state.cjs');
 const { registerIpcHandlers } = require('./ipc-handlers.cjs');
+const { AudioMixerManager } = require('./audio-mixer.cjs');
 
 const ELECTRON_DIR = __dirname;
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -22,6 +23,7 @@ const ROOT_DIR = path.resolve(__dirname, '..');
 let mainWindow = null;
 let tray = null;
 let backendManager = null;
+let audioMixer = null;
 let isQuitting = false;
 let cleanupFinished = false;
 let startupLockPromise = null;
@@ -400,6 +402,13 @@ if (!gotLock) {
   });
 
   app.whenReady().then(async () => {
+    audioMixer = new AudioMixerManager();
+    audioMixer.on('changed', (snapshot) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('jarvis:audio-state-changed', snapshot);
+      }
+    });
+
     registerIpcHandlers(ipcMain, {
       appName: 'Jarvis',
       appVersion: app.getVersion(),
@@ -410,6 +419,7 @@ if (!gotLock) {
       getDataDir,
       getInstallMode,
       isDevMode,
+      getAudioMixer: () => audioMixer,
       retryStartup: () => bootBackend(),
       restartBackend: () => bootBackend(),
       openPath: async (dir) => {
@@ -432,6 +442,11 @@ if (!gotLock) {
 app.on('before-quit', (event) => {
   isQuitting = true;
   if (cleanupFinished) return;
+
+  if (audioMixer) {
+    audioMixer.dispose();
+    audioMixer = null;
+  }
 
   if (tray) {
     tray.destroy();

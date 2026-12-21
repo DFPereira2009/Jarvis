@@ -1,4 +1,12 @@
 const { isAllowedLocalUrl, isAllowedElectronPageUrl } = require('./security.cjs');
+const {
+  createUnsupportedSnapshot,
+  validateAudioFlow,
+  validateVolumePct,
+  validateBooleanFlag,
+  validateAudioDeviceId,
+  validateAudioSessionId,
+} = require('./audio-mixer.cjs');
 
 const VALID_WINDOW_ACTIONS = new Set(['minimize', 'maximize', 'restore', 'close']);
 
@@ -58,6 +66,7 @@ function createIpcHandlers(deps) {
     openPath,
     showNotification,
     quitApp,
+    getAudioMixer,
   } = deps;
 
   let lastNotifyAt = 0;
@@ -171,6 +180,67 @@ function createIpcHandlers(deps) {
     'jarvis:quit-app': async (event) => {
       assertTrusted(event);
       await quitApp();
+    },
+
+    'jarvis:audio-get-state': async (event) => {
+      assertTrusted(event);
+      const mixer = typeof getAudioMixer === 'function' ? getAudioMixer() : null;
+      if (!mixer) {
+        return createUnsupportedSnapshot(process.platform, 'Native audio mixer is not initialized.');
+      }
+      mixer.startMonitoring?.();
+      return mixer.getSnapshot();
+    },
+
+    'jarvis:audio-set-master-volume': async (event, rawVolumePct) => {
+      assertTrusted(event);
+      const valid = validateVolumePct(rawVolumePct);
+      if (!valid.valid) return { ok: false, error: valid.error };
+      const mixer = typeof getAudioMixer === 'function' ? getAudioMixer() : null;
+      if (!mixer) return { ok: false, error: 'Native audio mixer unavailable.' };
+      return mixer.setMasterVolume(valid.value);
+    },
+
+    'jarvis:audio-set-master-mute': async (event, rawMuted) => {
+      assertTrusted(event);
+      const valid = validateBooleanFlag(rawMuted, 'Muted');
+      if (!valid.valid) return { ok: false, error: valid.error };
+      const mixer = typeof getAudioMixer === 'function' ? getAudioMixer() : null;
+      if (!mixer) return { ok: false, error: 'Native audio mixer unavailable.' };
+      return mixer.setMasterMute(valid.value);
+    },
+
+    'jarvis:audio-set-default-device': async (event, rawFlow, rawDeviceId) => {
+      assertTrusted(event);
+      const validFlow = validateAudioFlow(rawFlow);
+      if (!validFlow.valid) return { ok: false, error: validFlow.error };
+      const validDeviceId = validateAudioDeviceId(rawDeviceId);
+      if (!validDeviceId.valid) return { ok: false, error: validDeviceId.error };
+      const mixer = typeof getAudioMixer === 'function' ? getAudioMixer() : null;
+      if (!mixer) return { ok: false, error: 'Native audio mixer unavailable.' };
+      return mixer.setDefaultDevice(validFlow.value, validDeviceId.value);
+    },
+
+    'jarvis:audio-set-session-volume': async (event, rawSessionId, rawVolumePct) => {
+      assertTrusted(event);
+      const validSession = validateAudioSessionId(rawSessionId);
+      if (!validSession.valid) return { ok: false, error: validSession.error };
+      const validVol = validateVolumePct(rawVolumePct);
+      if (!validVol.valid) return { ok: false, error: validVol.error };
+      const mixer = typeof getAudioMixer === 'function' ? getAudioMixer() : null;
+      if (!mixer) return { ok: false, error: 'Native audio mixer unavailable.' };
+      return mixer.setSessionVolume(validSession.value, validVol.value);
+    },
+
+    'jarvis:audio-set-session-mute': async (event, rawSessionId, rawMuted) => {
+      assertTrusted(event);
+      const validSession = validateAudioSessionId(rawSessionId);
+      if (!validSession.valid) return { ok: false, error: validSession.error };
+      const validMute = validateBooleanFlag(rawMuted, 'Muted');
+      if (!validMute.valid) return { ok: false, error: validMute.error };
+      const mixer = typeof getAudioMixer === 'function' ? getAudioMixer() : null;
+      if (!mixer) return { ok: false, error: 'Native audio mixer unavailable.' };
+      return mixer.setSessionMute(validSession.value, validMute.value);
     },
   };
 }

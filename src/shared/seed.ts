@@ -266,6 +266,14 @@ export function createInitialState(): OpenJarvisState {
       ollamaUrl: 'http://127.0.0.1:11434',
       activeLocalModelId: '',
       activeCloudModelId: 'gemini-helium',
+      selectionMode: 'auto',
+      manualModelId: null,
+      manualProvider: null,
+      ollamaKeepAlive: '5m',
+      defaultContextWindow: 8192,
+      lastOllamaStatus: 'unknown',
+      lastOllamaError: null,
+      lastOllamaProbeAt: null,
       hardwareProfile: {
         os: 'Auto-detecting OS',
         gpu: 'Auto-detecting GPU',
@@ -855,6 +863,8 @@ export function createInitialState(): OpenJarvisState {
       mode: 'standard',
       reducedMotion: false,
       showRoutingExplanation: true,
+      selectedAgentId: 'agent-main',
+      colorScheme: 'dark',
     },
     performanceProfile: 'balanced',
   };

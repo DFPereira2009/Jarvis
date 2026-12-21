@@ -81,6 +81,17 @@ The repository provides an end-to-end Windows PowerShell smoke test suite at `sc
 
 ---
 
+## Native Windows System Audio Mixer
+
+When running in the Windows Electron desktop shell, `electron/audio-mixer.cjs` exposes real OS audio telemetry and controls to the Dashboard via `window.jarvisDesktop`:
+
+- **Endpoints & Master Volume/Mute**: Uses Windows Core Audio (`IMMDeviceEnumerator`, `IAudioEndpointVolume`, `IMMNotificationClient`) to enumerate real `render` (playback) and `capture` (recording) endpoints, track active default devices, read/write master output volume and mute state, and push live hardware/device-change notifications to the UI.
+- **Per-Application Sessions**: Enumerates active Windows audio sessions via `IAudioSessionManager2` / `ISimpleAudioVolume` with process display names, volume levels, and per-session mute toggles.
+- **Default Device Switching**: Uses the Windows `IPolicyConfig` COM interface when exposed by the host OS build; if unavailable on a specific Windows version, capability flags report `setDefaultPlayback: false` / `setDefaultRecording: false` cleanly rather than failing silently.
+- **Automated Verification Scope**: Unit tests in `electron/electron.test.cjs` verify IPC/preload validation, JSON-RPC worker framing, state normalization, change events, and unsupported fallback; live Windows hardware integration must be exercised on a Windows 10/11 desktop host.
+
+---
+
 ## Publishing an Official Release (Maintainers) {#publishing-an-official-release}
 
 GitHub Actions automatically builds, verifies, checksums, and publishes Windows installers on Windows runners (`windows-latest`):

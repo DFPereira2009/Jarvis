@@ -61,6 +61,148 @@ export function classifyTaskComplexity(text: string, hasImage = false): TaskComp
   return 'standard';
 }
 
+export interface ModelMemoryEstimate {
+  estimatedRamGb: number;
+  estimatedVramGb: number;
+  kvCacheGb: number;
+  vramVerified: boolean;
+  compatibility: 'recommended' | 'compatible' | 'tight' | 'incompatible' | 'unknown';
+  reason: string;
+}
+
+export function estimateModelMemoryRequirement(
+  model: Pick<
+    ModelInfo,
+    'id' | 'provider' | 'sizeGb' | 'vramRequiredGb' | 'ramRequiredGb' | 'contextLength' | 'quantization'
+  >,
+  hardware: {
+    vramGb: number;
+    ramGb: number;
+    vramMeasured?: boolean;
+    vramFreeGb?: number | null;
+    availableRamGb?: number | null;
+  },
+  contextWindow?: number
+): ModelMemoryEstimate {
+  if (model.provider === 'cloud') {
+    return {
+      estimatedRamGb: 0,
+      estimatedVramGb: 0,
+      kvCacheGb: 0,
+      vramVerified: false,
+      compatibility: 'compatible',
+      reason: 'Runs remotely on cloud infrastructure; no local GPU/RAM weights required.',
+    };
+  }
+
+  const weightGb =
+    model.sizeGb > 0
+      ? model.sizeGb
+      : model.vramRequiredGb > 0
+        ? Number((model.vramRequiredGb * 0.85).toFixed(1))
+        : model.ramRequiredGb > 0
+          ? Number((model.ramRequiredGb * 0.65).toFixed(1))
+          : 0;
+
+  if (weightGb <= 0) {
+    return {
+      estimatedRamGb: model.ramRequiredGb > 0 ? model.ramRequiredGb : 0,
+      estimatedVramGb: 0,
+      kvCacheGb: 0,
+      vramVerified: false,
+      compatibility: 'unknown',
+      reason: 'Model size metadata is unavailable; refresh Ollama to inspect real memory requirements.',
+    };
+  }
+
+  const effectiveCtx = Math.max(
+    512,
+    Math.min(131072, contextWindow ?? (model.contextLength > 0 ? Math.min(model.contextLength, 8192) : 4096))
+  );
+  // Rough KV-cache + runtime overhead estimate scaled by model weight & context length
+  const kvCacheGb = Number(Math.max(0.3, (effectiveCtx / 8192) * Math.max(0.6, weightGb * 0.16)).toFixed(1));
+  const estimatedRamGb = Number(Math.max(model.ramRequiredGb || 0, weightGb + kvCacheGb + 0.8).toFixed(1));
+  const estimatedVramGb = hardware.vramGb > 0 ? Number((weightGb + kvCacheGb).toFixed(1)) : 0;
+
+  const vramMeasured = Boolean(hardware.vramMeasured && hardware.vramGb > 0);
+  const effectiveVramBudget =
+    vramMeasured && typeof hardware.vramFreeGb === 'number' && hardware.vramFreeGb > 0
+      ? hardware.vramFreeGb
+      : hardware.vramGb;
+  const effectiveRamBudget =
+    typeof hardware.availableRamGb === 'number' && hardware.availableRamGb > 0
+      ? Math.max(hardware.availableRamGb, hardware.ramGb * 0.55)
+      : hardware.ramGb;
+
+  if (vramMeasured && effectiveVramBudget >= estimatedVramGb + 1.2) {
+    return {
+      estimatedRamGb,
+      estimatedVramGb,
+      kvCacheGb,
+      vramVerified: true,
+      compatibility: 'recommended',
+      reason: `Fits measured VRAM (~${estimatedVramGb} GB est. incl. ${effectiveCtx} ctx vs ${effectiveVramBudget.toFixed(1)} GB VRAM).`,
+    };
+  }
+
+  if (vramMeasured && effectiveVramBudget >= estimatedVramGb) {
+    return {
+      estimatedRamGb,
+      estimatedVramGb,
+      kvCacheGb,
+      vramVerified: true,
+      compatibility: 'tight',
+      reason: `Tight VRAM fit (~${estimatedVramGb} GB est. vs ${effectiveVramBudget.toFixed(1)} GB measured VRAM); consider lower context or closing GPU apps.`,
+    };
+  }
+
+  if (hardware.ramGb > 0 && estimatedRamGb > hardware.ramGb * 0.92) {
+    return {
+      estimatedRamGb,
+      estimatedVramGb,
+      kvCacheGb,
+      vramVerified: vramMeasured,
+      compatibility: 'incompatible',
+      reason: `Requires ~${estimatedRamGb} GB est. RAM (weights ${weightGb.toFixed(1)} GB + KV ${kvCacheGb} GB), exceeding ${hardware.ramGb.toFixed(1)} GB system RAM.`,
+    };
+  }
+
+  if (hardware.vramGb > 0 && !vramMeasured) {
+    const fitsRam = effectiveRamBudget >= estimatedRamGb;
+    return {
+      estimatedRamGb,
+      estimatedVramGb,
+      kvCacheGb,
+      vramVerified: false,
+      compatibility: fitsRam ? 'compatible' : 'tight',
+      reason: `VRAM availability is unverified; estimated ~${estimatedVramGb} GB VRAM or ~${estimatedRamGb} GB system RAM (incl. ${effectiveCtx} ctx).`,
+    };
+  }
+
+  if (effectiveRamBudget >= estimatedRamGb + 2) {
+    return {
+      estimatedRamGb,
+      estimatedVramGb: 0,
+      kvCacheGb,
+      vramVerified: false,
+      compatibility: hardware.vramGb > 0 ? 'compatible' : 'recommended',
+      reason:
+        hardware.vramGb > 0
+          ? `Exceeds measured VRAM; CPU/RAM offload viable (~${estimatedRamGb} GB est. vs ${hardware.ramGb.toFixed(1)} GB RAM).`
+          : `Fits system RAM for CPU inference (~${estimatedRamGb} GB est. vs ${hardware.ramGb.toFixed(1)} GB RAM).`,
+    };
+  }
+
+  return {
+    estimatedRamGb,
+    estimatedVramGb,
+    kvCacheGb,
+    vramVerified: vramMeasured,
+    compatibility: 'tight',
+    reason: `Memory headroom is tight (~${estimatedRamGb} GB est. vs ${effectiveRamBudget.toFixed(1)} GB available RAM).`,
+  };
+}
+
 export function selectModelRoute(
   text: string,
   models: ModelInfo[],
@@ -89,6 +231,148 @@ export function selectModelRoute(
   const sensitiveDetected = [...sensitiveSet];
   const vramBudget = config.hardwareProfile.vramGb;
   const ramBudget = config.hardwareProfile.ramGb;
+  const selectionMode: 'auto' | 'manual' = config.selectionMode === 'manual' ? 'manual' : 'auto';
+
+  // Strict MANUAL selection mode: NEVER silently substitute another model.
+  if (selectionMode === 'manual') {
+    const manualId =
+      options.preferredModelId ||
+      config.manualModelId ||
+      (config.manualProvider === 'cloud' ? config.activeCloudModelId : config.activeLocalModelId);
+
+    if (!manualId) {
+      return {
+        provider: 'blocked',
+        modelId: 'none',
+        modelName: 'No manual model selected',
+        complexity,
+        selectionMode: 'manual',
+        errorCode: 'invalid_config',
+        fallbackApplied: false,
+        reason: 'Manual mode is active, but no model is selected. Pick a model in AI Control Center or switch to Automatic.',
+        requiresConsent: false,
+        sensitiveDetected,
+        estimatedVramGb: 0,
+      };
+    }
+
+    const manualModel = models.find((m) => m.id === manualId);
+    if (!manualModel) {
+      return {
+        provider: 'blocked',
+        modelId: manualId,
+        modelName: manualId,
+        complexity,
+        selectionMode: 'manual',
+        errorCode: 'model_not_found',
+        fallbackApplied: false,
+        reason: `Manually selected model "${manualId}" is not available. Refresh Ollama or choose another model — Jarvis will not silently replace it.`,
+        requiresConsent: false,
+        sensitiveDetected,
+        estimatedVramGb: 0,
+      };
+    }
+
+    if (manualModel.provider === 'ollama') {
+      if (config.lastOllamaStatus === 'offline' || manualModel.availabilityStatus === 'offline') {
+        return {
+          provider: 'blocked',
+          modelId: manualModel.id,
+          modelName: manualModel.name,
+          complexity,
+          selectionMode: 'manual',
+          errorCode: 'connection_failed',
+          fallbackApplied: false,
+          reason: `Manually selected local model "${manualModel.name}" cannot run because Ollama is offline at ${config.ollamaUrl}.`,
+          requiresConsent: false,
+          sensitiveDetected,
+          estimatedVramGb: manualModel.vramRequiredGb,
+        };
+      }
+      if (!manualModel.installed) {
+        return {
+          provider: 'blocked',
+          modelId: manualModel.id,
+          modelName: manualModel.name,
+          complexity,
+          selectionMode: 'manual',
+          errorCode: 'not_installed',
+          fallbackApplied: false,
+          reason: `Manually selected model "${manualModel.id}" is not installed in Ollama. Run \`ollama pull ${manualModel.id}\` and refresh.`,
+          requiresConsent: false,
+          sensitiveDetected,
+          estimatedVramGb: manualModel.vramRequiredGb,
+        };
+      }
+      const estimate = estimateModelMemoryRequirement(
+        manualModel,
+        { vramGb: vramBudget, ramGb: ramBudget, vramMeasured: manualModel.vramVerified },
+        config.defaultContextWindow
+      );
+      return {
+        provider: 'ollama',
+        modelId: manualModel.id,
+        modelName: manualModel.name,
+        complexity,
+        selectionMode: 'manual',
+        fallbackApplied: false,
+        compatibility: estimate.compatibility,
+        memoryEstimateGb: estimate.estimatedRamGb,
+        reason: `Manual selection: using ${manualModel.name} (${estimate.reason})`,
+        requiresConsent: false,
+        sensitiveDetected,
+        estimatedVramGb: estimate.estimatedVramGb,
+      };
+    }
+
+    // Manual cloud model
+    if (!config.cloudEnabled) {
+      return {
+        provider: 'blocked',
+        modelId: manualModel.id,
+        modelName: manualModel.name,
+        complexity,
+        selectionMode: 'manual',
+        errorCode: 'policy_blocked',
+        fallbackApplied: false,
+        reason: `Manual cloud model "${manualModel.name}" is blocked because Cloud Fallback is disabled in AI Control Center.`,
+        requiresConsent: false,
+        sensitiveDetected,
+        estimatedVramGb: 0,
+      };
+    }
+
+    if (config.requireSensitiveConsent && sensitiveDetected.length > 0 && !options.consentGranted) {
+      return {
+        provider: 'blocked',
+        modelId: manualModel.id,
+        modelName: manualModel.name,
+        complexity,
+        selectionMode: 'manual',
+        errorCode: 'policy_blocked',
+        fallbackApplied: false,
+        reason: `Paused before cloud transmission to ${manualModel.name}: detected ${sensitiveDetected.join(', ')}. Explicit user authorization is required.`,
+        requiresConsent: true,
+        sensitiveDetected,
+        estimatedVramGb: 0,
+      };
+    }
+
+    return {
+      provider: 'cloud',
+      modelId: manualModel.id,
+      modelName: manualModel.name,
+      complexity,
+      selectionMode: 'manual',
+      fallbackApplied: false,
+      compatibility: 'compatible',
+      memoryEstimateGb: 0,
+      reason: `Manual selection: using cloud model ${manualModel.name}.`,
+      requiresConsent: false,
+      sensitiveDetected,
+      estimatedVramGb: 0,
+    };
+  }
 
   const localCandidates = models
     .filter((m) => m.provider === 'ollama' && m.installed)
@@ -110,6 +394,8 @@ export function selectModelRoute(
         modelId: preferred.id,
         modelName: preferred.name,
         complexity,
+        selectionMode: 'auto',
+        fallbackApplied: false,
         reason: `Explicitly assigned local model (${preferred.vramRequiredGb} GB VRAM within ${vramBudget > 0 ? `${vramBudget} GB VRAM` : `${ramBudget} GB system RAM`} budget).`,
         requiresConsent: false,
         sensitiveDetected,
@@ -122,6 +408,9 @@ export function selectModelRoute(
         modelId: preferred.id,
         modelName: preferred.name,
         complexity,
+        selectionMode: 'auto',
+        errorCode: 'policy_blocked',
+        fallbackApplied: false,
         reason: 'Cloud provider is disabled by local-first policy. Enable cloud fallback in AI Control Center.',
         requiresConsent: false,
         sensitiveDetected,
@@ -152,11 +441,20 @@ export function selectModelRoute(
   }
 
   if (chosenLocal) {
+    const estimate = estimateModelMemoryRequirement(
+      chosenLocal,
+      { vramGb: vramBudget, ramGb: ramBudget, vramMeasured: chosenLocal.vramVerified },
+      config.defaultContextWindow
+    );
     return {
       provider: 'ollama',
       modelId: chosenLocal.id,
       modelName: chosenLocal.name,
       complexity,
+      selectionMode: 'auto',
+      fallbackApplied: false,
+      compatibility: estimate.compatibility,
+      memoryEstimateGb: estimate.estimatedRamGb,
       reason: `Local-first route: ${chosenLocal.name} handles ${complexity} tasks locally using ~${chosenLocal.vramRequiredGb} GB / ${vramBudget} GB VRAM.`,
       requiresConsent: false,
       sensitiveDetected,
@@ -175,6 +473,9 @@ export function selectModelRoute(
       modelId: 'none',
       modelName: 'No eligible model',
       complexity,
+      selectionMode: 'auto',
+      errorCode: config.lastOllamaStatus === 'offline' ? 'connection_failed' : 'not_installed',
+      fallbackApplied: false,
       reason: options.hasImage
         ? 'No local vision model fits current filters and cloud fallback is disabled.'
         : 'Local-first policy blocked cloud execution because cloud providers are disabled.',
@@ -190,6 +491,9 @@ export function selectModelRoute(
       modelId: cloudModel.id,
       modelName: cloudModel.name,
       complexity,
+      selectionMode: 'auto',
+      errorCode: 'policy_blocked',
+      fallbackApplied: false,
       reason: `Paused before cloud transmission: detected ${sensitiveDetected.join(', ')}. Explicit user authorization is required.`,
       requiresConsent: true,
       sensitiveDetected,
@@ -202,6 +506,10 @@ export function selectModelRoute(
     modelId: cloudModel.id,
     modelName: cloudModel.name,
     complexity,
+    selectionMode: 'auto',
+    fallbackApplied: config.preferLocal,
+    compatibility: 'compatible',
+    memoryEstimateGb: 0,
     reason:
       sensitiveDetected.length > 0
         ? `Cloud provider authorized by user for ${complexity} task via ${cloudModel.name}.`

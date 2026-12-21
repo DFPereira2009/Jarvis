@@ -22,6 +22,25 @@ export function useOpenJarvis() {
   const [wsConnected, setWsConnected] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  const [lastChatError, setLastChatError] = useState<{
+    message: string;
+    errorCode?: string;
+    retryable: boolean;
+  } | null>(null);
+  const lastFailedRef = useRef<{
+    text: string;
+    options: {
+      source?: 'desktop' | 'android' | 'voice';
+      agentId?: string;
+      consentToken?: string;
+      consentDenied?: boolean;
+      imageBase64?: string;
+      imageMimeType?: string;
+      attachmentName?: string;
+    };
+  } | null>(null);
+  const chatAbortRef = useRef<AbortController | null>(null);
+  const inFlightSendRef = useRef(false);
   const wsRef = useRef<WebSocket | null>(null);
 
   const isAuthenticated = Boolean(authStatus?.authenticated);
@@ -286,6 +305,20 @@ export function useOpenJarvis() {
     await refreshAuthStatus();
   }, [clearProtectedState, refreshAuthStatus]);
 
+  const cancelCommand = useCallback(() => {
+    if (chatAbortRef.current) {
+      chatAbortRef.current.abort('Request cancelled by user.');
+      chatAbortRef.current = null;
+    }
+    inFlightSendRef.current = false;
+    setSending(false);
+    setLastChatError({
+      message: 'Request cancelled by user.',
+      errorCode: 'aborted',
+      retryable: true,
+    });
+  }, []);
+
   const sendCommand = useCallback(
     async (
       text: string,
@@ -299,17 +332,27 @@ export function useOpenJarvis() {
         attachmentName?: string;
       } = {}
     ) => {
+      if (inFlightSendRef.current) {
+        return { error: 'A request is already in progress. Wait or cancel it before sending another.' };
+      }
+      inFlightSendRef.current = true;
+      const controller = new AbortController();
+      chatAbortRef.current = controller;
       setSending(true);
       setError(null);
+      setLastChatError(null);
       try {
         const resp = await apiFetch('/api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
           body: JSON.stringify({ text, ...options }),
         });
         const data = (await resp.json()) as {
           state?: OpenJarvisState;
           error?: string;
+          errorCode?: string;
+          retryable?: boolean;
           code?: string;
           consentChallenge?: { consentToken: string; expiresAt: string; sensitiveCategories: string[]; reason: string };
           message?: { text?: string };
@@ -317,18 +360,48 @@ export function useOpenJarvis() {
         if (data.state) setState(data.state);
         if (!resp.ok && data.error && !data.consentChallenge) {
           setError(data.error);
+          setLastChatError({
+            message: data.error,
+            errorCode: data.errorCode,
+            retryable: data.retryable !== false,
+          });
+          lastFailedRef.current = { text, options };
+        } else if (resp.ok) {
+          lastFailedRef.current = null;
+          setLastChatError(null);
         }
         return data;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Failed to send command.';
+        const isAbort = err instanceof Error && err.name === 'AbortError';
+        const msg = isAbort
+          ? 'Request cancelled by user.'
+          : err instanceof Error
+            ? err.message
+            : 'Failed to send command.';
         setError(msg);
-        return { error: msg };
+        setLastChatError({
+          message: msg,
+          errorCode: isAbort ? 'aborted' : 'connection_failed',
+          retryable: true,
+        });
+        lastFailedRef.current = { text, options };
+        return { error: msg, errorCode: isAbort ? 'aborted' : 'connection_failed', retryable: true };
       } finally {
+        if (chatAbortRef.current === controller) {
+          chatAbortRef.current = null;
+        }
+        inFlightSendRef.current = false;
         setSending(false);
       }
     },
     []
   );
+
+  const retryLastCommand = useCallback(async () => {
+    const prev = lastFailedRef.current;
+    if (!prev) return { error: 'No previous failed request to retry.' };
+    return sendCommand(prev.text, prev.options);
+  }, [sendCommand]);
 
   const decideApproval = useCallback(
     async (
@@ -614,7 +687,10 @@ export function useOpenJarvis() {
     error,
     setError,
     sending,
+    lastChatError,
     sendCommand,
+    cancelCommand,
+    retryLastCommand,
     decideApproval,
     cancelApproval,
     cancelAutomation,

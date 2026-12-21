@@ -14,6 +14,9 @@ export interface DetectedGpuInfo {
   vendor: GpuVendor;
   model: string;
   vramGb: number;
+  vramUsedGb?: number | null;
+  vramFreeGb?: number | null;
+  vramMeasured?: boolean;
   dedicated: boolean;
   driverVersion: string | null;
   backends: AccelerationBackend[];
@@ -120,23 +123,39 @@ export async function detectGpuInfo(options: {
   try {
     const { stdout } = await exec(
       'nvidia-smi',
-      ['--query-gpu=name,memory.total,driver_version', '--format=csv,noheader,nounits'],
+      ['--query-gpu=name,memory.total,memory.used,memory.free,driver_version', '--format=csv,noheader,nounits'],
       3000
     );
     const firstLine = stdout.trim().split(/\r?\n/).find(Boolean);
     if (firstLine) {
-      const [rawName, rawMemMb, rawDriver] = firstLine.split(',').map((s) => s.trim());
-      const memMb = Number(rawMemMb);
-      const vramGb = Number.isFinite(memMb) && memMb > 0 ? Number((memMb / 1024).toFixed(1)) : 0;
+      const parts = firstLine.split(',').map((s) => s.trim());
+      const [rawName, rawTotalMb, rawUsedMb, rawFreeMb, rawDriver] =
+        parts.length >= 5 ? parts : [parts[0], parts[1], '', '', parts[2]];
+      const totalMb = Number(rawTotalMb);
+      const usedMb = Number(rawUsedMb);
+      const freeMb = Number(rawFreeMb);
+      const vramGb = Number.isFinite(totalMb) && totalMb > 0 ? Number((totalMb / 1024).toFixed(1)) : 0;
+      const hasUsedFree =
+        rawUsedMb !== '' &&
+        rawFreeMb !== '' &&
+        Number.isFinite(usedMb) &&
+        Number.isFinite(freeMb) &&
+        usedMb >= 0 &&
+        freeMb >= 0;
       return {
         vendor: 'nvidia',
         model: rawName || 'NVIDIA GPU',
         vramGb,
+        vramUsedGb: hasUsedFree ? Number((usedMb / 1024).toFixed(1)) : null,
+        vramFreeGb: hasUsedFree ? Number((freeMb / 1024).toFixed(1)) : null,
+        vramMeasured: vramGb > 0 && hasUsedFree,
         dedicated: vramGb > 0,
         driverVersion: rawDriver || null,
         backends: inferBackends('nvidia', platform, true),
         detectionStatus: 'detected',
-        note: 'Detected via nvidia-smi.',
+        note: hasUsedFree
+          ? 'Detected via nvidia-smi (live total/used/free VRAM measured).'
+          : 'Detected via nvidia-smi (total VRAM only; free VRAM unverified).',
       };
     }
   } catch {
@@ -187,11 +206,14 @@ export async function detectGpuInfo(options: {
             vendor: top.vendor,
             model: top.name,
             vramGb: top.vramGb,
+            vramUsedGb: null,
+            vramFreeGb: null,
+            vramMeasured: false,
             dedicated,
             driverVersion: top.driver,
             backends: inferBackends(top.vendor, 'win32', dedicated),
             detectionStatus: 'detected',
-            note: 'Detected via Windows VideoController CIM.',
+            note: 'Detected via Windows VideoController CIM (free VRAM not measured by WMI).',
           };
         }
       }
@@ -274,6 +296,19 @@ export async function detectGpuInfo(options: {
         } catch {
           // ignore
         }
+        let vramUsedGb: number | null = null;
+        let vramFreeGb: number | null = null;
+        let vramMeasured = false;
+        try {
+          const usedBytes = Number(readText(`/sys/class/drm/${card}/device/mem_info_vram_used`).trim());
+          if (vramGb > 0 && Number.isFinite(usedBytes) && usedBytes >= 0) {
+            vramUsedGb = Number((usedBytes / 1024 ** 3).toFixed(1));
+            vramFreeGb = Number(Math.max(0, vramGb - vramUsedGb).toFixed(1));
+            vramMeasured = true;
+          }
+        } catch {
+          // mem_info_vram_used not available on all drivers
+        }
         if (vendor !== 'unknown') {
           const dedicated = vramGb >= 2;
           return {
@@ -285,11 +320,16 @@ export async function detectGpuInfo(options: {
                   ? 'NVIDIA GPU (Linux DRM)'
                   : 'Intel Graphics (Linux DRM)',
             vramGb,
+            vramUsedGb,
+            vramFreeGb,
+            vramMeasured,
             dedicated,
             driverVersion: null,
             backends: inferBackends(vendor, 'linux', dedicated),
             detectionStatus: 'detected',
-            note: 'Detected via Linux DRM sysfs.',
+            note: vramMeasured
+              ? 'Detected via Linux DRM sysfs (total/used/free VRAM measured).'
+              : 'Detected via Linux DRM sysfs (free VRAM unverified).',
           };
         }
       }
@@ -302,6 +342,9 @@ export async function detectGpuInfo(options: {
     vendor: 'unknown',
     model: 'CPU / Integrated Fallback',
     vramGb: 0,
+    vramUsedGb: null,
+    vramFreeGb: null,
+    vramMeasured: false,
     dedicated: false,
     driverVersion: null,
     backends: ['cpu'],

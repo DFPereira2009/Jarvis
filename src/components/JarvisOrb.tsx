@@ -8,6 +8,13 @@ interface JarvisOrbProps {
   audioLevel?: number;
   compact?: boolean;
   reducedMotion?: boolean;
+  agentPalette?: {
+    core: number;
+    glow: number;
+    secondary: number;
+    halo: number;
+  };
+  agentLabel?: string;
 }
 
 const STATE_PALETTES: Record<
@@ -155,11 +162,14 @@ export function JarvisOrb({
   audioLevel = 0,
   compact = false,
   reducedMotion = false,
+  agentPalette,
+  agentLabel = 'Jarvis',
 }: JarvisOrbProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const stateRef = useRef<JarvisState>(state);
   const audioRef = useRef<number>(audioLevel);
   const reducedRef = useRef<boolean>(reducedMotion);
+  const agentPaletteRef = useRef(agentPalette);
 
   useEffect(() => {
     stateRef.current = state;
@@ -172,6 +182,10 @@ export function JarvisOrb({
   useEffect(() => {
     reducedRef.current = reducedMotion;
   }, [reducedMotion]);
+
+  useEffect(() => {
+    agentPaletteRef.current = agentPalette;
+  }, [agentPalette]);
 
   useEffect(() => {
     const mount = containerRef.current;
@@ -497,14 +511,25 @@ export function JarvisOrb({
       lastTime = now;
       elapsed += delta;
 
-      const palette = STATE_PALETTES[stateRef.current] ?? STATE_PALETTES.IDLE;
-      const speedMul = reducedRef.current ? 0.1 : palette.speed;
+      const basePalette = STATE_PALETTES[stateRef.current] ?? STATE_PALETTES.IDLE;
+      const customPalette = agentPaletteRef.current;
+      const useAgentTint =
+        Boolean(customPalette) &&
+        stateRef.current !== 'ERROR' &&
+        stateRef.current !== 'EXECUTING';
+      const activeCore = useAgentTint && customPalette ? customPalette.core : basePalette.core;
+      const activeGlow = useAgentTint && customPalette ? customPalette.glow : basePalette.glow;
+      const activeSecondary =
+        useAgentTint && customPalette ? customPalette.secondary : basePalette.secondary;
+      const activeHalo = useAgentTint && customPalette ? customPalette.halo : basePalette.halo;
+
+      const speedMul = reducedRef.current ? 0.1 : basePalette.speed;
       const audioBoost = audioRef.current * 0.2;
 
-      _targetCore.setHex(palette.core);
-      _targetGlow.setHex(palette.glow);
-      _targetSecondary.setHex(palette.secondary);
-      _targetHalo.setHex(palette.halo);
+      _targetCore.setHex(activeCore);
+      _targetGlow.setHex(activeGlow);
+      _targetSecondary.setHex(activeSecondary);
+      _targetHalo.setHex(activeHalo);
 
       const lerpAlpha = Math.min(1, delta * 3.8);
       nucleusMat.color.lerp(_targetCore, lerpAlpha);
@@ -521,9 +546,9 @@ export function JarvisOrb({
       outerHaloMat.color.lerp(_targetHalo, lerpAlpha);
 
       // Gentle breathing energy pulse
-      const pulseScale = 1 + Math.sin(elapsed * 2.1) * palette.pulse + audioBoost;
+      const pulseScale = 1 + Math.sin(elapsed * 2.1) * basePalette.pulse + audioBoost;
       nucleus.scale.setScalar(THREE.MathUtils.damp(nucleus.scale.x, pulseScale, 6, delta));
-      const shellScale = 1 + Math.sin(elapsed * 1.6 + 0.6) * (palette.pulse * 0.9) + audioBoost * 1.1;
+      const shellScale = 1 + Math.sin(elapsed * 1.6 + 0.6) * (basePalette.pulse * 0.9) + audioBoost * 1.1;
       coreShell.scale.setScalar(THREE.MathUtils.damp(coreShell.scale.x, shellScale, 5, delta));
 
       const targetGlowScale = 3.0 + Math.sin(elapsed * 1.8) * 0.16 + audioBoost * 1.2;
@@ -622,12 +647,15 @@ export function JarvisOrb({
       ref={containerRef}
       data-testid="jarvis-orb"
       data-state={state}
-      className={
+      data-compact={compact ? 'true' : 'false'}
+      className={`${
+        reducedMotion ? '' : 'transition-all duration-500 ease-out '
+      }${
         compact
-          ? 'h-48 w-48 shrink-0'
-          : 'h-[300px] w-full max-w-[420px] sm:h-[340px] xl:h-[365px]'
-      }
-      aria-label={`Jarvis Arc Reactor core in ${state} state`}
+          ? 'h-44 w-44 sm:h-48 sm:w-48 shrink-0'
+          : 'h-[280px] w-full max-w-[400px] sm:h-[320px] xl:h-[350px]'
+      }`}
+      aria-label={`${agentLabel} core in ${state} state`}
     />
   );
 }

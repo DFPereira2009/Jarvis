@@ -10,7 +10,7 @@ import type {
 } from '../../src/shared/types';
 import type { SecretStore } from '../config/secret-store';
 import type { LocalStore } from '../store';
-import type { PrinterAdapter, PrinterTestResult } from './adapter';
+import type { PrinterAdapter, PrinterGcodeUploadResult, PrinterTestResult } from './adapter';
 import { discoverLanPrinters } from './discovery';
 import {
   createPrinterAdapter,
@@ -468,6 +468,42 @@ export class PrinterManager {
     );
     this.onBroadcast(this.getSnapshots());
     return auth;
+  }
+
+  public async uploadGcodeToPrinter(
+    id: string,
+    filename: string,
+    content: Buffer,
+    confirmed: boolean,
+    options: { emergencyStop?: boolean; startAfterUpload?: boolean } = {}
+  ): Promise<PrinterGcodeUploadResult | null> {
+    const profile = this.getProfile(id);
+    if (!profile) return null;
+    const adapter = this.ensureAdapter(profile);
+    if (!adapter.uploadGcodeFile) {
+      const denied: PrinterGcodeUploadResult = {
+        allowed: false,
+        code: 'UNSUPPORTED_CAPABILITY',
+        requiredLevel: 2,
+        reason: `Printer protocol "${profile.provider}" does not support G-code upload.`,
+      };
+      this.store.addAudit('Printer Service', 'printer_upload_gcode', 2, 'blocked', `${profile.name}: ${denied.reason}`);
+      return denied;
+    }
+    const result = await adapter.uploadGcodeFile(filename, content, {
+      confirmed,
+      emergencyStop: options.emergencyStop ?? this.store.getState().emergencyStop,
+      startAfterUpload: options.startAfterUpload,
+    });
+    this.store.addAudit(
+      'Printer Service',
+      'printer_upload_gcode',
+      result.requiredLevel,
+      result.allowed ? 'allowed' : 'blocked',
+      `${profile.name}: ${result.reason}`
+    );
+    this.onBroadcast(this.getSnapshots());
+    return result;
   }
 
   public shutdown(): void {

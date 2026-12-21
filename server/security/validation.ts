@@ -313,7 +313,13 @@ export function validateVoiceSettingsPatch(raw: unknown): ValidationResult<Parti
 export function validateAppearancePatch(raw: unknown): ValidationResult<Partial<AppearanceSettings>> {
   const res = assertPlainObject(raw);
   if (!res.ok) return res;
-  const allowed = new Set(['mode', 'reducedMotion', 'showRoutingExplanation']);
+  const allowed = new Set([
+    'mode',
+    'reducedMotion',
+    'showRoutingExplanation',
+    'selectedAgentId',
+    'colorScheme',
+  ]);
   const err = hasForbiddenKeys(res.value, allowed);
   if (err) return { ok: false, error: err };
 
@@ -334,6 +340,20 @@ export function validateAppearancePatch(raw: unknown): ValidationResult<Partial<
     if (!r.ok) return r;
     out.showRoutingExplanation = r.value;
   }
+  if ('selectedAgentId' in res.value) {
+    const r = asBoundedString(res.value.selectedAgentId, 'selectedAgentId', 80, 1);
+    if (!r.ok) return r;
+    if (!/^[a-zA-Z0-9_-]+$/.test(r.value)) {
+      return { ok: false, error: 'selectedAgentId contains unsupported characters.' };
+    }
+    out.selectedAgentId = r.value;
+  }
+  if ('colorScheme' in res.value) {
+    if (res.value.colorScheme !== 'dark' && res.value.colorScheme !== 'light') {
+      return { ok: false, error: 'appearance.colorScheme must be dark or light.' };
+    }
+    out.colorScheme = res.value.colorScheme;
+  }
   return { ok: true, value: out };
 }
 
@@ -349,6 +369,11 @@ export function validateRoutingConfigPatch(raw: unknown): ValidationResult<Recor
     'ollamaUrl',
     'activeLocalModelId',
     'activeCloudModelId',
+    'selectionMode',
+    'manualModelId',
+    'manualProvider',
+    'ollamaKeepAlive',
+    'defaultContextWindow',
   ]);
   const err = hasForbiddenKeys(res.value, allowed);
   if (err) return { ok: false, error: err };
@@ -375,6 +400,46 @@ export function validateRoutingConfigPatch(raw: unknown): ValidationResult<Recor
       if (!r.ok) return r;
       out[key] = r.value;
     }
+  }
+  if ('selectionMode' in res.value) {
+    if (res.value.selectionMode !== 'auto' && res.value.selectionMode !== 'manual') {
+      return { ok: false, error: 'selectionMode must be "auto" or "manual".' };
+    }
+    out.selectionMode = res.value.selectionMode;
+  }
+  if ('manualModelId' in res.value) {
+    if (res.value.manualModelId === null) {
+      out.manualModelId = null;
+    } else {
+      const r = asBoundedString(res.value.manualModelId, 'manualModelId', 120, 0);
+      if (!r.ok) return r;
+      out.manualModelId = r.value || null;
+    }
+  }
+  if ('manualProvider' in res.value) {
+    if (
+      res.value.manualProvider !== null &&
+      res.value.manualProvider !== 'ollama' &&
+      res.value.manualProvider !== 'cloud'
+    ) {
+      return { ok: false, error: 'manualProvider must be "ollama", "cloud", or null.' };
+    }
+    out.manualProvider = res.value.manualProvider;
+  }
+  if ('ollamaKeepAlive' in res.value) {
+    const r = asBoundedString(res.value.ollamaKeepAlive, 'ollamaKeepAlive', 24, 1);
+    if (!r.ok) return r;
+    if (!/^(\d+(s|m|h)?|-1|0)$/i.test(r.value)) {
+      return { ok: false, error: 'ollamaKeepAlive must be a duration such as "0", "5m", "15m", or "-1".' };
+    }
+    out.ollamaKeepAlive = r.value;
+  }
+  if ('defaultContextWindow' in res.value) {
+    const n = Number(res.value.defaultContextWindow);
+    if (!Number.isFinite(n) || n < 512 || n > 131072) {
+      return { ok: false, error: 'defaultContextWindow must be a number between 512 and 131072.' };
+    }
+    out.defaultContextWindow = Math.trunc(n);
   }
   return { ok: true, value: out };
 }

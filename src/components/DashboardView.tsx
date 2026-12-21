@@ -1,19 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import {
   CheckSquare,
-  Pause,
-  Play,
   Plus,
-  SkipBack,
-  SkipForward,
   Smartphone,
   Square,
   Trash2,
-  Volume2,
 } from 'lucide-react';
 import type { OpenJarvisState, SystemMetrics } from '../shared/types';
 import { formatDuration } from '../shared/core';
 import { apiFetch } from '../utils/apiClient';
+import { SystemAudioMixer } from './SystemAudioMixer';
 
 interface DashboardViewProps {
   state: OpenJarvisState;
@@ -90,15 +86,6 @@ export function DashboardView({
 
   const deleteNote = async (id: string) => {
     await apiFetch(`/api/notes/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    await onRefresh();
-  };
-
-  const updateMedia = async (patch: Record<string, unknown>) => {
-    await apiFetch('/api/media', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-    });
     await onRefresh();
   };
 
@@ -421,79 +408,9 @@ export function DashboardView({
           </section>
         </div>
 
-        {/* Right Column: Multimedia & Quick Notes */}
+        {/* Right Column: Native System Audio Mixer & Quick Notes */}
         <div className="space-y-6">
-          <section className="rounded-xl border border-slate-800/80 bg-[#0B111C] p-5">
-            <div className="flex items-center justify-between">
-              <h2 className="font-display text-base font-semibold text-slate-100">
-                Multimedia & Mixer
-              </h2>
-              <span className="font-mono text-xs text-slate-400">{state.media.source}</span>
-            </div>
-            <div className="mt-4 flex items-center justify-between gap-3">
-              <div>
-                <div className="text-sm font-medium text-slate-100">{state.media.title}</div>
-                <div className="text-xs text-slate-400">{state.media.artist}</div>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => void updateMedia({ source: state.media.source === 'Spotify' ? 'YouTube' : 'Spotify' })}
-                  className="rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-300 hover:border-cyan-500/40"
-                >
-                  Switch
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void updateMedia({ playing: false })}
-                  aria-label="Previous track"
-                  className="rounded-lg border border-slate-800 bg-slate-900 p-2 text-slate-300 hover:text-cyan-300"
-                >
-                  <SkipBack className="h-4 w-4" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void updateMedia({ playing: !state.media.playing })}
-                  aria-label={state.media.playing ? 'Pause media' : 'Play media'}
-                  className="rounded-lg bg-cyan-500 p-2 text-slate-950 hover:bg-cyan-400"
-                >
-                  {state.media.playing ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void updateMedia({ playing: true })}
-                  aria-label="Next track"
-                  className="rounded-lg border border-slate-800 bg-slate-900 p-2 text-slate-300 hover:text-cyan-300"
-                >
-                  <SkipForward className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
-
-            <div className="mt-4 space-y-2.5 border-t border-slate-800/70 pt-3">
-              {Object.entries(state.media.appVolumes).map(([appName, vol]) => (
-                <label key={appName} className="flex items-center gap-3 text-xs text-slate-300">
-                  <Volume2 className="h-3.5 w-3.5 text-slate-500" />
-                  <span className="w-16">{appName}</span>
-                  <input
-                    type="range"
-                    min={0}
-                    max={100}
-                    value={vol}
-                    onChange={(e) =>
-                      void updateMedia({
-                        appVolumes: { [appName]: Number(e.target.value) },
-                      })
-                    }
-                    className="h-1.5 flex-1 accent-cyan-400"
-                  />
-                  <span className="w-9 text-right font-mono tabular-nums text-slate-400">
-                    {vol}%
-                  </span>
-                </label>
-              ))}
-            </div>
-          </section>
+          <SystemAudioMixer />
 
           <section className="rounded-xl border border-slate-800/80 bg-[#0B111C] p-5">
             <h2 className="font-display text-base font-semibold text-slate-100">Quick Capture Notes</h2>

@@ -26,10 +26,14 @@ import type {
   ToolExecutionResultStatus,
 } from '../shared/types';
 import { formatPermissionLabel } from '../shared/core';
+import { resolveAgentTheme } from '../shared/agentThemes';
 import { apiFetch } from '../utils/apiClient';
+import { AgentEmblem } from './AgentEmblem';
 
 interface AgentsViewProps {
   state: OpenJarvisState;
+  activeWorkspaceAgentId?: string;
+  onSelectWorkspaceAgent?: (agentId: string) => void;
   onRefresh: () => Promise<void>;
   onRunOrchestration: (
     prompt: string,
@@ -120,6 +124,8 @@ const IN_FLIGHT_SET = new Set<OrchestratorTaskStatus>([
 
 export function AgentsView({
   state,
+  activeWorkspaceAgentId,
+  onSelectWorkspaceAgent,
   onRefresh,
   onRunOrchestration,
   onCancelOrchestration,
@@ -132,7 +138,9 @@ export function AgentsView({
   onToggleMcpServer,
   onRevokeMcpServer,
 }: AgentsViewProps) {
-  const [selectedId, setSelectedId] = useState(state.agents[0]?.id ?? 'agent-main');
+  const [selectedId, setSelectedId] = useState(
+    activeWorkspaceAgentId ?? state.agents[0]?.id ?? 'agent-main'
+  );
   const [taskPrompt, setTaskPrompt] = useState('');
   const [runningId, setRunningId] = useState<string | null>(null);
 
@@ -970,7 +978,9 @@ export function AgentsView({
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           {state.agents.map((agent) => {
             const isActive = agent.id === selected?.id;
+            const isWorkspace = agent.id === activeWorkspaceAgentId;
             const isEnabled = agent.enabled !== false;
+            const agTheme = resolveAgentTheme(agent.id, agent);
             return (
               <button
                 key={agent.id}
@@ -984,14 +994,10 @@ export function AgentsView({
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <Bot
-                      className={`h-4 w-4 ${
-                        !isEnabled
-                          ? 'text-slate-600'
-                          : isActive
-                            ? 'text-cyan-300'
-                            : 'text-slate-400'
-                      }`}
+                    <AgentEmblem
+                      variant={agTheme.emblem.variant}
+                      accentColor={agTheme.primaryAccent}
+                      size={18}
                     />
                     <span className="text-sm font-semibold text-slate-100">{agent.name}</span>
                   </div>
@@ -999,15 +1005,17 @@ export function AgentsView({
                     className={`font-mono text-[11px] ${
                       !isEnabled
                         ? 'text-rose-400'
-                        : agent.status === 'running'
-                          ? 'text-emerald-300'
-                          : 'text-slate-400'
+                        : isWorkspace
+                          ? 'text-cyan-300'
+                          : agent.status === 'running'
+                            ? 'text-emerald-300'
+                            : 'text-slate-400'
                     }`}
                   >
-                    {!isEnabled ? 'disabled' : agent.status}
+                    {!isEnabled ? 'disabled' : isWorkspace ? 'workspace' : agent.status}
                   </span>
                 </div>
-                <div className="mt-1 text-xs text-cyan-300/90">
+                <div className="mt-1 text-xs" style={{ color: agTheme.primaryAccent }}>
                   {agent.role}
                   {agent.specialization ? ` · ${agent.specialization}` : ''}
                 </div>
@@ -1034,19 +1042,32 @@ export function AgentsView({
                   </h2>
                   <p className="mt-1 text-xs text-slate-400">{selected.description}</p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void updateAgentPatch(selected.id, { enabled: selected.enabled === false })
-                  }
-                  className={`rounded-lg border px-2.5 py-1 text-xs font-medium whitespace-nowrap ${
-                    selected.enabled === false
-                      ? 'border-rose-500/40 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20'
-                      : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
-                  }`}
-                >
-                  {selected.enabled === false ? 'Disabled' : 'Enabled'}
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  {onSelectWorkspaceAgent && (
+                    <button
+                      type="button"
+                      onClick={() => onSelectWorkspaceAgent(selected.id)}
+                      className="rounded-lg border border-sky-400/40 bg-sky-500/15 px-2.5 py-1 text-xs font-medium text-sky-200 hover:bg-sky-500/25 whitespace-nowrap"
+                    >
+                      {activeWorkspaceAgentId === selected.id
+                        ? 'Active Workspace'
+                        : 'Open Workspace'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void updateAgentPatch(selected.id, { enabled: selected.enabled === false })
+                    }
+                    className={`rounded-lg border px-2.5 py-1 text-xs font-medium whitespace-nowrap ${
+                      selected.enabled === false
+                        ? 'border-rose-500/40 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20'
+                        : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+                    }`}
+                  >
+                    {selected.enabled === false ? 'Disabled' : 'Enabled'}
+                  </button>
+                </div>
               </div>
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

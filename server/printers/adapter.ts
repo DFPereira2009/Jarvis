@@ -33,6 +33,13 @@ export interface PrinterCommandExecutionResult extends CommandAuthResult {
   upstreamError?: string;
 }
 
+export interface PrinterGcodeUploadResult extends CommandAuthResult {
+  uploaded?: boolean;
+  remoteFilename?: string;
+  startedPrint?: boolean;
+  upstreamError?: string;
+}
+
 export interface PrinterAdapter {
   readonly profile: PrinterProfile;
   readonly capabilities: PrinterCapabilities;
@@ -50,6 +57,11 @@ export interface PrinterAdapter {
     command: PrinterWriteCommand,
     options: { confirmed?: boolean; emergencyStop?: boolean }
   ): Promise<PrinterCommandExecutionResult>;
+  uploadGcodeFile?(
+    filename: string,
+    content: Buffer,
+    options: { confirmed?: boolean; emergencyStop?: boolean; startAfterUpload?: boolean }
+  ): Promise<PrinterGcodeUploadResult>;
   dispose(): void;
 }
 

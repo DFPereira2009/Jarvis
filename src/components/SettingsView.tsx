@@ -133,6 +133,26 @@ export function SettingsView({
     await onRefreshConfig();
   };
 
+  const updateAppearance = async (patch: Record<string, unknown>) => {
+    const resp = await apiFetch('/api/settings/appearance', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    if (resp.ok) {
+      if (typeof window !== 'undefined') {
+        if (typeof patch.selectedAgentId === 'string') {
+          window.localStorage.setItem('jarvis.selectedAgentId', patch.selectedAgentId);
+        }
+        if (patch.colorScheme === 'dark' || patch.colorScheme === 'light') {
+          window.localStorage.setItem('jarvis.colorScheme', patch.colorScheme);
+        }
+      }
+      await onRefresh();
+      setNotice({ text: 'Workspace appearance updated.', tone: 'ok' });
+    }
+  };
+
   const updatePermission = async (id: string, level: PermissionLevel, autoExecute: boolean) => {
     await apiFetch(`/api/permissions/${encodeURIComponent(id)}`, {
       method: 'PUT',
@@ -552,6 +572,53 @@ export function SettingsView({
                 <p className="text-slate-300">{hw.aiRecommendation.summary}</p>
               </div>
             )}
+
+            <div className="space-y-3 rounded-xl border border-slate-800 bg-[#06090F] p-3.5 text-xs">
+              <div className="font-medium text-slate-200">Workspace Appearance &amp; Motion</div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="block space-y-1 text-slate-400">
+                  <span>Color Theme</span>
+                  <select
+                    aria-label="Color Theme"
+                    value={state.appearance.colorScheme ?? 'dark'}
+                    onChange={(e) =>
+                      void updateAppearance({
+                        colorScheme: e.target.value === 'light' ? 'light' : 'dark',
+                      })
+                    }
+                    className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-100"
+                  >
+                    <option value="dark">Dark Spatial</option>
+                    <option value="light">Light Spatial</option>
+                  </select>
+                </label>
+
+                <label className="block space-y-1 text-slate-400">
+                  <span>Default Agent Workspace</span>
+                  <select
+                    aria-label="Default Agent Workspace"
+                    value={state.appearance.selectedAgentId ?? 'agent-main'}
+                    onChange={(e) => void updateAppearance({ selectedAgentId: e.target.value })}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-100"
+                  >
+                    {state.agents.map((ag) => (
+                      <option key={ag.id} value={ag.id}>
+                        {ag.name} ({ag.role})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              <label className="flex items-center justify-between gap-3 pt-1 text-slate-200">
+                <span>Reduced motion (disables orb &amp; layout transitions)</span>
+                <input
+                  type="checkbox"
+                  checked={Boolean(state.appearance.reducedMotion)}
+                  onChange={(e) => void updateAppearance({ reducedMotion: e.target.checked })}
+                  className="h-4 w-4 accent-cyan-400"
+                />
+              </label>
+            </div>
           </section>
         </div>
       )}
