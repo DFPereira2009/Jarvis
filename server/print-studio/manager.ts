@@ -51,8 +51,8 @@ import {
   SlicerJobManager,
   type ExecFileRunner,
   type SlicerEngineConfigPaths,
+  type SlicerSpawnFn,
 } from './slicer';
-import type { spawn } from 'node:child_process';
 
 interface PersistedStudioIndex {
   version: 1;
@@ -71,7 +71,7 @@ export interface PrintStudioManagerOptions {
   executionControl?: ExecutionControlManager;
   store?: LocalStore;
   catalogFetchFn?: CatalogFetchFn;
-  slicerSpawnFn?: typeof spawn;
+  slicerSpawnFn?: SlicerSpawnFn;
   slicerExecRunner?: ExecFileRunner;
 }
 

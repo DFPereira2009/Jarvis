@@ -1,4 +1,4 @@
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -28,6 +28,12 @@ export type ExecFileRunner = (
   args: string[],
   timeoutMs?: number
 ) => Promise<{ stdout: string; stderr: string }>;
+
+export type SlicerSpawnFn = (
+  command: string,
+  args: readonly string[],
+  options: SpawnOptions
+) => ChildProcess;
 
 const defaultExecRunner: ExecFileRunner = async (file, args, timeoutMs = 2500) => {
   return execFileAsync(file, args, {
@@ -318,10 +324,10 @@ export class SlicerJobManager {
   private readonly activeProcesses = new Map<string, ActiveProcessEntry>();
   private readonly previews = new Map<string, GcodeToolpathPreview>();
   private readonly gcodePaths = new Map<string, string>();
-  private readonly spawnFn: typeof spawn;
+  private readonly spawnFn: SlicerSpawnFn;
   private readonly execRunner: ExecFileRunner;
 
-  constructor(options: { spawnFn?: typeof spawn; execRunner?: ExecFileRunner } = {}) {
+  constructor(options: { spawnFn?: SlicerSpawnFn; execRunner?: ExecFileRunner } = {}) {
     this.spawnFn = options.spawnFn ?? spawn;
     this.execRunner = options.execRunner ?? defaultExecRunner;
   }
