@@ -473,8 +473,14 @@ setInterval(() => {}, 1000);
     assert.throws(() => sanitizeConfiguredExecutablePath('prusa-slicer; rm -rf /'), /disallowed/);
 
     // Probe when missing returns honest unavailable
+    const missingEnvDir = path.join(dir, 'missing-program-files');
     const absent = await detectSlicerEngines({
-      env: { PATH: '' },
+      env: {
+        PATH: '',
+        ProgramFiles: missingEnvDir,
+        'ProgramFiles(x86)': missingEnvDir,
+        LOCALAPPDATA: missingEnvDir,
+      },
       execRunner: async () => {
         throw new Error('not found');
       },
