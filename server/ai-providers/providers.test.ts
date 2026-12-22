@@ -646,20 +646,31 @@ test('NVIDIA end-to-end generateJarvisReply supports key lookup, streaming, abor
     }
 
     // Invalid configuration (missing NVIDIA key) fails honestly without switching provider
-    setNvidiaSecretResolver(() => null);
-    const unconfigured = await generateJarvisReply({
-      state,
-      prompt: 'Should fail cleanly',
-      agent,
-      useProvider: 'cloud',
-      providerId: 'nvidia',
-      modelId: 'nvidia:meta/llama-3.1-70b-instruct',
-      allowCloudFallback: false,
-    });
-    assert.equal(unconfigured.ok, false);
-    if (!unconfigured.ok) {
-      assert.equal(unconfigured.providerId, 'nvidia');
-      assert.match(unconfigured.error, /not configured|api key/i);
+    const hadOriginalNvidiaKey = Object.prototype.hasOwnProperty.call(process.env, 'NVIDIA_API_KEY');
+    const originalNvidiaKey = process.env.NVIDIA_API_KEY;
+    try {
+      delete process.env.NVIDIA_API_KEY;
+      setNvidiaSecretResolver(() => null);
+      const unconfigured = await generateJarvisReply({
+        state,
+        prompt: 'Should fail cleanly',
+        agent,
+        useProvider: 'cloud',
+        providerId: 'nvidia',
+        modelId: 'nvidia:meta/llama-3.1-70b-instruct',
+        allowCloudFallback: false,
+      });
+      assert.equal(unconfigured.ok, false);
+      if (!unconfigured.ok) {
+        assert.equal(unconfigured.providerId, 'nvidia');
+        assert.match(unconfigured.error, /not configured|api key/i);
+      }
+    } finally {
+      if (hadOriginalNvidiaKey) {
+        process.env.NVIDIA_API_KEY = originalNvidiaKey;
+      } else {
+        delete process.env.NVIDIA_API_KEY;
+      }
     }
   } finally {
     setNvidiaSecretResolver(prevSecret);
