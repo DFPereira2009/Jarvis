@@ -54,7 +54,8 @@ You do **not** need Node.js, npm, Git, Python, or a command prompt.
 
 ### Updating, Backing Up, and Uninstalling
 
-- **Updating:** Download and run the newer version's setup executable. Your configuration, encrypted secrets vault, and SQLite memory in `%APPDATA%\Jarvis` are kept intact.
+- **Updating (Installed NSIS Edition):** Open **Settings → Updates** (or click the compact update indicator in the top bar) to check GitHub Releases (`DFPereira2009/Jarvis`), read release notes, download with integrity verification, cancel before installing, and explicitly authorize installation & restart. Your configuration, encrypted secrets vault, and SQLite memory in `%APPDATA%\Jarvis` are kept intact. *(Note: end-to-end auto-updating requires validation with two real packaged Windows releases.)*
+- **Updating (Portable Edition):** Portable builds detect portable execution honestly and open the official GitHub Releases page for manual replacement—they never overwrite a running executable or pretend in-place NSIS updates ran.
 - **Backing Up:** Open **Settings → Storage & Backup → Create Local Backup** (or export a sanitized config JSON without secrets). Backups are stored inside your `backups` folder.
 - **Uninstalling:** Open Windows **Settings → Apps → Installed apps → Jarvis → Uninstall**. The uninstaller removes application binaries and shortcuts while keeping `%APPDATA%\Jarvis` safe so you never lose your memory database by accident (delete that folder manually only if you want a full wipe).
 
@@ -87,7 +88,7 @@ You do **not** need Node.js, npm, Git, Python, or a command prompt.
 
 - **Windows SmartScreen says "Windows protected your PC"**: Click **More info → Run anyway** (or verify `Get-FileHash .\Jarvis-Setup-x64.exe -Algorithm SHA256` against `SHA256SUMS.txt` on the release page).
 - **Windows Firewall prompts on first launch**: Jarvis binds locally to `127.0.0.1` by default. Allow Private network access only if you enable the optional Android LAN Companion or LAN 3D printer discovery.
-- **No local AI models detected**: Install [Ollama](https://ollama.com) and pull a model that matches the tier shown in your Setup Wizard, or enable optional Gemini cloud fallback under **Settings → API Keys & Secrets**.
+- **No local AI models detected**: Install [Ollama](https://ollama.com) and pull a model that matches the tier shown in your Setup Wizard, or configure an optional cloud provider (**OpenRouter**, **NVIDIA NIM**, or **Google Gemini**) under **Settings → API Keys & Secrets** and switch models directly from the HUD quick model selector.
 - **Portable `.exe` did not create `Jarvis-Data` next to the file**: Make sure the folder containing `Jarvis-Portable-x64.exe` is writable (Windows protects `Program Files` and certain system folders; move it to Desktop, Documents, or another drive).
 
 ---
@@ -95,10 +96,11 @@ You do **not** need Node.js, npm, Git, Python, or a command prompt.
 ## Key Capabilities
 
 - **Adaptive Multi-User Architecture**: Neutral defaults with a 6-layer configuration engine (`appDefaults → osDefaults → installDefaults → jarvis.config.json → env → runtime`), schema migrations, automatic corruption recovery, and AES-256-GCM encrypted local credentials.
+- **Local & Cloud AI Providers**: Hardware-adaptive **Ollama** local inference alongside optional **OpenRouter**, **NVIDIA NIM**, and **Google Gemini** adapters, with a quick model selector directly in the main HUD.
 - **SQLite + FTS5 Knowledge Graph**: Temporal entities and relationships, synonym normalization, contradiction detection, BM25 + semantic retrieval, and portable backups.
-- **Hardened Internet Research**: Structured search intent gate, SearXNG / Brave / Tavily adapters, source quality grading, and private-network/SSRF/redirect protections.
-- **Capability-Based 3D Printer Control**: Adapters for **Klipper / Moonraker**, **OctoPrint**, and **Creality Stock LAN** on local RFC 1918 networks, with explicit permission checks and connection testing.
-- **Native Windows Integration**: Persistent multi-monitor window bounds, system tray menu, native toast notifications for pending approvals, single-instance lock, and clean child-process shutdown.
+- **Hardened Internet Research**: Structured search intent gate (keeping offline hardware/local queries local), **SearXNG**, **Wikipedia**, **Brave Search**, **Tavily**, and **LangSearch** (REST API & hosted MCP Streamable HTTP) adapters, source quality grading, safe clickable citations, and private-network/SSRF/redirect protections.
+- **3D Print Studio & Printer Control**: Build plate layout editor, model discovery, external slicer integration, and capability-based LAN adapters for **Klipper / Moonraker**, **OctoPrint**, and **Creality Stock LAN** on RFC 1918 networks with explicit confirmation checks.
+- **Native Windows Integration**: Persistent multi-monitor window bounds, system tray menu, native toast notifications, Windows Core Audio mixer bridge, GitHub Releases updater (NSIS), single-instance lock, and clean child-process shutdown.
 
 ---
 
@@ -133,7 +135,7 @@ npm --prefix electron ci
 | `npm run build:win:nsis` | Builds only the NSIS installer on Windows. |
 | `npm run build:win:portable` | Builds only the Portable executable on Windows. |
 | `npm run build:electron:prepare` | Validates bundles, runtime dependencies, and stages `electron/server-runtime/` (cross-platform). |
-| `npm run verify` | Runs TypeScript checks (`tsc --noEmit`), production build, all 6 test suites, and Electron staging validation. |
+| `npm run verify` | Runs TypeScript checks (`tsc --noEmit`), production build, all 16 test suites (`npm run test:all`), and Electron staging validation. |
 
 You can also double-click **`build-windows.bat`** on Windows to execute the automated `.exe` build script.
 

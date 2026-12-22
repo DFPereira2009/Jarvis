@@ -7,6 +7,11 @@ const {
   validateAudioDeviceId,
   validateAudioSessionId,
 } = require('./audio-mixer.cjs');
+const {
+  OFFICIAL_REPO_SLUG,
+  DEFAULT_PREFS,
+  isTrustedGitHubHttpsUrl,
+} = require('./updater.cjs');
 
 const VALID_WINDOW_ACTIONS = new Set(['minimize', 'maximize', 'restore', 'close']);
 
@@ -67,6 +72,8 @@ function createIpcHandlers(deps) {
     showNotification,
     quitApp,
     getAudioMixer,
+    getUpdater,
+    openExternalReleaseUrl,
   } = deps;
 
   let lastNotifyAt = 0;
@@ -241,6 +248,79 @@ function createIpcHandlers(deps) {
       const mixer = typeof getAudioMixer === 'function' ? getAudioMixer() : null;
       if (!mixer) return { ok: false, error: 'Native audio mixer unavailable.' };
       return mixer.setSessionMute(validSession.value, validMute.value);
+    },
+
+    'jarvis:updater-get-state': async (event) => {
+      assertTrusted(event);
+      const updater = typeof getUpdater === 'function' ? getUpdater() : null;
+      if (!updater) {
+        return {
+          status: 'dev-disabled',
+          currentVersion: appVersion,
+          installMode: isDevMode() ? 'development' : 'installed',
+          canAutoInstall: false,
+          repository: OFFICIAL_REPO_SLUG,
+          latestRelease: null,
+          progress: null,
+          lastCheckedAt: null,
+          downloadedFilePath: null,
+          integrityVerified: false,
+          error: null,
+          recoveryHint: 'Updater service is unavailable.',
+          justUpdatedFrom: null,
+          prefs: { ...DEFAULT_PREFS },
+        };
+      }
+      return updater.getState();
+    },
+
+    'jarvis:updater-check': async (event) => {
+      assertTrusted(event);
+      const updater = typeof getUpdater === 'function' ? getUpdater() : null;
+      if (!updater) return { ok: false, error: 'Updater service unavailable.' };
+      return updater.checkForUpdates();
+    },
+
+    'jarvis:updater-download': async (event) => {
+      assertTrusted(event);
+      const updater = typeof getUpdater === 'function' ? getUpdater() : null;
+      if (!updater) return { ok: false, error: 'Updater service unavailable.' };
+      return updater.downloadUpdate();
+    },
+
+    'jarvis:updater-cancel': async (event) => {
+      assertTrusted(event);
+      const updater = typeof getUpdater === 'function' ? getUpdater() : null;
+      if (!updater) return { ok: false, error: 'Updater service unavailable.' };
+      return updater.cancelDownload();
+    },
+
+    'jarvis:updater-install': async (event, rawConfirmed) => {
+      assertTrusted(event);
+      if (rawConfirmed !== true) {
+        return { ok: false, error: 'Explicit confirmation is required to install and restart.' };
+      }
+      const updater = typeof getUpdater === 'function' ? getUpdater() : null;
+      if (!updater) return { ok: false, error: 'Updater service unavailable.' };
+      return updater.installUpdate(true);
+    },
+
+    'jarvis:updater-set-prefs': async (event, rawPatch) => {
+      assertTrusted(event);
+      const updater = typeof getUpdater === 'function' ? getUpdater() : null;
+      if (!updater) return { ok: false, error: 'Updater service unavailable.' };
+      return updater.setPrefs(rawPatch);
+    },
+
+    'jarvis:updater-open-release': async (event, rawUrl) => {
+      assertTrusted(event);
+      if (typeof rawUrl !== 'string' || !isTrustedGitHubHttpsUrl(rawUrl, { releasePageOnly: true })) {
+        return { ok: false, error: 'Only official GitHub Releases HTTPS URLs are permitted.' };
+      }
+      if (typeof openExternalReleaseUrl !== 'function') {
+        return { ok: false, error: 'External URL opener is unavailable.' };
+      }
+      return openExternalReleaseUrl(rawUrl);
     },
   };
 }

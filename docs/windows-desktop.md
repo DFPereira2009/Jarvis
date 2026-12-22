@@ -8,7 +8,7 @@ Jarvis uses **Electron 35 + `electron-builder`** (`scripts/build-electron.mjs`, 
 
 ### 1. Standard Installed Mode (`Jarvis-Setup-${version}-x64.exe`)
 
-- Per-user NSIS wizard (`perMachine: false`, `requestedExecutionLevel: asInvoker`, optional folder selection, Desktop + Start Menu shortcuts, `runAfterFinish: true`).
+- Per-user NSIS wizard (`perMachine: false`, `requestedExecutionLevel: asInvoker`, optional folder selection, Desktop + Start Menu shortcuts, `runAfterFinish: false`).
 - Standard versioned installer name: `Jarvis-Setup-${version}-x64.exe` (e.g., `Jarvis-Setup-1.0.0-x64.exe`).
 - Stores persistent application data (config, `secrets.vault.json`, SQLite memory, backups, device profiles, logs, and `window-state.json`) in `%APPDATA%\Jarvis\data\`.
 - Upgrade-safe: re-running the installer updates binaries in-place while keeping user data intact.
@@ -61,10 +61,11 @@ Or double-click **`build-windows.bat`** in File Explorer, or target a single out
 2. **Version Parity Check:** Asserts that root `package.json` version matches `electron/package.json` and any provided release tag or environment variable before packaging starts (no silent version overwrites).
 3. Builds `dist/index.html` (Vite) and `dist-server/server.mjs` (esbuild).
 4. Verifies `dist-server/server.mjs` has **zero static `vite` imports** and that every external npm package imported by the bundled server is present in `RUNTIME_DEPENDENCY_NAMES` (`@google/genai`, `dotenv`, `express`, `qrcode`, `ws`).
-5. Validates all Electron main, preload (sandbox-safe), security, IPC, and splash/error files plus `electron/assets/icon.ico`.
+5. Validates all Electron main, preload (sandbox-safe), security, IPC, `updater.cjs`, and splash/error files plus `electron/assets/icon.ico`.
 6. Stages production-only dependencies into `electron/server-runtime/node_modules` using a committed `package-lock.json` and `npm ci --omit=dev`.
 7. Excludes developer workspaces (`data/`, `.env`, `config/`) via strict `files` and `extraResources` allowlists in `electron/electron-builder.yml`.
-8. Verifies binary sizes and generates `electron/dist-installer/SHA256SUMS.txt` referencing exact versioned artifact filenames.
+8. Publishes GitHub Releases updater configuration (`electron-updater`, `latest.yml`, and `*.blockmap` alongside `Jarvis-Setup-<version>-x64.exe`, `Jarvis-Portable-<version>-x64.exe`, and `SHA256SUMS.txt`).
+9. Verifies binary sizes and generates `electron/dist-installer/SHA256SUMS.txt` referencing exact versioned artifact filenames.
 
 ---
 

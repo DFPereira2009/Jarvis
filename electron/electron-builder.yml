@@ -15,12 +15,19 @@ files:
   - backend-manager.cjs
   - ipc-handlers.cjs
   - security.cjs
+  - updater.cjs
   - window-state.cjs
   - loading.html
   - loading.js
   - error.html
   - error.js
   - package.json
+
+publish:
+  - provider: github
+    owner: DFPereira2009
+    repo: Jarvis
+    releaseType: release
 
 extraResources:
   - from: ../dist

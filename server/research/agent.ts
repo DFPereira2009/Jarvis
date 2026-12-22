@@ -6,6 +6,7 @@ import type {
   ResearchJobState,
   ResearchReport,
   ResearchSourceRecord,
+  SearchProviderOptions,
   SourceQualityTier,
 } from '../../src/shared/types';
 import { deriveProjectKey, MemoryDatabase } from '../memory/db';
@@ -13,7 +14,7 @@ import { KnowledgeGraphStore } from '../memory/graph';
 import { retrieveHybridMemories } from '../memory/retrieval';
 import { classifyResearchNeed } from './decision';
 import { safeFetchPublicSource } from './extractor';
-import { SearchProviderRegistry } from './providers';
+import { SearchProviderRegistry, type SearchResultHit } from './providers';
 import { classifySourceQuality, detectPromptInjection } from './security';
 
 const FAST_CHANGING_QUERY = /\b(latest|version|release|changelog|price|pricing|today|current|update|atual|vers[aã]o|lan[cç]amento)\b/i;
@@ -306,7 +307,11 @@ export class ResearchAgentService {
       );
     const saved = this.db.prepare('SELECT * FROM research_sources WHERE url = ?').get(source.url);
     return saved
-      ? rowToSource(saved)
+      ? {
+          ...rowToSource(saved),
+          highlights: source.highlights,
+          tokenUsage: source.tokenUsage ?? null,
+        }
       : {
           ...source,
           projectKey,
@@ -462,6 +467,7 @@ export class ResearchAgentService {
       projectKey?: string | null;
       forceWeb?: boolean;
       autoSaveFindings?: boolean;
+      searchOptions?: SearchProviderOptions;
     } = {}
   ): { job: ResearchJobRecord; completion: Promise<ResearchReport> } {
     const now = new Date().toISOString();
@@ -911,6 +917,7 @@ export class ResearchAgentService {
       autoSaveFindings?: boolean;
       signal?: AbortSignal;
       jobId?: string;
+      searchOptions?: SearchProviderOptions;
     } = {}
   ): Promise<ResearchReport> {
     const signal = options.signal;
@@ -950,13 +957,7 @@ export class ResearchAgentService {
     }));
 
     const providersUsed = new Set<string>();
-    const rawHits: Array<{
-      url: string;
-      title: string;
-      snippet: string;
-      provider: ResearchSourceRecord['provider'];
-      publishedAt?: string | null;
-    }> = [];
+    const rawHits: SearchResultHit[] = [];
     const seenUrls = new Set<string>();
     const unverified: string[] = [];
     const limitations: string[] = [];
@@ -968,7 +969,12 @@ export class ResearchAgentService {
       updateJob({ stage: 'searching-providers', progressPct: 30 });
       for (const sq of subQueries.slice(0, 2)) {
         if (signal?.aborted) break;
-        const res = await this.providers.searchWithFallback(sq, maxSources, signal);
+        const res = await this.providers.searchWithFallback(
+          sq,
+          maxSources,
+          signal,
+          options.searchOptions
+        );
         for (const p of res.providersUsed) providersUsed.add(p);
         for (const err of res.errors) {
           unverified.push(`Provider ${err.provider} failed: ${err.error}`);
@@ -999,7 +1005,37 @@ export class ResearchAgentService {
       let candidate: ResearchSourceRecord;
       let snippetOnly = false;
 
-      if (options.fetchPages !== false) {
+      if (hit.fullText && hit.fullText.trim().length >= 220) {
+        const quality = classifySourceQuality(hit.url);
+        const bodyText = hit.fullText.trim().slice(0, 12000);
+        const freshnessDays = computeFreshnessDays(quality.tier, `${query} ${hit.title}`);
+        const excerpt = (hit.highlights?.[0] || hit.snippet || bodyText.slice(0, 420)).trim();
+        candidate = {
+          id: `src-${crypto.createHash('sha256').update(hit.url).digest('hex').slice(0, 10)}`,
+          url: hit.url,
+          title: hit.title,
+          domain: quality.domain,
+          publisher: quality.publisher,
+          publishedAt: hit.publishedAt ?? null,
+          updatedAt: null,
+          retrievedAt: createdAt,
+          provider: hit.provider,
+          qualityTier: quality.tier,
+          confidence: quality.confidence,
+          excerpt,
+          contentText: bodyText,
+          tables: [],
+          injectionFlags: detectPromptInjection(`${hit.title} ${excerpt} ${bodyText}`),
+          inaccessibleReason: null,
+          savedToMemoryNodeId: null,
+          projectKey: effectiveProjectKey,
+          freshnessDays,
+          expiresAt: computeExpiresAt(createdAt, freshnessDays),
+          snippetOnly: false,
+          highlights: hit.highlights,
+          tokenUsage: hit.tokenUsage ?? null,
+        };
+      } else if (options.fetchPages !== false) {
         const fetched = await safeFetchPublicSource(hit.url, hit.provider, { signal });
         if (!fetched.excerpt && hit.snippet) {
           fetched.excerpt = hit.snippet;
@@ -1019,6 +1055,8 @@ export class ResearchAgentService {
           expiresAt: computeExpiresAt(fetched.retrievedAt, freshnessDays),
           snippetOnly,
           confidence: snippetOnly ? Math.min(0.45, fetched.confidence * 0.7) : fetched.confidence,
+          highlights: hit.highlights,
+          tokenUsage: hit.tokenUsage ?? null,
         };
       } else {
         const quality = classifySourceQuality(hit.url);
@@ -1046,6 +1084,8 @@ export class ResearchAgentService {
           freshnessDays,
           expiresAt: computeExpiresAt(createdAt, freshnessDays),
           snippetOnly: true,
+          highlights: hit.highlights,
+          tokenUsage: hit.tokenUsage ?? null,
         };
       }
 
@@ -1221,7 +1261,7 @@ export class ResearchAgentService {
       );
     } else if (sources.length === 0) {
       unverified.push(
-        'No online search results were returned. Check network connectivity or configure SearXNG, Brave Search API, or Tavily.'
+        'No online search results were returned. Check network connectivity or configure SearXNG, LangSearch, Brave Search API, or Tavily.'
       );
       unresolvedQuestions.push(`Unable to verify "${query.trim().slice(0, 80)}" from live sources.`);
     }

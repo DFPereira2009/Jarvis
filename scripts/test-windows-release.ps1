@@ -32,6 +32,15 @@ if (-not (Test-Path $checksumFile)) {
 if ($setupFiles.Count -gt 0) {
     $setupExe = $setupFiles[0]
     Write-Host "==> Found Setup:    $($setupExe.Name) ($([math]::Round($setupExe.Length/1MB, 2)) MB)"
+    $latestYml = Join-Path $InstallerDir "latest.yml"
+    $blockmapFiles = Get-ChildItem -Path $InstallerDir -Filter "*.blockmap"
+    if (-not (Test-Path $latestYml)) {
+        throw "electron-updater metadata missing: $latestYml"
+    }
+    if ($blockmapFiles.Count -eq 0) {
+        throw "electron-updater blockmap file (*.blockmap) missing in $InstallerDir"
+    }
+    Write-Host "  [OK] Updater metadata present: latest.yml + $($blockmapFiles.Count) blockmap file(s)"
 }
 if ($portableFiles.Count -gt 0) {
     $portableExe = $portableFiles[0]

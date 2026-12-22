@@ -59,8 +59,14 @@ export interface JarvisConfig {
     requireSensitiveConsent: boolean;
     explainSelection: boolean;
     ollamaUrl: string;
+    nvidiaBaseUrl?: string;
     activeLocalModelId: string;
     activeCloudModelId: string;
+    selectionMode?: 'auto' | 'manual';
+    manualModelId?: string | null;
+    manualProvider?: 'ollama' | 'cloud' | 'openrouter' | 'nvidia' | 'gemini' | null;
+    ollamaKeepAlive?: string;
+    defaultContextWindow?: number;
     fallbackPolicy: 'local-only' | 'local-then-cloud' | 'cloud-only';
   };
   voice: {

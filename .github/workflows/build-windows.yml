@@ -86,9 +86,29 @@ jobs:
           $signedStatus = "${{ steps.sign_audit.outputs.signed_status }}"
           if (-not $signedStatus) { $signedStatus = "unsigned" }
           if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
-            node scripts/prepare-release-notes.mjs --tag "${{ github.ref_name }}" --signed-status "$signedStatus"
+            node scripts/prepare-release-notes.mjs --tag "${{ github.ref_name }}" --signed-status "$signedStatus" --require-updater-metadata
           } else {
-            node scripts/prepare-release-notes.mjs --signed-status "$signedStatus"
+            node scripts/prepare-release-notes.mjs --signed-status "$signedStatus" --require-updater-metadata
+          }
+
+      - name: Verify all required release artifacts exist
+        shell: pwsh
+        run: |
+          $dir = "electron/dist-installer"
+          $required = @("latest.yml", "SHA256SUMS.txt", "release-notes.md", "release-env.json")
+          foreach ($file in $required) {
+            if (-not (Test-Path (Join-Path $dir $file))) {
+              throw "Missing required release artifact: $dir/$file"
+            }
+          }
+          if ((Get-ChildItem -Path $dir -Filter "Jarvis-Setup-*-x64.exe").Count -eq 0) {
+            throw "Missing required NSIS installer artifact in $dir"
+          }
+          if ((Get-ChildItem -Path $dir -Filter "Jarvis-Portable-*-x64.exe").Count -eq 0) {
+            throw "Missing required Portable artifact in $dir"
+          }
+          if ((Get-ChildItem -Path $dir -Filter "*.blockmap").Count -eq 0) {
+            throw "Missing required electron-updater blockmap artifact in $dir"
           }
 
       - name: Upload Windows distribution artifacts
@@ -97,6 +117,8 @@ jobs:
           name: jarvis-windows-exe
           path: |
             electron/dist-installer/*.exe
+            electron/dist-installer/*.blockmap
+            electron/dist-installer/latest.yml
             electron/dist-installer/SHA256SUMS.txt
             electron/dist-installer/release-notes.md
             electron/dist-installer/release-env.json
@@ -145,4 +167,6 @@ jobs:
           generate_release_notes: false
           files: |
             dist-release/*.exe
+            dist-release/*.blockmap
+            dist-release/latest.yml
             dist-release/SHA256SUMS.txt

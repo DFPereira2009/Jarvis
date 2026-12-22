@@ -11,6 +11,9 @@
     "dist:portable": "electron-builder --config electron-builder.yml --win portable --x64",
     "dist:dir": "electron-builder --config electron-builder.yml --win --x64 --dir"
   },
+  "dependencies": {
+    "electron-updater": "^6.3.9"
+  },
   "devDependencies": {
     "electron": "^35.0.0",
     "electron-builder": "^26.0.12"

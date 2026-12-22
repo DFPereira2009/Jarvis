@@ -1,6 +1,15 @@
 import crypto from 'node:crypto';
-import type { SearchProviderConfig, SearchProviderId } from '../../src/shared/types';
+import type {
+  SearchProviderConfig,
+  SearchProviderId,
+  SearchProviderOptions,
+} from '../../src/shared/types';
 import { MemoryDatabase } from '../memory/db';
+import {
+  sanitizeLangSearchOptions,
+  searchLangSearch,
+  testLangSearchConnection,
+} from './langsearch';
 import {
   classifySourceQuality,
   validatePublicHttpUrl,
@@ -13,9 +22,16 @@ export interface SearchResultHit {
   snippet: string;
   provider: SearchProviderId;
   publishedAt?: string | null;
+  fullText?: string;
+  highlights?: string[];
+  tokenUsage?: { inputTokens?: number; outputTokens?: number } | null;
 }
 
-export type ProviderSecretKey = 'braveApiKey' | 'tavilyApiKey' | 'searxngToken';
+export type ProviderSecretKey =
+  | 'braveApiKey'
+  | 'tavilyApiKey'
+  | 'searxngToken'
+  | 'langsearchApiKey';
 export type ProviderSecretResolver = (key: ProviderSecretKey) => string | null;
 
 export interface SearchProviderAdapter {
@@ -25,7 +41,8 @@ export interface SearchProviderAdapter {
     provider: SearchProviderConfig,
     query: string,
     maxResults: number,
-    signal: AbortSignal
+    signal: AbortSignal,
+    options?: SearchProviderOptions
   ) => Promise<
     | { ok: true; hits: SearchResultHit[] }
     | { ok: false; error: string; status?: number; retryAfterSeconds?: number }
@@ -270,6 +287,46 @@ export function createDefaultAdapters(secretResolver?: ProviderSecretResolver): 
         return { ok: true, hits: filterValidPublicHits(rawHits).slice(0, maxResults) };
       },
     },
+    {
+      id: 'langsearch',
+      isConfigured: () => Boolean(resolveKey(secretResolver, 'langsearchApiKey', 'LANGSEARCH_API_KEY')),
+      async search(provider, query, maxResults, signal, overrideOptions) {
+        const key = resolveKey(secretResolver, 'langsearchApiKey', 'LANGSEARCH_API_KEY');
+        if (!key) {
+          return {
+            ok: false,
+            error: 'LangSearch API key is not configured (set LANGSEARCH_API_KEY or store in Settings > API Keys & Secrets).',
+          };
+        }
+        const mergedOpts = sanitizeLangSearchOptions(overrideOptions, provider.options);
+        const result = await searchLangSearch({
+          apiKey: key,
+          query,
+          options: mergedOpts,
+          maxResults,
+          signal,
+        });
+        if (!result.ok) {
+          return {
+            ok: false,
+            status: result.status,
+            retryAfterSeconds: result.retryAfterSeconds,
+            error: result.error,
+          };
+        }
+        const rawHits: SearchResultHit[] = result.hits.map((h) => ({
+          url: h.url,
+          title: h.title,
+          snippet: h.snippet,
+          provider: 'langsearch' as const,
+          publishedAt: h.publishedAt,
+          fullText: h.fullText,
+          highlights: h.highlights,
+          tokenUsage: h.tokenUsage ?? result.usage ?? null,
+        }));
+        return { ok: true, hits: filterValidPublicHits(rawHits).slice(0, maxResults) };
+      },
+    },
   ];
 }
 
@@ -278,12 +335,15 @@ export class SearchProviderRegistry {
   private readonly cacheTtlMs = 15 * 60 * 1000;
   private readonly adapters = new Map<SearchProviderId, SearchProviderAdapter>();
 
+  private readonly secretResolver?: ProviderSecretResolver;
+
   constructor(
     memoryDb: MemoryDatabase,
     adapters?: SearchProviderAdapter[],
     secretResolver?: ProviderSecretResolver
   ) {
     this.memoryDb = memoryDb;
+    this.secretResolver = secretResolver;
     const resolvedAdapters = adapters ?? createDefaultAdapters(secretResolver);
     for (const adapter of resolvedAdapters) {
       this.registerAdapter(adapter);
@@ -308,6 +368,19 @@ export class SearchProviderRegistry {
         id === 'searxng'
           ? String(r.endpoint || process.env.SEARXNG_URL || '')
           : String(r.endpoint || '');
+      let options: SearchProviderOptions | undefined;
+      if (typeof r.options_json === 'string' && r.options_json.trim()) {
+        try {
+          const parsed = JSON.parse(r.options_json) as SearchProviderOptions;
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            options = id === 'langsearch' ? sanitizeLangSearchOptions(parsed) : parsed;
+          }
+        } catch {
+          options = id === 'langsearch' ? sanitizeLangSearchOptions(undefined) : undefined;
+        }
+      } else if (id === 'langsearch') {
+        options = sanitizeLangSearchOptions(undefined);
+      }
       const partial: SearchProviderConfig = {
         id,
         name: String(r.name),
@@ -323,6 +396,7 @@ export class SearchProviderRegistry {
         lastError: r.last_error ? String(r.last_error) : null,
         cooldownUntil: r.cooldown_until ? String(r.cooldown_until) : null,
         lastRateLimitAt: r.last_rate_limit_at ? String(r.last_rate_limit_at) : null,
+        options,
       };
       const adapter = this.adapters.get(id);
       partial.configured = adapter ? adapter.isConfigured(partial) : false;
@@ -332,7 +406,7 @@ export class SearchProviderRegistry {
 
   public updateProvider(
     id: SearchProviderId,
-    patch: { enabled?: boolean; priority?: number; endpoint?: string }
+    patch: { enabled?: boolean; priority?: number; endpoint?: string; options?: SearchProviderOptions }
   ): { ok: true; provider: SearchProviderConfig } | { ok: false; error: string } {
     const existing = this.listProviders().find((p) => p.id === id);
     if (!existing) return { ok: false, error: 'Search provider not found.' };
@@ -355,9 +429,16 @@ export class SearchProviderRegistry {
         ? Math.max(1, Math.min(20, Math.trunc(Number(patch.priority))))
         : existing.priority;
 
+    const nextOptions =
+      patch.options !== undefined
+        ? id === 'langsearch'
+          ? sanitizeLangSearchOptions(patch.options, existing.options)
+          : { ...(existing.options ?? {}), ...patch.options }
+        : existing.options ?? {};
+
     this.db
-      .prepare('UPDATE search_providers SET enabled = ?, priority = ?, endpoint = ? WHERE id = ?')
-      .run(nextEnabled, nextPriority, nextEndpoint, id);
+      .prepare('UPDATE search_providers SET enabled = ?, priority = ?, endpoint = ?, options_json = ? WHERE id = ?')
+      .run(nextEnabled, nextPriority, nextEndpoint, JSON.stringify(nextOptions), id);
 
     return { ok: true, provider: this.listProviders().find((p) => p.id === id)! };
   }
@@ -438,7 +519,8 @@ export class SearchProviderRegistry {
     provider: SearchProviderConfig,
     query: string,
     maxResults = 6,
-    externalSignal?: AbortSignal
+    externalSignal?: AbortSignal,
+    options?: SearchProviderOptions
   ): Promise<{ ok: true; hits: SearchResultHit[] } | { ok: false; error: string }> {
     const adapter = this.adapters.get(provider.id);
     if (!adapter) {
@@ -455,13 +537,13 @@ export class SearchProviderRegistry {
     }
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5500);
+    const timer = setTimeout(() => controller.abort(), provider.id === 'langsearch' ? 9500 : 5500);
     const onExternalAbort = () => controller.abort(externalSignal?.reason);
     if (externalSignal) {
       externalSignal.addEventListener('abort', onExternalAbort, { once: true });
     }
     try {
-      const res = await adapter.search(provider, query, maxResults, controller.signal);
+      const res = await adapter.search(provider, query, maxResults, controller.signal, options);
       if (!res.ok) {
         if (res.status === 429) {
           this.setProviderHealth(
@@ -520,6 +602,84 @@ export class SearchProviderRegistry {
     return this.listProviders().find((p) => p.id === id) ?? null;
   }
 
+  public async testProviderConnection(
+    id: SearchProviderId
+  ): Promise<{ ok: boolean; provider: SearchProviderConfig | null; message: string; resultCount?: number }> {
+    const provider = this.listProviders().find((p) => p.id === id);
+    if (!provider) return { ok: false, provider: null, message: 'Search provider not found.' };
+    if (!provider.configured) {
+      this.setProviderHealth(
+        id,
+        'unavailable',
+        provider.envVarName
+          ? `Not configured (${provider.envVarName} unset or missing in SecretStore).`
+          : 'Not configured.'
+      );
+      return {
+        ok: false,
+        provider: this.listProviders().find((p) => p.id === id) ?? null,
+        message: 'API key or endpoint is not configured.',
+      };
+    }
+    if (this.isCoolingDown(provider)) {
+      return {
+        ok: false,
+        provider,
+        message: `Provider is paused due to rate limit until ${provider.cooldownUntil}.`,
+      };
+    }
+    if (id === 'langsearch') {
+      const key = resolveKey(this.secretResolver, 'langsearchApiKey', 'LANGSEARCH_API_KEY');
+      if (!key) {
+        return { ok: false, provider, message: 'LangSearch API key is not configured.' };
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 9500);
+      try {
+        const res = await testLangSearchConnection({
+          apiKey: key,
+          options: provider.options,
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          if (res.status === 429) {
+            this.setProviderHealth(id, 'degraded', res.error, {
+              retryAfterSeconds: res.retryAfterSeconds ?? 60,
+            });
+          } else {
+            this.setProviderHealth(id, 'unavailable', res.error);
+          }
+          return {
+            ok: false,
+            provider: this.listProviders().find((p) => p.id === id) ?? null,
+            message: res.error,
+          };
+        }
+        const transportLabel = res.transport === 'mcp' ? 'Hosted MCP' : 'REST API';
+        this.setProviderHealth(
+          id,
+          'healthy',
+          `Live ${transportLabel} test passed (${res.hits.length} result(s)). Quota may apply.`
+        );
+        return {
+          ok: true,
+          provider: this.listProviders().find((p) => p.id === id) ?? null,
+          message: `LangSearch ${transportLabel} connection verified (${res.hits.length} result(s)). Note: live tests consume API quota.`,
+          resultCount: res.hits.length,
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    const res = await this.executeProvider(provider, 'SQLite', 1);
+    return {
+      ok: res.ok,
+      provider: this.listProviders().find((p) => p.id === id) ?? null,
+      message: res.ok ? `Connection verified (${res.hits.length} result(s)).` : res.error,
+      resultCount: res.ok ? res.hits.length : undefined,
+    };
+  }
+
   /**
    * Executes search across enabled configured providers in priority order with fallback,
    * rate-limit cooldown skipping, and SQLite cache.
@@ -527,7 +687,8 @@ export class SearchProviderRegistry {
   public async searchWithFallback(
     query: string,
     maxResults = 6,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: SearchProviderOptions
   ): Promise<{
     hits: SearchResultHit[];
     providersUsed: string[];
@@ -539,7 +700,16 @@ export class SearchProviderRegistry {
 
     this.pruneExpiredCache();
 
-    const cacheKey = crypto.createHash('sha256').update(`${cleanQuery.toLowerCase()}|${maxResults}`).digest('hex');
+    const cacheFingerprint = JSON.stringify({
+      q: cleanQuery.toLowerCase(),
+      n: maxResults,
+      f: options?.freshness ?? 'default',
+      inc: options?.includeDomains ?? [],
+      exc: options?.excludeDomains ?? [],
+      ft: options?.includeFullText ?? null,
+      tr: options?.transport ?? null,
+    });
+    const cacheKey = crypto.createHash('sha256').update(cacheFingerprint).digest('hex');
     const cached = this.getCached(cacheKey);
     if (cached && cached.length > 0) {
       return {
@@ -568,7 +738,7 @@ export class SearchProviderRegistry {
         });
         continue;
       }
-      const res = await this.executeProvider(provider, cleanQuery, maxResults, signal);
+      const res = await this.executeProvider(provider, cleanQuery, maxResults, signal, options);
       if (!res.ok) {
         errors.push({ provider: provider.name, error: res.error });
         continue;

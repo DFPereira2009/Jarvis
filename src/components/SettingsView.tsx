@@ -13,9 +13,10 @@ import {
 } from 'lucide-react';
 import { ARCHITECTURE_BLUEPRINT } from '../shared/seed';
 import type { ClientConfigSnapshot, SettingSourceStatus, SupportedLanguage } from '../shared/configTypes';
-import type { OpenJarvisState, PermissionLevel } from '../shared/types';
+import type { AppUpdateState, OpenJarvisState, PermissionLevel } from '../shared/types';
 import { formatPermissionLabel } from '../shared/core';
 import { apiFetch } from '../utils/apiClient';
+import { UpdatesPanel } from './UpdatesPanel';
 
 interface SettingsViewProps {
   state: OpenJarvisState;
@@ -24,6 +25,9 @@ interface SettingsViewProps {
   onRefresh: () => Promise<void>;
   onRefreshConfig: () => Promise<void>;
   onOpenWizard: () => void;
+  updateState?: AppUpdateState | null;
+  onUpdateStateChange?: (next: AppUpdateState) => void;
+  initialSubTab?: SubTab;
 }
 
 type SubTab =
@@ -33,6 +37,7 @@ type SubTab =
   | 'storage'
   | 'secrets'
   | 'integrations'
+  | 'updates'
   | 'audit'
   | 'architecture';
 
@@ -72,8 +77,14 @@ export function SettingsView({
   onRefresh,
   onRefreshConfig,
   onOpenWizard,
+  updateState = null,
+  onUpdateStateChange,
+  initialSubTab,
 }: SettingsViewProps) {
-  const [subTab, setSubTab] = useState<SubTab>('system');
+  const [subTab, setSubTab] = useState<SubTab>(initialSubTab ?? 'system');
+  React.useEffect(() => {
+    if (initialSubTab) setSubTab(initialSubTab);
+  }, [initialSubTab]);
   const [notice, setNotice] = useState<{ text: string; tone: 'ok' | 'rose' } | null>(null);
   const [scanning, setScanning] = useState(false);
   const [secretInputs, setSecretInputs] = useState<Record<string, string>>({});
@@ -314,6 +325,7 @@ export function SettingsView({
             { id: 'storage', label: 'Storage & Backup' },
             { id: 'secrets', label: 'API Keys & Secrets' },
             { id: 'integrations', label: 'MCP & Integrations' },
+            { id: 'updates', label: 'Updates' },
             { id: 'audit', label: 'Audit Log' },
             { id: 'architecture', label: 'Architecture' },
           ] as Array<{ id: SubTab; label: string }>
@@ -882,7 +894,10 @@ export function SettingsView({
           </p>
           <div className="space-y-3">
             {[
-              { key: 'geminiApiKey', label: 'Optional Cloud AI API Key (Gemini)' },
+              { key: 'geminiApiKey', label: 'Optional Cloud AI API Key (Google Gemini)' },
+              { key: 'openrouterApiKey', label: 'OpenRouter AI API Key (Multi-Model Cloud Router)' },
+              { key: 'nvidiaApiKey', label: 'NVIDIA NIM API Key (NVIDIA Hosted Inference API)' },
+              { key: 'langsearchApiKey', label: 'LangSearch Web Intelligence API Key' },
               { key: 'tavilyApiKey', label: 'Tavily Web Search API Key' },
               { key: 'braveApiKey', label: 'Brave Search API Key' },
             ].map((item) => {
@@ -990,6 +1005,14 @@ export function SettingsView({
             </article>
           ))}
         </div>
+      )}
+
+      {/* Desktop Application Updates */}
+      {subTab === 'updates' && (
+        <UpdatesPanel
+          updateState={updateState}
+          onStateChange={(next) => onUpdateStateChange?.(next)}
+        />
       )}
 
       {/* Audit Log */}

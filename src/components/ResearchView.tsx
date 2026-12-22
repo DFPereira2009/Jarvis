@@ -21,6 +21,7 @@ import type {
   ResearchSourceRecord,
   SearchProviderConfig,
   SearchProviderId,
+  SearchProviderOptions,
 } from '../shared/types';
 import { GlassSurface, SectionHeader } from './ui/GlassPrimitives';
 import { apiFetch } from '../utils/apiClient';
@@ -82,6 +83,9 @@ export function ResearchView() {
 
   const [searxngEndpoint, setSearxngEndpoint] = useState('');
   const [checkingProvider, setCheckingProvider] = useState<SearchProviderId | null>(null);
+  const [testingProvider, setTestingProvider] = useState<SearchProviderId | null>(null);
+  const [lsIncludeDomains, setLsIncludeDomains] = useState('');
+  const [lsExcludeDomains, setLsExcludeDomains] = useState('');
   const [feedback, setFeedback] = useState<{ text: string; tone: 'ok' | 'amber' | 'rose' } | null>(null);
 
   const loadWorkspace = async () => {
@@ -400,7 +404,7 @@ export function ResearchView() {
 
   const handleUpdateProvider = async (
     id: SearchProviderId,
-    patch: { enabled?: boolean; priority?: number; endpoint?: string }
+    patch: { enabled?: boolean; priority?: number; endpoint?: string; options?: SearchProviderOptions }
   ) => {
     const resp = await apiFetch(`/api/research/providers/${encodeURIComponent(id)}`, {
       method: 'PUT',
@@ -432,6 +436,31 @@ export function ResearchView() {
       }
     } finally {
       setCheckingProvider(null);
+    }
+  };
+
+  const handleTestProvider = async (id: SearchProviderId) => {
+    setTestingProvider(id);
+    setFeedback(null);
+    try {
+      const resp = await apiFetch(`/api/research/providers/${encodeURIComponent(id)}/test`, {
+        method: 'POST',
+      });
+      const data = (await resp.json()) as { ok?: boolean; provider?: SearchProviderConfig; message?: string };
+      if (data.provider) {
+        setProviders((prev) => prev.map((p) => (p.id === id ? data.provider! : p)));
+      }
+      setFeedback({
+        text: data.message || (resp.ok ? 'Connection test succeeded.' : 'Connection test failed.'),
+        tone: data.ok ? 'ok' : 'amber',
+      });
+    } catch (err) {
+      setFeedback({
+        text: err instanceof Error ? err.message : 'Connection test failed.',
+        tone: 'rose',
+      });
+    } finally {
+      setTestingProvider(null);
     }
   };
 
@@ -1076,6 +1105,133 @@ export function ResearchView() {
                       >
                         Save
                       </button>
+                    </div>
+                  )}
+
+                  {p.id === 'langsearch' && (
+                    <div className="space-y-2 rounded-lg border border-sky-400/15 bg-slate-950/60 p-2.5 text-[11px]">
+                      <div className="grid grid-cols-2 gap-2">
+                        <label className="space-y-1 text-slate-400">
+                          <span>Transport</span>
+                          <select
+                            aria-label="LangSearch transport"
+                            value={p.options?.transport ?? 'api'}
+                            onChange={(e) =>
+                              void handleUpdateProvider('langsearch', {
+                                options: { transport: e.target.value as 'api' | 'mcp' },
+                              })
+                            }
+                            className="w-full rounded border border-slate-700 bg-slate-900 px-1.5 py-1 text-[11px] text-slate-100"
+                          >
+                            <option value="api">REST API (official)</option>
+                            <option value="mcp">Hosted MCP</option>
+                          </select>
+                        </label>
+                        <label className="space-y-1 text-slate-400">
+                          <span>Freshness</span>
+                          <select
+                            aria-label="LangSearch freshness"
+                            value={p.options?.freshness ?? 'noLimit'}
+                            onChange={(e) =>
+                              void handleUpdateProvider('langsearch', {
+                                options: {
+                                  freshness: e.target.value as SearchProviderOptions['freshness'],
+                                },
+                              })
+                            }
+                            className="w-full rounded border border-slate-700 bg-slate-900 px-1.5 py-1 text-[11px] text-slate-100"
+                          >
+                            <option value="noLimit">Any time</option>
+                            <option value="oneDay">Past 24h</option>
+                            <option value="oneWeek">Past week</option>
+                            <option value="oneMonth">Past month</option>
+                            <option value="oneYear">Past year</option>
+                          </select>
+                        </label>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="flex items-center gap-1.5 text-slate-400">
+                          Results
+                          <input
+                            type="number"
+                            min={1}
+                            max={50}
+                            value={p.options?.maxResults ?? 6}
+                            onChange={(e) =>
+                              void handleUpdateProvider('langsearch', {
+                                options: { maxResults: Number(e.target.value) },
+                              })
+                            }
+                            className="w-14 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[11px] text-slate-100 tabular-nums"
+                          />
+                        </label>
+                        <label className="flex items-center gap-1.5 text-slate-300">
+                          <input
+                            type="checkbox"
+                            checked={p.options?.includeFullText !== false}
+                            onChange={(e) =>
+                              void handleUpdateProvider('langsearch', {
+                                options: { includeFullText: e.target.checked },
+                              })
+                            }
+                            className="accent-sky-400"
+                          />
+                          Full text
+                        </label>
+                      </div>
+
+                      <div className="space-y-1">
+                        <input
+                          type="text"
+                          value={lsIncludeDomains || (p.options?.includeDomains ?? []).join(', ')}
+                          onChange={(e) => setLsIncludeDomains(e.target.value)}
+                          placeholder="Include domains (comma-separated)"
+                          aria-label="LangSearch include domains"
+                          className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[10px] text-slate-200 placeholder:text-slate-500"
+                        />
+                        <input
+                          type="text"
+                          value={lsExcludeDomains || (p.options?.excludeDomains ?? []).join(', ')}
+                          onChange={(e) => setLsExcludeDomains(e.target.value)}
+                          placeholder="Exclude domains (comma-separated)"
+                          aria-label="LangSearch exclude domains"
+                          className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[10px] text-slate-200 placeholder:text-slate-500"
+                        />
+                        <div className="flex items-center justify-between gap-2 pt-0.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const inc = (lsIncludeDomains || (p.options?.includeDomains ?? []).join(','))
+                                .split(',')
+                                .map((s) => s.trim())
+                                .filter(Boolean);
+                              const exc = (lsExcludeDomains || (p.options?.excludeDomains ?? []).join(','))
+                                .split(',')
+                                .map((s) => s.trim())
+                                .filter(Boolean);
+                              void handleUpdateProvider('langsearch', {
+                                options: { includeDomains: inc, excludeDomains: exc },
+                              });
+                            }}
+                            className="rounded border border-sky-400/30 px-2 py-0.5 text-[10px] text-sky-200 hover:bg-sky-500/15"
+                          >
+                            Save filters
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!p.configured || testingProvider === 'langsearch'}
+                            onClick={() => void handleTestProvider('langsearch')}
+                            className="rounded border border-emerald-400/30 px-2 py-0.5 text-[10px] text-emerald-200 hover:bg-emerald-500/15 disabled:opacity-45"
+                            title="Runs 1 live search query (consumes API quota)"
+                          >
+                            {testingProvider === 'langsearch' ? 'Testing…' : 'Test live (1 query)'}
+                          </button>
+                        </div>
+                      </div>
+                      <p className="text-[10px] text-slate-500">
+                        Store key in Settings → API Keys &amp; Secrets. Rate limits and plan quotas apply.
+                      </p>
                     </div>
                   )}
 

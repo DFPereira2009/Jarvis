@@ -50,6 +50,13 @@ function compatibilityBadge(status?: ModelInfo['compatibility']): {
 
 export function AiControlView({ state, configSnapshot, onRefresh }: AiControlViewProps) {
   const [ollamaUrl, setOllamaUrl] = useState(state.routingConfig.ollamaUrl);
+  const [nvidiaBaseUrl, setNvidiaBaseUrl] = useState(
+    state.routingConfig.nvidiaBaseUrl || 'https://integrate.api.nvidia.com/v1'
+  );
+  const [testingProvider, setTestingProvider] = useState<string | null>(null);
+  const [providerTestResult, setProviderTestResult] = useState<
+    Record<string, { ok: boolean; message: string }>
+  >({});
   const [probeResult, setProbeResult] = useState<OllamaProbeResult | null>(null);
   const [probing, setProbing] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
@@ -58,6 +65,35 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
 
   const [diagnostics, setDiagnostics] = useState<ModelDiagnosticsReport | null>(null);
   const [runningDiagnostics, setRunningDiagnostics] = useState(false);
+
+  const testProvider = async (providerId: string) => {
+    setTestingProvider(providerId);
+    try {
+      const resp = await apiFetch(`/api/ai/providers/${encodeURIComponent(providerId)}/test`, {
+        method: 'POST',
+      });
+      const data = (await resp.json()) as { ok: boolean; latencyMs?: number; error?: string };
+      setProviderTestResult((prev) => ({
+        ...prev,
+        [providerId]: {
+          ok: Boolean(data.ok),
+          message: data.ok
+            ? `Connected successfully (${data.latencyMs ?? 0} ms)`
+            : data.error || 'Connection failed',
+        },
+      }));
+    } catch (err) {
+      setProviderTestResult((prev) => ({
+        ...prev,
+        [providerId]: {
+          ok: false,
+          message: err instanceof Error ? err.message : 'Test failed',
+        },
+      }));
+    } finally {
+      setTestingProvider(null);
+    }
+  };
 
   const [visionPrompt, setVisionPrompt] = useState(
     'Identifica os elementos principais, texto visível (OCR) e recomendações práticas.'
@@ -379,6 +415,76 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
                   : state.routingConfig.lastOllamaStatus === 'offline'
                     ? state.routingConfig.lastOllamaError || 'Ollama offline. Start `ollama serve` and click Refresh Ollama.'
                     : 'Ollama not yet probed this session. Click Refresh Ollama to discover installed local models.'}
+            </div>
+
+            {/* NVIDIA NIM Endpoint */}
+            <div className="space-y-1.5 pt-3 border-t border-sky-200/10">
+              <label className="text-xs font-medium text-slate-300" htmlFor="nvidia-url-input">
+                NVIDIA NIM Endpoint (Hosted or Local/LAN Container)
+              </label>
+              <div className="flex flex-wrap gap-2">
+                <input
+                  id="nvidia-url-input"
+                  type="text"
+                  value={nvidiaBaseUrl}
+                  onChange={(e) => setNvidiaBaseUrl(e.target.value)}
+                  placeholder="https://integrate.api.nvidia.com/v1"
+                  className="min-w-[200px] flex-1 rounded-xl border border-sky-200/15 bg-[#050c19] px-3 py-2 font-mono text-xs text-slate-100 focus:border-sky-400/50 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => void updateConfig({ nvidiaBaseUrl })}
+                  disabled={savingConfig || nvidiaBaseUrl === (state.routingConfig.nvidiaBaseUrl || 'https://integrate.api.nvidia.com/v1')}
+                  className="rounded-xl border border-sky-200/15 bg-slate-900/60 px-3 py-2 text-xs font-medium text-slate-200 hover:border-sky-300/40 disabled:opacity-45"
+                >
+                  Save NIM URL
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-400">
+                Default: <span className="font-mono text-slate-300">https://integrate.api.nvidia.com/v1</span>. For local or LAN NIM containers, set <span className="font-mono text-slate-300">http://localhost:8000/v1</span>.
+              </p>
+            </div>
+
+            {/* Provider Connectivity & Diagnostics Hub */}
+            <div className="space-y-2 pt-3 border-t border-sky-200/10">
+              <div className="text-xs font-medium text-slate-300">Provider Connection Tests</div>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                {(
+                  [
+                    { id: 'ollama', name: 'Ollama' },
+                    { id: 'openrouter', name: 'OpenRouter' },
+                    { id: 'nvidia', name: 'NVIDIA NIM' },
+                    { id: 'gemini', name: 'Gemini' },
+                  ] as const
+                ).map((prov) => {
+                  const result = providerTestResult[prov.id];
+                  return (
+                    <div
+                      key={prov.id}
+                      className="flex flex-col justify-between rounded-xl border border-sky-200/10 bg-slate-950/40 p-2.5 text-xs"
+                    >
+                      <div className="font-semibold text-slate-200">{prov.name}</div>
+                      {result && (
+                        <div
+                          className={`mt-1 text-[10px] leading-tight ${
+                            result.ok ? 'text-emerald-300' : 'text-rose-300'
+                          }`}
+                        >
+                          {result.message}
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        disabled={testingProvider === prov.id}
+                        onClick={() => void testProvider(prov.id)}
+                        className="mt-2 rounded-lg border border-sky-200/20 bg-slate-900/60 px-2 py-1 text-[11px] font-medium text-slate-300 hover:border-sky-300/50 hover:text-white disabled:opacity-50"
+                      >
+                        {testingProvider === prov.id ? 'Testing…' : 'Test API'}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           </div>
         </GlassSurface>

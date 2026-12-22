@@ -18,7 +18,7 @@ Jarvis combines an on-device **SQLite (`node:sqlite`) + FTS5** memory graph with
 ## Internet Research Pipeline (`server/research/`)
 
 - **Intent Decision Engine**: Avoids redundant web searches when local knowledge, direct conversation, or offline reasoning already answers the prompt.
-- **Pluggable Search Providers**: Supports self-hosted **SearXNG** (`SEARXNG_URL`), **Brave Search** (`BRAVE_SEARCH_API_KEY`), and **Tavily** (`TAVILY_API_KEY`) with per-provider cooldown tracking on HTTP `429` responses.
+- **Pluggable Search Providers**: Supports self-hosted **SearXNG** (`SEARXNG_URL`), **Wikipedia**, **Brave Search** (`BRAVE_SEARCH_API_KEY`), **Tavily** (`TAVILY_API_KEY`), and **LangSearch** (encrypted `langsearchApiKey` in `SecretStore`, official REST API and hosted MCP Streamable HTTP endpoint) with per-provider cooldown tracking on HTTP `429` responses and honest error classification.
 - **Network & Content Safeguards**:
   - Outbound HTTP/HTTPS fetches resolve DNS upfront and block loopback, RFC 1918 private networks, link-local metadata endpoints (`169.254.169.254`), IPv4-mapped IPv6 targets, credentials in URLs, and unsafe redirects.
   - Enforces streamed byte caps, strips hidden HTML, fences untrusted page content before model synthesis, and detects prompt-injection patterns before saving findings into memory.

@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { DATA_DIR, STORAGE_LAYOUT } from '../store';
 import type { MemoryBackupInfo, OpenJarvisState } from '../../src/shared/types';
 
-export const CURRENT_SCHEMA_VERSION = 6;
+export const CURRENT_SCHEMA_VERSION = 7;
 
 export function normalizeAlias(value: string): string {
   return value
@@ -258,6 +258,10 @@ export class MemoryDatabase {
 
     if (current < 6) {
       this.applyMigrationV6();
+    }
+
+    if (current < 7) {
+      this.applyMigrationV7();
     }
   }
 
@@ -677,6 +681,42 @@ export class MemoryDatabase {
       this.db
         .prepare('INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?, ?)')
         .run(6, now);
+    });
+  }
+
+  private applyMigrationV7(): void {
+    const now = new Date().toISOString();
+    this.transaction(() => {
+      this.addColumnIfMissing('search_providers', 'options_json', "TEXT NOT NULL DEFAULT '{}'");
+      const defaultLangSearchOpts = JSON.stringify({
+        transport: 'api',
+        maxResults: 6,
+        freshness: 'noLimit',
+        includeDomains: [],
+        excludeDomains: [],
+        includeFullText: true,
+        maxCharacters: 5000,
+      });
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO search_providers
+            (id, name, enabled, priority, endpoint, requires_api_key, paid_possible, env_var_name, options_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          'langsearch',
+          'LangSearch Web Intelligence',
+          1,
+          5,
+          'https://api.langsearch.com/v1/web-search',
+          1,
+          1,
+          'LANGSEARCH_API_KEY',
+          defaultLangSearchOpts
+        );
+      this.db
+        .prepare('INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?, ?)')
+        .run(7, now);
     });
   }
 

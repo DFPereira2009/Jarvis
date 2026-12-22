@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AuthStatusInfo, ClientConfigSnapshot, PrinterProtocolInfo } from '../shared/configTypes';
 import type {
+  AiProviderSummary,
+  AiRoutingConfig,
   McpServerStatus,
   OpenJarvisState,
   OrchestratorTask,
@@ -41,6 +43,7 @@ export function useOpenJarvis() {
   } | null>(null);
   const chatAbortRef = useRef<AbortController | null>(null);
   const inFlightSendRef = useRef(false);
+  const requestSeqRef = useRef(0);
   const wsRef = useRef<WebSocket | null>(null);
 
   const isAuthenticated = Boolean(authStatus?.authenticated);
@@ -306,6 +309,7 @@ export function useOpenJarvis() {
   }, [clearProtectedState, refreshAuthStatus]);
 
   const cancelCommand = useCallback(() => {
+    requestSeqRef.current += 1;
     if (chatAbortRef.current) {
       chatAbortRef.current.abort('Request cancelled by user.');
       chatAbortRef.current = null;
@@ -336,6 +340,7 @@ export function useOpenJarvis() {
         return { error: 'A request is already in progress. Wait or cancel it before sending another.' };
       }
       inFlightSendRef.current = true;
+      const currentSeq = ++requestSeqRef.current;
       const controller = new AbortController();
       chatAbortRef.current = controller;
       setSending(true);
@@ -358,20 +363,25 @@ export function useOpenJarvis() {
           message?: { text?: string };
         };
         if (data.state) setState(data.state);
-        if (!resp.ok && data.error && !data.consentChallenge) {
-          setError(data.error);
-          setLastChatError({
-            message: data.error,
-            errorCode: data.errorCode,
-            retryable: data.retryable !== false,
-          });
-          lastFailedRef.current = { text, options };
-        } else if (resp.ok) {
-          lastFailedRef.current = null;
-          setLastChatError(null);
+        if (requestSeqRef.current === currentSeq) {
+          if (!resp.ok && data.error && !data.consentChallenge) {
+            setError(data.error);
+            setLastChatError({
+              message: data.error,
+              errorCode: data.errorCode,
+              retryable: data.retryable !== false,
+            });
+            lastFailedRef.current = { text, options };
+          } else if (resp.ok) {
+            lastFailedRef.current = null;
+            setLastChatError(null);
+          }
         }
         return data;
       } catch (err) {
+        if (requestSeqRef.current !== currentSeq) {
+          return { error: 'Request superseded.', errorCode: 'aborted', retryable: true };
+        }
         const isAbort = err instanceof Error && err.name === 'AbortError';
         const msg = isAbort
           ? 'Request cancelled by user.'
@@ -390,8 +400,10 @@ export function useOpenJarvis() {
         if (chatAbortRef.current === controller) {
           chatAbortRef.current = null;
         }
-        inFlightSendRef.current = false;
-        setSending(false);
+        if (requestSeqRef.current === currentSeq) {
+          inFlightSendRef.current = false;
+          setSending(false);
+        }
       }
     },
     []
@@ -663,6 +675,91 @@ export function useOpenJarvis() {
     []
   );
 
+  const updateRoutingConfig = useCallback(async (patch: Partial<AiRoutingConfig>) => {
+    try {
+      const resp = await apiFetch('/api/models/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      if (!resp.ok) {
+        const data = (await resp.json()) as { error?: string };
+        return { ok: false, error: data.error || `HTTP ${resp.status}` };
+      }
+      const routing = (await resp.json()) as AiRoutingConfig;
+      setState((prev) => (prev ? { ...prev, routingConfig: routing } : prev));
+      return { ok: true, routing };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Failed to update routing configuration.' };
+    }
+  }, []);
+
+  const listAiProviders = useCallback(async (): Promise<{ ok: boolean; providers?: AiProviderSummary[]; error?: string }> => {
+    try {
+      const resp = await apiFetch('/api/ai/providers');
+      if (!resp.ok) return { ok: false, error: `HTTP ${resp.status}` };
+      const data = (await resp.json()) as { providers: AiProviderSummary[] };
+      return { ok: true, providers: data.providers };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Failed to list AI providers.' };
+    }
+  }, []);
+
+  const testAiProvider = useCallback(async (id: string) => {
+    try {
+      const resp = await apiFetch(`/api/ai/providers/${encodeURIComponent(id)}/test`, {
+        method: 'POST',
+      });
+      const data = (await resp.json()) as {
+        ok: boolean;
+        test?: any;
+        providers?: AiProviderSummary[];
+        state?: OpenJarvisState;
+        error?: string;
+      };
+      if (data.state) setState(data.state);
+      return data;
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Test failed.' };
+    }
+  }, []);
+
+  const refreshAiProviderModels = useCallback(async (id?: string) => {
+    const targetId = id && id.trim() ? id.trim() : 'ollama';
+    try {
+      const resp = await apiFetch(`/api/ai/providers/${encodeURIComponent(targetId)}/models`, {
+        method: 'POST',
+      });
+      const data = (await resp.json()) as {
+        ok: boolean;
+        models?: any[];
+        providers?: AiProviderSummary[];
+        state?: OpenJarvisState;
+        error?: string;
+      };
+      if (data.state) setState(data.state);
+      return data;
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Failed to refresh models.' };
+    }
+  }, []);
+
+  const toggleModelLoad = useCallback(async (modelId: string) => {
+    try {
+      const resp = await apiFetch(`/api/models/${encodeURIComponent(modelId)}/toggle-load`, {
+        method: 'POST',
+      });
+      const data = (await resp.json()) as OpenJarvisState | { error?: string };
+      if (resp.ok) {
+        setState(data as OpenJarvisState);
+        return { ok: true };
+      }
+      return { ok: false, error: (data as { error?: string }).error || `HTTP ${resp.status}` };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Toggle failed.' };
+    }
+  }, []);
+
   const refreshState = fetchState;
 
   return {
@@ -706,5 +803,10 @@ export function useOpenJarvis() {
     toggleEmergencyStop,
     refreshState,
     fetchMetrics,
+    updateRoutingConfig,
+    listAiProviders,
+    testAiProvider,
+    refreshAiProviderModels,
+    toggleModelLoad,
   };
 }

@@ -16,6 +16,7 @@ const { configureSessionSecurity, attachNavigationGuards } = require('./security
 const { loadWindowState, saveWindowState } = require('./window-state.cjs');
 const { registerIpcHandlers } = require('./ipc-handlers.cjs');
 const { AudioMixerManager } = require('./audio-mixer.cjs');
+const { UpdaterService, isTrustedGitHubHttpsUrl } = require('./updater.cjs');
 
 const ELECTRON_DIR = __dirname;
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -24,6 +25,7 @@ let mainWindow = null;
 let tray = null;
 let backendManager = null;
 let audioMixer = null;
+let updaterService = null;
 let isQuitting = false;
 let cleanupFinished = false;
 let startupLockPromise = null;
@@ -409,6 +411,19 @@ if (!gotLock) {
       }
     });
 
+    updaterService = new UpdaterService({
+      appVersion: app.getVersion(),
+      installMode: getInstallMode(),
+      isDevMode: isDevMode(),
+      userDataDir: app.getPath('userData'),
+      platform: process.platform,
+    });
+    updaterService.on('state-changed', (nextState) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('jarvis:updater-state-changed', nextState);
+      }
+    });
+
     registerIpcHandlers(ipcMain, {
       appName: 'Jarvis',
       appVersion: app.getVersion(),
@@ -420,6 +435,14 @@ if (!gotLock) {
       getInstallMode,
       isDevMode,
       getAudioMixer: () => audioMixer,
+      getUpdater: () => updaterService,
+      openExternalReleaseUrl: async (url) => {
+        if (!isTrustedGitHubHttpsUrl(url, { releasePageOnly: true })) {
+          return { ok: false, error: 'Untrusted release URL blocked.' };
+        }
+        await shell.openExternal(url);
+        return { ok: true };
+      },
       retryStartup: () => bootBackend(),
       restartBackend: () => bootBackend(),
       openPath: async (dir) => {
@@ -442,6 +465,11 @@ if (!gotLock) {
 app.on('before-quit', (event) => {
   isQuitting = true;
   if (cleanupFinished) return;
+
+  if (updaterService) {
+    updaterService.dispose();
+    updaterService = null;
+  }
 
   if (audioMixer) {
     audioMixer.dispose();

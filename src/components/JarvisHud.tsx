@@ -10,6 +10,7 @@ import {
   Send,
   ShieldAlert,
   Smartphone,
+  Sliders,
   Square,
   Volume2,
   VolumeX,
@@ -17,6 +18,7 @@ import {
 } from 'lucide-react';
 import type {
   AgentProfile,
+  AiRoutingConfig,
   JarvisState,
   OpenJarvisState,
   SystemMetrics,
@@ -37,6 +39,8 @@ import {
 import { AgentEmblem } from './AgentEmblem';
 import { JarvisOrb } from './JarvisOrb';
 import { ConversationModal } from './ConversationModal';
+import { ModelQuickSelectorModal } from './ModelQuickSelectorModal';
+import { SafeRichText } from './SafeRichText';
 import {
   CircularGauge,
   GlassSurface,
@@ -92,6 +96,9 @@ interface JarvisHudProps {
   onToggleMicKill: () => void;
   onNavigate: (tab: WorkspaceTab) => void;
   onRunRoutine: (id: string) => Promise<void>;
+  onUpdateRoutingConfig?: (updates: Partial<AiRoutingConfig>) => Promise<{ ok: boolean; error?: string }>;
+  onRefreshModels?: (providerId?: string) => Promise<{ ok: boolean; error?: string }>;
+  onToggleModelLoad?: (modelId: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
 const QUICK_COMMANDS = [
@@ -151,9 +158,13 @@ export function JarvisHud({
   onToggleMicKill,
   onNavigate,
   onRunRoutine,
+  onUpdateRoutingConfig,
+  onRefreshModels,
+  onToggleModelLoad,
 }: JarvisHudProps) {
   const [input, setInput] = useState('');
   const [isFeedOpen, setIsFeedOpen] = useState(false);
+  const [isModelSelectorOpen, setIsModelSelectorOpen] = useState(false);
   const [attachment, setAttachment] = useState<{
     name: string;
     mimeType: string;
@@ -328,13 +339,18 @@ export function JarvisHud({
   const ramPct = metrics?.ramUsagePct ?? 0;
   const ramUsed = metrics?.ramUsedGb ?? 0;
   const ramTotal = metrics?.ramTotalGb ?? 32;
-  const vramUsed = metrics?.targetHardware.vramAllocatedGb ?? 5.4;
-  const vramTotal = metrics?.targetHardware.vramTotalGb ?? 12;
-  const vramPct = Math.round((vramUsed / Math.max(1, vramTotal)) * 100);
+  const vramUsed = metrics?.targetHardware?.vramAllocatedGb ?? 0;
+  const vramTotal = metrics?.targetHardware?.vramTotalGb ?? 0;
+  const vramPct = vramTotal > 0 ? Math.round((vramUsed / vramTotal) * 100) : 0;
   const healthPct = state.emergencyStop ? 32 : wsConnected ? 100 : 78;
   const connectedDevices = state.devices.filter((d) => d.status === 'connected');
-  const activeAgentModel = state.models.find((m) => m.id === activeAgent.modelId) ??
-    state.models.find((m) => m.id === state.routingConfig.activeLocalModelId);
+  const activeSelectedModelId =
+    state.routingConfig.selectionMode === 'manual' && state.routingConfig.manualModelId
+      ? state.routingConfig.manualModelId
+      : state.routingConfig.activeLocalModelId || activeAgent.modelId;
+  const activeAgentModel =
+    state.models.find((m) => m.id === activeSelectedModelId) ??
+    state.models.find((m) => m.id === activeAgent.modelId);
 
   const statusHeadline = state.emergencyStop
     ? 'Emergency Stop Active'
@@ -414,7 +430,7 @@ export function JarvisHud({
               <CircularGauge
                 value={vramPct}
                 label="VRAM"
-                sublabel={`${vramUsed}/${vramTotal} GB`}
+                sublabel={vramTotal > 0 ? `${vramUsed}/${vramTotal} GB` : 'Shared'}
                 color={theme.secondaryAccent}
               />
             </div>
@@ -433,10 +449,18 @@ export function JarvisHud({
             <div className="mt-3 space-y-2 text-xs">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-slate-600 dark:text-slate-400">Active model</span>
-                <span className="max-w-[140px] truncate font-mono text-slate-900 dark:text-slate-100">
-                  {activeAgentModel?.name.replace(' Instruct (Q4)', '').replace(' (Q4)', '') ??
-                    activeAgent.modelId}
-                </span>
+                <button
+                  type="button"
+                  onClick={() => setIsModelSelectorOpen(true)}
+                  className="flex items-center gap-1 max-w-[145px] truncate font-mono text-slate-900 transition-colors hover:text-sky-500 dark:text-slate-100 dark:hover:text-sky-300"
+                  title="Click to open AI Model & Provider Selector"
+                >
+                  <span className="truncate">
+                    {activeAgentModel?.name.replace(' Instruct (Q4)', '').replace(' (Q4)', '') ??
+                      activeSelectedModelId}
+                  </span>
+                  <span className="text-[10px] text-sky-400 underline shrink-0">Change</span>
+                </button>
               </div>
               <div className="flex items-center justify-between gap-2">
                 <span className="text-slate-600 dark:text-slate-400">Permission ceiling</span>
@@ -559,6 +583,28 @@ export function JarvisHud({
                 );
               })}
             </div>
+
+            {/* Quick Model Selector Trigger Badge in Center Stage */}
+            <div className="mt-1.5 flex items-center justify-center">
+              <button
+                type="button"
+                onClick={() => setIsModelSelectorOpen(true)}
+                className="inline-flex items-center gap-2 rounded-xl border border-sky-400/30 bg-sky-500/10 px-3 py-1 text-xs text-sky-200 transition-colors hover:border-sky-400/60 hover:bg-sky-500/20"
+                title="Select active model or change routing mode"
+              >
+                <Sliders className="h-3.5 w-3.5 text-sky-300" />
+                <span>
+                  AI Engine:{' '}
+                  <strong>
+                    {activeAgentModel?.name.replace(' Instruct (Q4)', '').replace(' (Q4)', '') ??
+                      activeSelectedModelId}
+                  </strong>
+                </span>
+                <span className="rounded bg-sky-500/25 px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wider text-sky-200">
+                  {state.routingConfig.selectionMode === 'manual' ? 'Manual Lock' : 'Auto Routing'}
+                </span>
+              </button>
+            </div>
           </div>
 
           {/* Unboxed Floating KPIs + Central 3D Reactor (scales down smoothly when voice expanded) */}
@@ -574,10 +620,10 @@ export function JarvisHud({
                 <div>
                   <div className="text-[11px] text-slate-600 dark:text-slate-400">VRAM budget</div>
                   <div className="mt-0.5 font-mono text-xl font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
-                    {vramPct}%
+                    {vramTotal > 0 ? `${vramPct}%` : 'Shared'}
                   </div>
                   <div className="font-mono text-[10px] text-slate-600 dark:text-slate-400 tabular-nums">
-                    {vramUsed}/{vramTotal} GB
+                    {vramTotal > 0 ? `${vramUsed}/${vramTotal} GB` : 'Host managed'}
                   </div>
                 </div>
                 <div className="h-px w-10 bg-slate-300/70 dark:bg-sky-200/15" aria-hidden="true" />
@@ -765,7 +811,7 @@ export function JarvisHud({
                           })}
                         </span>
                       </div>
-                      <p className="whitespace-pre-wrap leading-relaxed">{msg.text}</p>
+                      <SafeRichText text={msg.text} className="whitespace-pre-wrap leading-relaxed" />
                       {msg.routing?.requiresConsent && (
                         <button
                           type="button"
@@ -1250,6 +1296,17 @@ export function JarvisHud({
         onStopSpeaking={onStopSpeaking}
         onToggleMicKill={onToggleMicKill}
         quickCommands={QUICK_COMMANDS}
+      />
+
+      {/* Direct HUD Quick Model & Provider Selector Modal */}
+      <ModelQuickSelectorModal
+        open={isModelSelectorOpen}
+        onClose={() => setIsModelSelectorOpen(false)}
+        state={state}
+        sending={sending}
+        onUpdateRoutingConfig={onUpdateRoutingConfig}
+        onRefreshModels={onRefreshModels}
+        onToggleModelLoad={onToggleModelLoad}
       />
     </div>
   );

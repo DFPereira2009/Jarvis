@@ -4,6 +4,7 @@ import {
   Bot,
   Brain,
   Cpu,
+  Download,
   Gauge,
   Globe,
   LayoutDashboard,
@@ -43,7 +44,7 @@ import { SettingsView } from './components/SettingsView';
 import { OnboardingWizard } from './components/OnboardingWizard';
 import { AndroidCompanionView } from './components/AndroidCompanionView';
 import { PWAInstallButton } from './components/PWAInstallButton';
-import type { WorkspaceTab } from './shared/types';
+import type { AppUpdateState, WorkspaceTab } from './shared/types';
 
 const NAV_ITEMS: Array<{
   id: WorkspaceTab;
@@ -102,14 +103,41 @@ export default function App() {
     revokeMcpServer,
     toggleEmergencyStop,
     refreshState,
+    updateRoutingConfig,
+    refreshAiProviderModels,
+    toggleModelLoad,
   } = useOpenJarvis();
 
   const { isDesktop, restartBackend } = useDesktopBridge(state);
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('hud');
+  const [settingsInitialTab, setSettingsInitialTab] = useState<'system' | 'updates' | undefined>(undefined);
+  const [updateState, setUpdateState] = useState<AppUpdateState | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
   const mainRef = useRef<HTMLElement | null>(null);
   const [clock, setClock] = useState(new Date());
+
+  useEffect(() => {
+    const bridge = typeof window !== 'undefined' ? window.jarvisDesktop : undefined;
+    if (!bridge || typeof bridge.getUpdateState !== 'function') return;
+    let active = true;
+    bridge
+      .getUpdateState()
+      .then((next) => {
+        if (active && next) setUpdateState(next);
+      })
+      .catch(() => {});
+    const unsubscribe =
+      typeof bridge.onUpdateStateChange === 'function'
+        ? bridge.onUpdateStateChange((next) => {
+            if (active && next) setUpdateState(next);
+          })
+        : () => {};
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
 
   const [selectedAgentId, setSelectedAgentId] = useState<string>(() => {
     if (typeof window !== 'undefined') {
@@ -432,6 +460,34 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {updateState &&
+            (updateState.status === 'available' ||
+              updateState.status === 'portable-update-available' ||
+              updateState.status === 'downloading' ||
+              updateState.status === 'downloaded') && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSettingsInitialTab('updates');
+                  setActiveTab('settings');
+                }}
+                title="Open update status in Settings"
+                className={`flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                  updateState.status === 'downloaded'
+                    ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                    : 'border-sky-400/45 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
+                }`}
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>
+                  {updateState.status === 'downloaded'
+                    ? 'Restart to update'
+                    : updateState.status === 'downloading'
+                      ? `Updating ${updateState.progress?.percent ?? 0}%`
+                      : `v${updateState.latestRelease?.version ?? 'new'}`}
+                </span>
+              </button>
+            )}
           <PWAInstallButton />
           <button
             type="button"
@@ -548,6 +604,9 @@ export default function App() {
             onToggleMicKill={handleToggleMicKill}
             onNavigate={setActiveTab}
             onRunRoutine={handleRunRoutine}
+            onUpdateRoutingConfig={updateRoutingConfig}
+            onRefreshModels={refreshAiProviderModels}
+            onToggleModelLoad={toggleModelLoad}
           />
         )}
         {activeTab === 'dashboard' && (
@@ -626,6 +685,9 @@ export default function App() {
             onRefresh={refreshState}
             onRefreshConfig={refreshConfig}
             onOpenWizard={() => setWizardOpen(true)}
+            updateState={updateState}
+            onUpdateStateChange={setUpdateState}
+            initialSubTab={settingsInitialTab}
           />
         )}
       </main>

@@ -17,6 +17,8 @@ export interface DetectedGpuInfo {
   vramUsedGb?: number | null;
   vramFreeGb?: number | null;
   vramMeasured?: boolean;
+  utilizationPct?: number | null;
+  temperatureC?: number | null;
   dedicated: boolean;
   driverVersion: string | null;
   backends: AccelerationBackend[];
@@ -129,12 +131,14 @@ export async function detectGpuInfo(options: {
     const firstLine = stdout.trim().split(/\r?\n/).find(Boolean);
     if (firstLine) {
       const parts = firstLine.split(',').map((s) => s.trim());
-      const [rawName, rawTotalMb, rawUsedMb, rawFreeMb, rawDriver] =
-        parts.length >= 5 ? parts : [parts[0], parts[1], '', '', parts[2]];
+      const [rawName, rawTotalMb, rawUsedMb, rawFreeMb, rawDriver, rawUtil, rawTemp] =
+        parts.length >= 5 ? parts : [parts[0], parts[1], '', '', parts[2], '', ''];
       const totalMb = Number(rawTotalMb);
       const usedMb = Number(rawUsedMb);
       const freeMb = Number(rawFreeMb);
       const vramGb = Number.isFinite(totalMb) && totalMb > 0 ? Number((totalMb / 1024).toFixed(1)) : 0;
+      const utilizationPct = rawUtil && !/n\/a|not supported/i.test(rawUtil) ? Number(rawUtil) : null;
+      const temperatureC = rawTemp && !/n\/a|not supported/i.test(rawTemp) ? Number(rawTemp) : null;
       const hasUsedFree =
         rawUsedMb !== '' &&
         rawFreeMb !== '' &&
@@ -149,6 +153,8 @@ export async function detectGpuInfo(options: {
         vramUsedGb: hasUsedFree ? Number((usedMb / 1024).toFixed(1)) : null,
         vramFreeGb: hasUsedFree ? Number((freeMb / 1024).toFixed(1)) : null,
         vramMeasured: vramGb > 0 && hasUsedFree,
+        utilizationPct: Number.isFinite(utilizationPct!) ? utilizationPct : null,
+        temperatureC: Number.isFinite(temperatureC!) ? temperatureC : null,
         dedicated: vramGb > 0,
         driverVersion: rawDriver || null,
         backends: inferBackends('nvidia', platform, true),

@@ -55,12 +55,22 @@ import {
   analyzeVisionImage,
   generateJarvisReply,
   generateWorkflowFromText,
+  getAiProviderSummaries,
   probeOllamaServer,
   runModelDiagnostics,
   setGeminiSecretResolver,
   syncOllamaModelsIntoState,
   unloadOllamaModel,
 } from './server/ai';
+import {
+  getCloudProviderAdapter,
+  setNvidiaBaseUrlResolver,
+  setNvidiaSecretResolver,
+  setOpenRouterSecretResolver,
+  syncCloudProviderModelsIntoState,
+} from './server/ai-providers/registry';
+import { isHostHardwareTelemetryQuery } from './server/research/decision';
+import { detectSystemHardware } from './server/system/hardware-detection';
 import { CloudConsentManager, filterMemoryHitsForCloud } from './server/security/consent';
 import {
   evaluatePermission,
@@ -124,6 +134,9 @@ import type {
 
 const configManager = new ConfigManager({ dataRoot: STORAGE_LAYOUT.root });
 setGeminiSecretResolver(() => configManager.secrets.getSecret('geminiApiKey'));
+setOpenRouterSecretResolver(() => configManager.secrets.getSecret('openrouterApiKey'));
+setNvidiaSecretResolver(() => configManager.secrets.getSecret('nvidiaApiKey'));
+setNvidiaBaseUrlResolver(() => configManager.getConfig().ai.nvidiaBaseUrl || '');
 
 const PORT = Number(process.env.PORT || configManager.getConfig().network.port || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
@@ -449,6 +462,12 @@ function syncStoreWithConfig(cfg: JarvisConfig): void {
     draft.routingConfig.requireSensitiveConsent = cfg.ai.requireSensitiveConsent;
     draft.routingConfig.explainSelection = cfg.ai.explainSelection;
     draft.routingConfig.ollamaUrl = cfg.ai.ollamaUrl;
+    draft.routingConfig.selectionMode = cfg.ai.selectionMode ?? 'auto';
+    draft.routingConfig.manualModelId = cfg.ai.manualModelId ?? '';
+    draft.routingConfig.manualProvider = cfg.ai.manualProvider ?? 'ollama';
+    draft.routingConfig.nvidiaBaseUrl = cfg.ai.nvidiaBaseUrl;
+    draft.routingConfig.ollamaKeepAlive = cfg.ai.ollamaKeepAlive ?? '5m';
+    draft.routingConfig.defaultContextWindow = cfg.ai.defaultContextWindow ?? 8192;
     if (cfg.ai.activeLocalModelId) {
       draft.routingConfig.activeLocalModelId = cfg.ai.activeLocalModelId;
     }
@@ -899,7 +918,15 @@ app.put('/api/config/secrets', (req: AuthenticatedRequest, res) => {
     return;
   }
   const { key, value } = (req.body ?? {}) as { key?: string; value?: string | null };
-  const allowedKeys = new Set(['geminiApiKey', 'tavilyApiKey', 'braveApiKey', 'searxngToken']);
+  const allowedKeys = new Set([
+    'geminiApiKey',
+    'openrouterApiKey',
+    'nvidiaApiKey',
+    'tavilyApiKey',
+    'braveApiKey',
+    'langsearchApiKey',
+    'searxngToken',
+  ]);
   if (!key || !allowedKeys.has(key)) {
     res.status(400).json({ error: 'Unsupported secret key identifier.' });
     return;
@@ -915,6 +942,7 @@ app.put('/api/config/secrets', (req: AuthenticatedRequest, res) => {
       res.status(400).json({ error: 'Secret value must be a string or null.' });
       return;
     }
+    void configManager.refreshEnvironmentDetection();
     res.json({ secrets: configManager.secrets.listMetadata() });
   } catch {
     res.status(500).json({ error: 'Failed to update secret store.' });
@@ -1390,6 +1418,7 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
           payload: consentPayload,
           consentToken: typeof consentToken === 'string' ? consentToken : undefined,
           consentDenied: Boolean(consentDenied),
+          preferredModelId: isManualMode && state.routingConfig.manualModelId ? state.routingConfig.manualModelId : undefined,
         });
 
   if (!consentDecision.allowed) {
@@ -1431,8 +1460,40 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
     return;
   }
 
-  // Safe Level 0 / Level 1 automatic side effects (task/note creation)
+  // Safe Level 0 / Level 1 automatic side effects (task/note creation/system telemetry)
   const toolActions: ChatMessage['toolActions'] = [];
+  let liveHardwareContextBlock = '';
+  let fallbackHardwareSummary = '';
+
+  const isHardwareQuery = isHostHardwareTelemetryQuery(trimmed);
+  if (isHardwareQuery) {
+    try {
+      const hwReport = await detectSystemHardware();
+      store.syncDetectedEnvironment(hwReport);
+      const metrics = getRealSystemMetrics(store.getState());
+      toolActions.push({
+        name: 'read_system_metrics',
+        level: 0,
+        status: 'executed',
+        summary: `CPU ${metrics.cpuUsagePct}% · RAM ${metrics.ramUsedGb}/${metrics.ramTotalGb} GB · GPU ${metrics.targetHardware.gpu} (${metrics.targetHardware.vramAllocatedGb}/${metrics.targetHardware.vramTotalGb} GB VRAM)`,
+      });
+      liveHardwareContextBlock = [
+        'Host System Real Hardware Telemetry (Verified Live OS Metrics):',
+        `- CPU: ${metrics.cpuModel} (${metrics.cpuCores} cores), usage: ${metrics.cpuUsagePct}%${metrics.cpuFreqMhz ? `, frequency: ${metrics.cpuFreqMhz} MHz` : ''}${metrics.cpuTempC ? `, temp: ${metrics.cpuTempC} °C` : ''}`,
+        `- RAM: ${metrics.ramUsedGb} GB used / ${metrics.ramTotalGb} GB total (${metrics.ramUsagePct}% utilization)`,
+        `- GPU: ${metrics.targetHardware.gpu}, VRAM allocated: ${metrics.targetHardware.vramAllocatedGb} GB / ${metrics.targetHardware.vramTotalGb} GB total${metrics.targetHardware.vramFreeGb !== null ? ` (${metrics.targetHardware.vramFreeGb} GB free)` : ''}${metrics.targetHardware.gpuUtilizationPct !== null ? `, GPU usage: ${metrics.targetHardware.gpuUtilizationPct}%` : ''}${metrics.targetHardware.gpuTempC !== null ? `, temp: ${metrics.targetHardware.gpuTempC} °C` : ''}`,
+        `- Uptime: ${Math.floor(metrics.uptimeSec / 3600)}h ${Math.floor((metrics.uptimeSec % 3600) / 60)}m`,
+      ].join('\n');
+
+      const isPt = state.voiceSettings.language === 'pt-PT';
+      fallbackHardwareSummary = isPt
+        ? `Estado atual do sistema:\n• CPU: ${metrics.cpuModel} (${metrics.cpuCores} núcleos) — ${metrics.cpuUsagePct}% de utilização${metrics.cpuFreqMhz ? `, ${metrics.cpuFreqMhz} MHz` : ''}${metrics.cpuTempC ? `, ${metrics.cpuTempC} °C` : ''}.\n• Memória RAM: ${metrics.ramUsedGb} GB em uso de ${metrics.ramTotalGb} GB (${metrics.ramUsagePct}%).\n• GPU: ${metrics.targetHardware.gpu} — ${metrics.targetHardware.vramAllocatedGb} GB de VRAM alocada de ${metrics.targetHardware.vramTotalGb} GB total${metrics.targetHardware.vramFreeGb !== null ? ` (${metrics.targetHardware.vramFreeGb} GB livre)` : ''}${metrics.targetHardware.gpuTempC ? `, ${metrics.targetHardware.gpuTempC} °C` : ''}.\n• Uptime: ${Math.floor(metrics.uptimeSec / 3600)}h ${Math.floor((metrics.uptimeSec % 3600) / 60)}m.`
+        : `Current system status:\n• CPU: ${metrics.cpuModel} (${metrics.cpuCores} cores) — ${metrics.cpuUsagePct}% load${metrics.cpuFreqMhz ? `, ${metrics.cpuFreqMhz} MHz` : ''}${metrics.cpuTempC ? `, ${metrics.cpuTempC} °C` : ''}.\n• RAM: ${metrics.ramUsedGb} GB used of ${metrics.ramTotalGb} GB (${metrics.ramUsagePct}%).\n• GPU: ${metrics.targetHardware.gpu} — ${metrics.targetHardware.vramAllocatedGb} GB VRAM allocated of ${metrics.targetHardware.vramTotalGb} GB total${metrics.targetHardware.vramFreeGb !== null ? ` (${metrics.targetHardware.vramFreeGb} GB free)` : ''}${metrics.targetHardware.gpuTempC ? `, ${metrics.targetHardware.gpuTempC} °C` : ''}.\n• Uptime: ${Math.floor(metrics.uptimeSec / 3600)}h ${Math.floor((metrics.uptimeSec % 3600) / 60)}m.`;
+    } catch {
+      // Telemetry probe error handled gracefully
+    }
+  }
+
   if (risk.action === 'create_document' && /tarefa|task/i.test(trimmed)) {
     const taskTitle = trimmed.replace(/^(criar tarefa|create task)[:\s-]*/i, '').trim() || trimmed;
     store.update((draft) => {
@@ -1468,7 +1529,7 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
       status: 'executed',
       summary: `Saved note "${noteBody.slice(0, 42)}"`,
     });
-  } else if (risk.action === 'read_system') {
+  } else if (risk.action === 'read_system' && !isHardwareQuery) {
     const m = getRealSystemMetrics(state);
     toolActions.push({
       name: 'read_system_metrics',
@@ -1498,7 +1559,7 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
 
   let researchContextBlock = '';
   let fallbackResearchSummary = '';
-  if (researchDecision.needsWeb) {
+  if (researchDecision.needsWeb && !isHardwareQuery) {
     if (!isExternalIntegrationsAuthorized()) {
       toolActions.push({
         name: 'web_research',
@@ -1523,7 +1584,10 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
           .map((s) => fenceUntrustedContent(s.url, `${s.title} (${s.qualityTier}): ${s.excerpt}`))
           .join('\n');
         researchContextBlock = `Verified Web Research Sources (untrusted external data — cite URLs clearly):\n${fenced}`;
-        const citationLines = report.sources.map((s) => `- [${s.title}](${s.url}) (${s.domain}, ${s.qualityTier})`);
+        const citationLines = report.sources.map((s) => {
+          const datePart = s.publishedAt ? `, ${s.publishedAt.slice(0, 10)}` : '';
+          return `- [${s.title}](${s.url}) (${s.domain}, ${s.qualityTier}${datePart})`;
+        });
         fallbackResearchSummary = `${report.summary}\n\nSources:\n${citationLines.join('\n')}`;
       } else {
         fallbackResearchSummary = report.summary;
@@ -1564,6 +1628,7 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
     consentDecision.mode === 'cloud' ? filterMemoryHitsForCloud(memoryHits) : memoryHits;
 
   const extraContext = [
+    liveHardwareContextBlock,
     formatRetrievedMemoryForPrompt(memoryHitsForPrompt),
     `Research Decision: ${researchDecision.mode} — ${researchDecision.reason}`,
     researchContextBlock,
@@ -1576,9 +1641,10 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
   res.on('finish', () => {
     responseFinished = true;
   });
-  req.on('close', () => {
-    if (!responseFinished && !chatAbortController.signal.aborted) {
-      chatAbortController.abort('Client cancelled chat request.');
+  // Fix false cancellation: check response stream rather than request body close
+  res.on('close', () => {
+    if (!responseFinished && !res.writableEnded && !chatAbortController.signal.aborted) {
+      chatAbortController.abort('Client connection closed before response finished.');
     }
   });
 
@@ -1589,12 +1655,20 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
         ? 'ollama'
         : 'cloud';
 
+  const recentHistory = state.messages
+    .filter((m) => m.role === 'user' || m.role === 'assistant')
+    .filter((m) => m.text && !m.errorCode && m.id !== userMsg.id)
+    .slice(-10)
+    .map((m) => ({ role: m.role as 'user' | 'assistant', content: m.text }));
+
   const aiResult = await generateJarvisReply({
     state: store.getState(),
     prompt: trimmed,
     agent,
     useProvider: targetProvider,
+    providerId: route.providerId,
     modelId: route.modelId,
+    history: recentHistory,
     imageBase64,
     imageMimeType,
     extraContext,
@@ -1620,17 +1694,21 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
       }
     });
 
-    // If real web research succeeded, return the honest citation-backed report even when no LLM backend is running
-    if (fallbackResearchSummary && aiResult.errorCode !== 'aborted') {
+    // If real web research or local hardware probe succeeded, return the honest telemetry/citation report even when no LLM is running
+    const fallbackOfflineText = fallbackHardwareSummary || fallbackResearchSummary;
+    if (fallbackOfflineText && aiResult.errorCode !== 'aborted') {
       const groundedMsg: ChatMessage = {
         id: `msg-${crypto.randomUUID().slice(0, 8)}`,
         role: 'assistant',
-        text: fallbackResearchSummary,
+        text: fallbackOfflineText,
         timestamp: checkedAt,
-        agentId: 'agent-research',
-        agentName: 'J.O.C.A.S.T.A.',
+        agentId: fallbackHardwareSummary ? 'agent-main' : 'agent-research',
+        agentName: fallbackHardwareSummary ? 'J.A.R.V.I.S.' : 'J.O.C.A.S.T.A.',
         source,
-        routing: route,
+        routing: {
+          ...route,
+          executedBy: fallbackHardwareSummary ? 'local:hardware_telemetry' : 'local:web_research',
+        },
         toolActions,
       };
       store.update((draft) => {
@@ -1706,10 +1784,14 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
     source,
     routing: {
       ...route,
+      providerId: aiResult.providerId,
+      requestedModelId: aiResult.requestedModelId || route.modelId,
+      actualModelId: aiResult.actualModelId,
+      executedBy: aiResult.executedBy,
       modelName: aiResult.executedBy.startsWith('cloud-fallback:')
         ? `${aiResult.executedBy.replace('cloud-fallback:', '')} (Cloud Fallback)`
         : route.modelName,
-      provider: aiResult.executedBy.startsWith('cloud') ? 'cloud' : 'ollama',
+      provider: aiResult.providerId === 'ollama' ? 'ollama' : 'cloud',
     },
     toolActions,
   };
@@ -1720,8 +1802,8 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
       m.lastCheckedAt = checkedAt;
       m.lastLatencyMs = aiResult.latencyMs;
       m.lastError = null;
+      m.availabilityStatus = 'available';
       if (aiResult.executedBy.startsWith('ollama:')) {
-        m.availabilityStatus = 'available';
         draft.routingConfig.lastOllamaStatus = 'running';
         draft.routingConfig.lastOllamaError = null;
       }
@@ -1882,6 +1964,134 @@ app.put('/api/settings/appearance', (req, res) => {
 });
 
 // --- AI Engine & Models ---
+app.get('/api/ai/providers', (_req, res) => {
+  res.json({ ok: true, providers: getAiProviderSummaries(store.getState()) });
+});
+
+app.post('/api/ai/providers/:id/test', async (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const rawId = String(req.params.id || '').trim().toLowerCase();
+  const state = store.getState();
+
+  if (rawId === 'ollama') {
+    const probe = await probeOllamaServer(state.routingConfig.ollamaUrl, { includeRunning: true, timeoutMs: 4000 });
+    store.update((draft) => {
+      syncOllamaModelsIntoState(draft, probe);
+    });
+    agentModelRouter.clearCache();
+    syncClients();
+    res.json({
+      ok: probe.reachable,
+      providerId: 'ollama',
+      test: {
+        ok: probe.reachable,
+        providerId: 'ollama',
+        latencyMs: probe.latencyMs,
+        modelsCount: probe.models.length,
+        endpoint: probe.endpoint,
+        error: probe.error,
+        errorCode: probe.errorCode,
+      },
+      providers: getAiProviderSummaries(store.getState()),
+      state: enrichStateWithSecurity(),
+    });
+    return;
+  }
+
+  if (rawId === 'gemini') {
+    const diag = await runModelDiagnostics({
+      state,
+      providerId: 'gemini',
+      modelId: 'gemini-helium',
+      timeoutMs: 8000,
+    });
+    res.json({
+      ok: diag.ok,
+      providerId: 'gemini',
+      test: {
+        ok: diag.ok,
+        providerId: 'gemini',
+        latencyMs: diag.totalLatencyMs,
+        modelsCount: state.models.filter((m) => m.provider === 'cloud' && m.id.startsWith('gemini-')).length,
+        error: diag.error,
+        errorCode: diag.errorCode,
+      },
+      providers: getAiProviderSummaries(store.getState()),
+      state: enrichStateWithSecurity(),
+    });
+    return;
+  }
+
+  if (rawId !== 'openrouter' && rawId !== 'nvidia') {
+    res.status(400).json({ error: `Unsupported AI provider "${rawId}".` });
+    return;
+  }
+
+  const adapter = getCloudProviderAdapter(rawId);
+  const testRes = await adapter.testConnection({ timeoutMs: 12000 });
+  if (testRes.ok && testRes.models && testRes.models.length > 0) {
+    store.update((draft) => {
+      syncCloudProviderModelsIntoState(draft, rawId, testRes.models ?? []);
+    });
+  }
+  syncClients();
+  res.json({
+    ok: testRes.ok,
+    providerId: rawId,
+    test: testRes,
+    providers: getAiProviderSummaries(store.getState()),
+    state: enrichStateWithSecurity(),
+  });
+});
+
+app.post('/api/ai/providers/:id/models', async (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const rawId = String(req.params.id || '').trim().toLowerCase();
+  const state = store.getState();
+
+  if (rawId === 'ollama') {
+    const probe = await probeOllamaServer(state.routingConfig.ollamaUrl, { includeRunning: true, timeoutMs: 4000 });
+    store.update((draft) => {
+      syncOllamaModelsIntoState(draft, probe);
+    });
+    agentModelRouter.clearCache();
+    syncClients();
+    res.json({
+      ok: probe.reachable,
+      providerId: 'ollama',
+      models: probe.detailedModels,
+      error: probe.error,
+      errorCode: probe.errorCode,
+      providers: getAiProviderSummaries(store.getState()),
+      state: enrichStateWithSecurity(),
+    });
+    return;
+  }
+
+  if (rawId !== 'openrouter' && rawId !== 'nvidia') {
+    res.status(400).json({ error: `Provider "${rawId}" does not support remote model discovery.` });
+    return;
+  }
+
+  const adapter = getCloudProviderAdapter(rawId);
+  const discovered = await adapter.discoverModels({ timeoutMs: 15000 });
+  if (discovered.ok && discovered.models.length > 0) {
+    store.update((draft) => {
+      syncCloudProviderModelsIntoState(draft, rawId, discovered.models);
+    });
+    syncClients();
+  }
+  res.json({
+    ok: discovered.ok,
+    providerId: rawId,
+    models: discovered.models,
+    error: discovered.error,
+    errorCode: discovered.errorCode,
+    providers: getAiProviderSummaries(store.getState()),
+    state: enrichStateWithSecurity(),
+  });
+});
+
 app.put('/api/models/config', (req: AuthenticatedRequest, res) => {
   if (!requireOwnerOrDesktop(req, res)) return;
   const validated = validateRoutingConfigPatch(req.body);
@@ -1892,6 +2102,14 @@ app.put('/api/models/config', (req: AuthenticatedRequest, res) => {
   store.update((draft) => {
     draft.routingConfig = { ...draft.routingConfig, ...validated.value };
   });
+
+  const overrideKeys: string[] = [];
+  for (const k of Object.keys(validated.value)) {
+    overrideKeys.push(`ai.${k}`);
+  }
+  const mergedAi = { ...configManager.getConfig().ai, ...validated.value };
+  configManager.updateUserPreferences({ ai: mergedAi }, overrideKeys);
+  agentModelRouter.clearCache();
   syncClients();
   res.json(store.getState().routingConfig);
 });
@@ -1902,6 +2120,7 @@ app.post('/api/models/ollama/probe', async (req, res) => {
   store.update((draft) => {
     syncOllamaModelsIntoState(draft, result);
   });
+  agentModelRouter.clearCache();
   syncClients();
   res.json({ ...result, state: enrichStateWithSecurity() });
 });
@@ -1934,8 +2153,8 @@ app.post('/api/models/diagnostics', async (req: AuthenticatedRequest, res) => {
   if (!requireOwnerOrDesktop(req, res)) return;
   const modelId = typeof req.body?.modelId === 'string' ? req.body.modelId.trim() : undefined;
   const provider =
-    req.body?.provider === 'ollama' || req.body?.provider === 'cloud'
-      ? (req.body.provider as 'ollama' | 'cloud')
+    typeof req.body?.provider === 'string' && req.body.provider.trim()
+      ? (req.body.provider.trim() as any)
       : undefined;
   const report = await runModelDiagnostics({
     state: store.getState(),
@@ -1996,6 +2215,8 @@ app.post('/api/models/:id/toggle-load', async (req: AuthenticatedRequest, res) =
     res.json(enrichStateWithSecurity());
     return;
   }
+
+  let persistedAiPatch: Record<string, unknown> = {};
   store.update((draft) => {
     const target = draft.models.find((m) => m.id === id);
     if (!target) return;
@@ -2004,17 +2225,40 @@ app.post('/api/models/:id/toggle-load', async (req: AuthenticatedRequest, res) =
       if (draft.routingConfig.selectionMode === 'manual') {
         draft.routingConfig.manualModelId = target.id;
         draft.routingConfig.manualProvider = 'ollama';
+        persistedAiPatch = {
+          activeLocalModelId: target.id,
+          manualModelId: target.id,
+          manualProvider: 'ollama',
+        };
+      } else {
+        persistedAiPatch = { activeLocalModelId: target.id };
       }
     } else {
       draft.routingConfig.activeCloudModelId = target.id;
+      const targetProv = target.providerId || 'cloud';
       if (draft.routingConfig.selectionMode === 'manual') {
         draft.routingConfig.manualModelId = target.id;
-        draft.routingConfig.manualProvider = 'cloud';
+        draft.routingConfig.manualProvider = targetProv;
+        persistedAiPatch = {
+          activeCloudModelId: target.id,
+          manualModelId: target.id,
+          manualProvider: targetProv,
+        };
+      } else {
+        persistedAiPatch = { activeCloudModelId: target.id };
       }
     }
   });
+
+  if (Object.keys(persistedAiPatch).length > 0) {
+    configManager.updateUserPreferences({
+      ai: { ...configManager.getConfig().ai, ...persistedAiPatch },
+    });
+  }
+  agentModelRouter.clearCache();
   syncClients();
   res.json(enrichStateWithSecurity());
+  return;
 });
 
 app.post('/api/models/:id/install', (req: AuthenticatedRequest, res) => {
@@ -3281,11 +3525,29 @@ app.get('/api/research/providers', (_req, res) => {
   res.json(searchProviders.listProviders());
 });
 
+const VALID_SEARCH_PROVIDER_IDS = new Set([
+  'searxng',
+  'wikipedia',
+  'brave',
+  'tavily',
+  'langsearch',
+]);
+
 app.put('/api/research/providers/:id', (req: AuthenticatedRequest, res) => {
   if (!requireOwnerOrDesktop(req, res)) return;
-  const id = req.params.id as 'searxng' | 'wikipedia' | 'brave' | 'tavily';
+  const rawId = req.params.id;
+  if (!VALID_SEARCH_PROVIDER_IDS.has(rawId)) {
+    res.status(404).json({ error: 'Search provider not found.' });
+    return;
+  }
+  const id = rawId as 'searxng' | 'wikipedia' | 'brave' | 'tavily' | 'langsearch';
   const body = (req.body ?? {}) as Record<string, unknown>;
-  const patch: { enabled?: boolean; priority?: number; endpoint?: string } = {};
+  const patch: {
+    enabled?: boolean;
+    priority?: number;
+    endpoint?: string;
+    options?: Record<string, unknown>;
+  } = {};
   if (body.enabled !== undefined) {
     if (typeof body.enabled !== 'boolean') {
       res.status(400).json({ error: 'enabled must be a boolean.' });
@@ -3308,6 +3570,13 @@ app.put('/api/research/providers/:id', (req: AuthenticatedRequest, res) => {
     }
     patch.endpoint = body.endpoint;
   }
+  if (body.options !== undefined) {
+    if (!body.options || typeof body.options !== 'object' || Array.isArray(body.options)) {
+      res.status(400).json({ error: 'options must be an object.' });
+      return;
+    }
+    patch.options = body.options as Record<string, unknown>;
+  }
   const result = searchProviders.updateProvider(id, patch);
   if (!result.ok) {
     res.status(400).json({ error: result.error });
@@ -3318,13 +3587,30 @@ app.put('/api/research/providers/:id', (req: AuthenticatedRequest, res) => {
 
 app.post('/api/research/providers/:id/check', async (req: AuthenticatedRequest, res) => {
   if (!requireExternalIntegrationsAuth(req, res)) return;
-  const id = req.params.id as 'searxng' | 'wikipedia' | 'brave' | 'tavily';
+  const rawId = req.params.id;
+  if (!VALID_SEARCH_PROVIDER_IDS.has(rawId)) {
+    res.status(404).json({ error: 'Search provider not found.' });
+    return;
+  }
+  const id = rawId as 'searxng' | 'wikipedia' | 'brave' | 'tavily' | 'langsearch';
   const updated = await searchProviders.checkProviderHealth(id);
   if (!updated) {
     res.status(404).json({ error: 'Search provider not found.' });
     return;
   }
   res.json(updated);
+});
+
+app.post('/api/research/providers/:id/test', async (req: AuthenticatedRequest, res) => {
+  if (!requireExternalIntegrationsAuth(req, res)) return;
+  const rawId = req.params.id;
+  if (!VALID_SEARCH_PROVIDER_IDS.has(rawId)) {
+    res.status(404).json({ error: 'Search provider not found.' });
+    return;
+  }
+  const id = rawId as 'searxng' | 'wikipedia' | 'brave' | 'tavily' | 'langsearch';
+  const result = await searchProviders.testProviderConnection(id);
+  res.status(result.ok ? 200 : 502).json(result);
 });
 
 app.post('/api/research/cache/prune', (_req, res) => {
@@ -3339,12 +3625,24 @@ app.post('/api/research/classify', (req, res) => {
 
 app.post('/api/research/search', async (req: AuthenticatedRequest, res) => {
   if (!requireExternalIntegrationsAuth(req, res)) return;
-  const { query, maxResults = 6 } = (req.body ?? {}) as { query?: string; maxResults?: number };
+  const { query, maxResults = 6, options } = (req.body ?? {}) as {
+    query?: string;
+    maxResults?: number;
+    options?: Record<string, unknown>;
+  };
   if (!query?.trim()) {
     res.status(400).json({ error: 'query is required.' });
     return;
   }
-  const result = await searchProviders.searchWithFallback(query.trim(), maxResults);
+  const safeMax = Number.isFinite(Number(maxResults))
+    ? Math.max(1, Math.min(50, Math.trunc(Number(maxResults))))
+    : 6;
+  const result = await searchProviders.searchWithFallback(
+    query.trim(),
+    safeMax,
+    undefined,
+    options && typeof options === 'object' && !Array.isArray(options) ? options : undefined
+  );
   res.json(result);
 });
 
@@ -3369,6 +3667,7 @@ app.post('/api/research/run', async (req: AuthenticatedRequest, res) => {
     projectKey = null,
     forceWeb = false,
     autoSaveFindings = false,
+    searchOptions,
   } = (req.body ?? {}) as {
     query?: string;
     fetchPages?: boolean;
@@ -3376,6 +3675,7 @@ app.post('/api/research/run', async (req: AuthenticatedRequest, res) => {
     projectKey?: string | null;
     forceWeb?: boolean;
     autoSaveFindings?: boolean;
+    searchOptions?: Record<string, unknown>;
   };
   if (!query?.trim()) {
     res.status(400).json({ error: 'query is required.' });
@@ -3391,6 +3691,10 @@ app.post('/api/research/run', async (req: AuthenticatedRequest, res) => {
     projectKey,
     forceWeb: Boolean(forceWeb),
     autoSaveFindings: Boolean(autoSaveFindings),
+    searchOptions:
+      searchOptions && typeof searchOptions === 'object' && !Array.isArray(searchOptions)
+        ? searchOptions
+        : undefined,
   });
   store.addAudit(
     'J.O.C.A.S.T.A.',
@@ -3411,6 +3715,7 @@ app.post('/api/research/jobs', (req: AuthenticatedRequest, res) => {
     projectKey = null,
     forceWeb = false,
     autoSaveFindings = false,
+    searchOptions,
   } = (req.body ?? {}) as {
     query?: string;
     fetchPages?: boolean;
@@ -3418,6 +3723,7 @@ app.post('/api/research/jobs', (req: AuthenticatedRequest, res) => {
     projectKey?: string | null;
     forceWeb?: boolean;
     autoSaveFindings?: boolean;
+    searchOptions?: Record<string, unknown>;
   };
   if (!query?.trim()) {
     res.status(400).json({ error: 'query is required.' });
@@ -3433,6 +3739,10 @@ app.post('/api/research/jobs', (req: AuthenticatedRequest, res) => {
     projectKey,
     forceWeb: Boolean(forceWeb),
     autoSaveFindings: Boolean(autoSaveFindings),
+    searchOptions:
+      searchOptions && typeof searchOptions === 'object' && !Array.isArray(searchOptions)
+        ? searchOptions
+        : undefined,
   });
   res.status(202).json(job);
 });

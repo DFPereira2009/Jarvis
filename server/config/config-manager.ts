@@ -312,6 +312,9 @@ export class ConfigManager {
       (await detectSoftwareEnvironment({
         ollamaUrl: this.getConfig().ai.ollamaUrl,
         platform: this.platform,
+        hasGeminiApiKey: Boolean(this.secrets.getSecret('geminiApiKey')),
+        hasOpenRouterApiKey: Boolean(this.secrets.getSecret('openrouterApiKey')),
+        hasNvidiaApiKey: Boolean(this.secrets.getSecret('nvidiaApiKey')),
       }));
 
     this.hardwareReport = hardware;

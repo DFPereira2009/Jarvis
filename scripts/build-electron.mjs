@@ -171,6 +171,7 @@ function assertElectronSourceFiles() {
     'backend-manager.cjs',
     'ipc-handlers.cjs',
     'security.cjs',
+    'updater.cjs',
     'window-state.cjs',
     'loading.html',
     'loading.js',

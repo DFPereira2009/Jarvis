@@ -41,6 +41,8 @@ export interface DetectedSoftwareReport {
   voice: VoiceRuntimeStatus;
   cloudProviders: {
     geminiApiKeyConfigured: boolean;
+    openRouterApiKeyConfigured?: boolean;
+    nvidiaApiKeyConfigured?: boolean;
   };
   optionalRuntimes: Array<{
     id: string;
@@ -251,6 +253,8 @@ export async function detectSoftwareEnvironment(options: {
   execRunner?: ExecRunner;
   fetchImpl?: FetchLike;
   hasGeminiApiKey?: boolean;
+  hasOpenRouterApiKey?: boolean;
+  hasNvidiaApiKey?: boolean;
 } = {}): Promise<DetectedSoftwareReport> {
   const platform = options.platform ?? process.platform;
   const exec = options.execRunner ?? defaultExec;
@@ -274,6 +278,12 @@ export async function detectSoftwareEnvironment(options: {
     cloudProviders: {
       geminiApiKeyConfigured: Boolean(
         options.hasGeminiApiKey ?? (process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim())
+      ),
+      openRouterApiKeyConfigured: Boolean(
+        options.hasOpenRouterApiKey ?? (process.env.OPENROUTER_API_KEY && process.env.OPENROUTER_API_KEY.trim())
+      ),
+      nvidiaApiKeyConfigured: Boolean(
+        options.hasNvidiaApiKey ?? (process.env.NVIDIA_API_KEY && process.env.NVIDIA_API_KEY.trim())
       ),
     },
     optionalRuntimes: [

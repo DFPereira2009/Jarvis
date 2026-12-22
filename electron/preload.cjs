@@ -76,4 +76,27 @@ contextBridge.exposeInMainWorld('jarvisDesktop', Object.freeze({
   onAudioStateChange: (cb) => subscribe('jarvis:audio-state-changed', cb),
   onStartupStatus: (cb) => subscribe('jarvis:startup-status', cb),
   onWindowStateChange: (cb) => subscribe('jarvis:window-state-changed', cb),
+  getUpdateState: () => ipcRenderer.invoke('jarvis:updater-get-state'),
+  checkForUpdates: () => ipcRenderer.invoke('jarvis:updater-check'),
+  downloadUpdate: () => ipcRenderer.invoke('jarvis:updater-download'),
+  cancelUpdateDownload: () => ipcRenderer.invoke('jarvis:updater-cancel'),
+  installUpdate: (confirmed) => {
+    if (confirmed !== true) {
+      return Promise.resolve({ ok: false, error: 'Confirmation required before install.' });
+    }
+    return ipcRenderer.invoke('jarvis:updater-install', true);
+  },
+  setUpdatePrefs: (patch) => {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      return Promise.resolve({ ok: false, error: 'Invalid preferences payload.' });
+    }
+    return ipcRenderer.invoke('jarvis:updater-set-prefs', patch);
+  },
+  openReleasePage: (url) => {
+    if (typeof url !== 'string' || !url.startsWith('https://github.com/DFPereira2009/Jarvis/releases')) {
+      return Promise.resolve({ ok: false, error: 'Untrusted release URL.' });
+    }
+    return ipcRenderer.invoke('jarvis:updater-open-release', url);
+  },
+  onUpdateStateChange: (cb) => subscribe('jarvis:updater-state-changed', cb),
 }));

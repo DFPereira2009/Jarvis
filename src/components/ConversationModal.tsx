@@ -17,6 +17,7 @@ import type {
   OpenJarvisState,
 } from '../shared/types';
 import { formatPermissionLabel } from '../shared/core';
+import { SafeRichText } from './SafeRichText';
 
 interface ConversationModalProps {
   open: boolean;
@@ -201,7 +202,7 @@ export function ConversationModal({
                       Error: {msg.errorCode.replace(/_/g, ' ')}
                     </div>
                   )}
-                  <p className="whitespace-pre-wrap">{msg.text}</p>
+                  <SafeRichText text={msg.text} className="whitespace-pre-wrap" />
 
                   {msg.errorCode && msg.retryable && onRetryLast && (
                     <button
@@ -215,8 +216,20 @@ export function ConversationModal({
                   )}
 
                   {msg.routing && state.appearance.showRoutingExplanation && (
-                    <div className="mt-2 border-t border-sky-200/10 pt-2 font-mono text-[11px] text-slate-400">
-                      {msg.routing.provider} · {msg.routing.modelName} — {msg.routing.reason}
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-sky-200/10 pt-2 font-mono text-[11px] text-slate-400">
+                      <span className="rounded border border-sky-400/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] uppercase tracking-wider text-sky-300">
+                        {msg.routing.providerId || msg.routing.provider}
+                      </span>
+                      <span className="font-semibold text-slate-200">
+                        {msg.routing.actualModelId || msg.routing.modelName}
+                      </span>
+                      {msg.routing.requestedModelId &&
+                        msg.routing.requestedModelId !== (msg.routing.actualModelId || msg.routing.modelId) && (
+                          <span className="text-[10px] text-slate-500">
+                            (requested: {msg.routing.requestedModelId})
+                          </span>
+                        )}
+                      <span>· {msg.routing.reason}</span>
                     </div>
                   )}
 

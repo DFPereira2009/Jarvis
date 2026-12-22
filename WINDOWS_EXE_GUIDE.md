@@ -62,11 +62,11 @@ Open Windows PowerShell and run:
 Get-FileHash .\Jarvis-Setup-1.0.0-x64.exe -Algorithm SHA256
 ```
 
-Compare the output hash against the corresponding line in `SHA256SUMS.txt`:
+Compare the output hash against the corresponding line in `SHA256SUMS.txt` published alongside the release (example format shown below—do **not** compare against these placeholder hashes):
 
 ```text
-97af34652f04652698622e1cfb4f83625bac95d6c66a4942245e46392aeab034  Jarvis-Setup-1.0.0-x64.exe
-ef72099a79ac805929091516837ab5f01e22d43c0eb685605cab8b81f0269567  Jarvis-Portable-1.0.0-x64.exe
+<64-hex-sha256-from-release-SHA256SUMS.txt>  Jarvis-Setup-1.0.0-x64.exe
+<64-hex-sha256-from-release-SHA256SUMS.txt>  Jarvis-Portable-1.0.0-x64.exe
 ```
 
 If the hashes match, the binary has not been altered or corrupted in transit.
@@ -75,7 +75,8 @@ If the hashes match, the binary has not been altered or corrupted in transit.
 
 ## 5. Upgrades, Backups & Uninstallation
 
-- **Upgrading:** Download and run the newer version's setup executable. It installs in-place and preserves all user configuration, encrypted secrets, and SQLite memory in `%APPDATA%\Jarvis`.
+- **Upgrading (Installed NSIS Edition):** Use **Settings → Updates** inside Jarvis to check GitHub Releases, verify checksums, download, and explicitly authorize installation & restart—or manually run the newer setup executable. All user configuration, encrypted secrets, and SQLite memory in `%APPDATA%\Jarvis` are preserved. *(End-to-end auto-updating awaits validation with two real packaged Windows releases.)*
+- **Upgrading (Portable Edition):** Portable builds detect portable mode and link directly to GitHub Releases for manual replacement; they never overwrite a running executable.
 - **Backing Up:** Navigate to **Settings → Storage & Backup → Create Local Backup**, or make a copy of `%APPDATA%\Jarvis\data` (installed) or `Jarvis-Data` (portable).
 - **Uninstalling:** Go to Windows **Settings → Apps → Installed apps → Jarvis → Uninstall** (or run `Uninstall Jarvis.exe` in the application folder).
   - The uninstaller cleanly removes all application binaries, shortcuts, and registry entries.
@@ -148,6 +149,7 @@ Jarvis uses GitHub Actions workflows for deterministic builds:
 
 For deep architectural documentation on Electron sandbox security, IPC channels, SQLite persistence, and 3D printer adapters, refer to:
 - [Windows Desktop Architecture & Release Guide](docs/windows-desktop.md)
-- [Multi-User & Hardware Configuration](docs/configuration.md)
-- [Knowledge Graph Memory](docs/memory.md)
+- [System Architecture](docs/architecture.md)
+- [Knowledge Graph Memory & Research](docs/memory-and-research.md)
 - [3D Printer Integration Architecture](docs/printer-integration.md)
+- [3D Print Studio Architecture](docs/3d-print-studio.md)

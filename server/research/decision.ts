@@ -14,8 +14,29 @@ const OFFICIAL_DOCS_MARKERS =
   /\b(docs|documentation|documentação|official|oficial|api reference|spec|rfc|error code|erro|exception|stack trace|troubleshoot|how to fix|como resolver)\b/i;
 const COMPLEX_RESEARCH_MARKERS =
   /\b(deep research|comprehensive|detailed report|investigar|pesquisa profunda|relatório|estudo|multiple sources|várias fontes|verify|verificar)\b/i;
+const HARDWARE_NOUNS =
+  /\b(cpu|processor|processador|ram|memory|memória|memoria|gpu|vram|graphics|gráfica|grafica|placa gráfica|placa grafica|hardware|system metrics|métricas do sistema|metricas do sistema|temperatura|temperature|clock|frequency|frequência|frequencia|uptime|disk|disco|nvme)\b/i;
+const HOST_STATE_MARKERS =
+  /\b(estado|status|summary|summarize|resumo|resumir|resuma|uso|usage|utilization|utilização|utilizacao|load|carga|free|livre|disponível|disponivel|used|usado|usada|allocated|alocado|alocada|health|saúde|saude|specs|especificações|especificacoes|current|atual|atualmente|agora|now|right now|neste momento|my pc|meu pc|this pc|este pc|desta máquina|desta maquina|this machine|local|temperatura|temperature|temp|frequency|clock|frequência|frequencia|how much|quanto)\b/i;
+const HARDWARE_EXTERNAL_EXCLUSION =
+  /\b(vs\.?|versus|compare|comparar|benchmark|buy|comprar|price|preço|preco|release|lançamento|lancamento|architecture|arquitetura|what is ram|o que é ram|o que e ram|recommend.*buy|best gpu to buy)\b/i;
 const BASIC_DEFINITION_MARKERS =
-  /^(what is|o que é|o que e|define|explique|explain)\s+[a-z0-9\s\-]{2,26}\??$/i;
+  /\b(what is|what are|define|definition of|explain simply|how does|o que é|o que e|o que são|o que sao|definição de|definicao de|explica|como funciona)\b/i;
+
+export function isHostHardwareTelemetryQuery(query: string): boolean {
+  const q = query.trim();
+  if (!q) return false;
+  if (HARDWARE_EXTERNAL_EXCLUSION.test(q)) return false;
+  const matchedSubsystems = [
+    /\b(cpu|processador|processor)\b/i,
+    /\b(ram|mem[oó]ria|memory)\b/i,
+    /\b(gpu|vram|gr[aá]fica|graphics)\b/i,
+  ].filter((rx) => rx.test(q)).length;
+  if (matchedSubsystems >= 2) {
+    return true;
+  }
+  return HARDWARE_NOUNS.test(q) && HOST_STATE_MARKERS.test(q);
+}
 
 function buildSubQueries(query: string, mode: ResearchDecision['mode']): string[] {
   const cleaned = query.replace(/[?!.]+$/g, '').trim();
@@ -47,6 +68,18 @@ export function classifyResearchNeed(query: string): ResearchDecision {
       delegateToResearchAgent: false,
       compareMultipleSources: false,
       reason: 'Empty query — respond directly.',
+      suggestedQueries: [],
+    };
+  }
+
+  if (isHostHardwareTelemetryQuery(q)) {
+    return {
+      mode: 'direct',
+      needsWeb: false,
+      needsMemory: false,
+      delegateToResearchAgent: false,
+      compareMultipleSources: false,
+      reason: 'Host hardware telemetry query — answer directly using verified local CPU, RAM, and GPU metrics.',
       suggestedQueries: [],
     };
   }

@@ -892,3 +892,427 @@ test('audio-mixer: returns honest unsupported state without fake devices when OS
   headlessLinuxMixer.dispose();
 });
 
+const {
+  parseSemver,
+  compareSemver,
+  isTrustedGitHubHttpsUrl,
+  selectBestRelease,
+  UpdaterService,
+} = require('./updater.cjs');
+
+test('updater: semver parsing, comparison, draft/prerelease filtering, and GitHub HTTPS lock', () => {
+  assert.equal(compareSemver('1.0.0', '1.0.0'), 0);
+  assert.equal(compareSemver('1.1.0', '1.0.9'), 1);
+  assert.equal(compareSemver('1.0.0-beta.1', '1.0.0'), -1);
+  assert.equal(compareSemver('v2.0.0', '1.9.9'), 1);
+  assert.equal(parseSemver('not-a-version'), null);
+
+  assert.equal(isTrustedGitHubHttpsUrl('https://api.github.com/repos/DFPereira2009/Jarvis/releases'), true);
+  assert.equal(isTrustedGitHubHttpsUrl('https://github.com/DFPereira2009/Jarvis/releases/tag/v1.1.0', { releasePageOnly: true }), true);
+  assert.equal(isTrustedGitHubHttpsUrl('http://github.com/DFPereira2009/Jarvis/releases/tag/v1.1.0'), false);
+  assert.equal(isTrustedGitHubHttpsUrl('https://github.com/other/repo/releases/download/v1.0.0/evil.exe'), false);
+  assert.equal(isTrustedGitHubHttpsUrl('https://evil.example/Jarvis-Setup-1.1.0-x64.exe'), false);
+
+  const releases = [
+    {
+      tag_name: 'v2.0.0-draft',
+      draft: true,
+      prerelease: false,
+      assets: [],
+    },
+    {
+      tag_name: 'v1.2.0-beta.1',
+      draft: false,
+      prerelease: true,
+      assets: [],
+    },
+    {
+      tag_name: 'v1.1.0',
+      draft: false,
+      prerelease: false,
+      name: 'Jarvis v1.1.0',
+      body: 'Stability improvements.',
+      html_url: 'https://github.com/DFPereira2009/Jarvis/releases/tag/v1.1.0',
+      published_at: '2026-06-01T12:00:00Z',
+      assets: [
+        {
+          name: 'Jarvis-Setup-1.1.0-x64.exe',
+          size: 1000,
+          browser_download_url: 'https://github.com/DFPereira2009/Jarvis/releases/download/v1.1.0/Jarvis-Setup-1.1.0-x64.exe',
+        },
+        {
+          name: 'SHA256SUMS.txt',
+          size: 120,
+          browser_download_url: 'https://github.com/DFPereira2009/Jarvis/releases/download/v1.1.0/SHA256SUMS.txt',
+        },
+      ],
+    },
+  ];
+
+  const stable = selectBestRelease(releases, { currentVersion: '1.0.0', allowPrerelease: false });
+  assert.equal(stable.ok, true);
+  assert.equal(stable.isNewer, true);
+  assert.equal(stable.latest.version, '1.1.0');
+
+  const withPre = selectBestRelease(releases, { currentVersion: '1.0.0', allowPrerelease: true });
+  assert.equal(withPre.latest.version, '1.2.0-beta.1');
+
+  const equal = selectBestRelease(releases, { currentVersion: '1.1.0', allowPrerelease: false });
+  assert.equal(equal.isNewer, false);
+});
+
+test('updater: dev-mode and portable-mode guards behave honestly without in-place installs', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-updater-modes-'));
+  try {
+    const devUpdater = new UpdaterService({
+      appVersion: '1.0.0',
+      installMode: 'development',
+      isDevMode: true,
+      platform: 'win32',
+      userDataDir: tmpDir,
+      lazyLoadElectronUpdater: false,
+    });
+    assert.equal(devUpdater.getState().status, 'dev-disabled');
+    assert.equal(devUpdater.getState().canAutoInstall, false);
+    const devCheck = await devUpdater.checkForUpdates();
+    assert.equal(devCheck.ok, false);
+    devUpdater.dispose();
+
+    const portableUpdater = new UpdaterService({
+      appVersion: '1.0.0',
+      installMode: 'portable',
+      isDevMode: false,
+      platform: 'win32',
+      userDataDir: tmpDir,
+      lazyLoadElectronUpdater: false,
+      fetchImpl: async () => new Response(JSON.stringify([
+        {
+          tag_name: 'v1.2.0',
+          draft: false,
+          prerelease: false,
+          html_url: 'https://github.com/DFPereira2009/Jarvis/releases/tag/v1.2.0',
+          assets: [
+            {
+              name: 'Jarvis-Portable-1.2.0-x64.exe',
+              size: 500,
+              browser_download_url: 'https://github.com/DFPereira2009/Jarvis/releases/download/v1.2.0/Jarvis-Portable-1.2.0-x64.exe',
+            },
+          ],
+        },
+      ]), { status: 200 }),
+    });
+    const portableCheck = await portableUpdater.checkForUpdates();
+    assert.equal(portableCheck.ok, true);
+    assert.equal(portableCheck.state.status, 'portable-update-available');
+    assert.equal(portableCheck.state.canAutoInstall, false);
+    const dlBlocked = await portableUpdater.downloadUpdate();
+    assert.equal(dlBlocked.ok, false);
+    portableUpdater.dispose();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('updater: handles API errors, timeout, invalid JSON, and missing Windows installer asset', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-updater-errs-'));
+  try {
+    const apiErr = new UpdaterService({
+      appVersion: '1.0.0',
+      installMode: 'installed',
+      platform: 'win32',
+      userDataDir: tmpDir,
+      lazyLoadElectronUpdater: false,
+      fetchImpl: async () => new Response('rate limit', { status: 429 }),
+    });
+    const r1 = await apiErr.checkForUpdates();
+    assert.equal(r1.ok, false);
+    assert.equal(r1.state.status, 'error');
+    assert.match(r1.error, /rate limit/i);
+    apiErr.dispose();
+
+    const badJson = new UpdaterService({
+      appVersion: '1.0.0',
+      installMode: 'installed',
+      platform: 'win32',
+      userDataDir: tmpDir,
+      lazyLoadElectronUpdater: false,
+      fetchImpl: async () => new Response('{invalid-json', { status: 200 }),
+    });
+    const r2 = await badJson.checkForUpdates();
+    assert.equal(r2.ok, false);
+    assert.match(r2.error, /invalid JSON/i);
+    badJson.dispose();
+
+    const timedOut = new UpdaterService({
+      appVersion: '1.0.0',
+      installMode: 'installed',
+      platform: 'win32',
+      userDataDir: tmpDir,
+      requestTimeoutMs: 25,
+      lazyLoadElectronUpdater: false,
+      fetchImpl: async (_url, init) => new Promise((_resolve, reject) => {
+        init.signal.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })));
+      }),
+    });
+    const r3 = await timedOut.checkForUpdates();
+    assert.equal(r3.ok, false);
+    assert.match(r3.error, /timed out/i);
+    timedOut.dispose();
+
+    const noWinAsset = new UpdaterService({
+      appVersion: '1.0.0',
+      installMode: 'installed',
+      platform: 'win32',
+      userDataDir: tmpDir,
+      lazyLoadElectronUpdater: false,
+      fetchImpl: async () => new Response(JSON.stringify([
+        {
+          tag_name: 'v1.3.0',
+          draft: false,
+          prerelease: false,
+          assets: [
+            {
+              name: 'Jarvis-1.3.0.AppImage',
+              size: 100,
+              browser_download_url: 'https://github.com/DFPereira2009/Jarvis/releases/download/v1.3.0/Jarvis-1.3.0.AppImage',
+            },
+          ],
+        },
+      ]), { status: 200 }),
+    });
+    const r4 = await noWinAsset.checkForUpdates();
+    assert.equal(r4.ok, false);
+    assert.match(r4.error, /Windows x64 installer asset/i);
+    noWinAsset.dispose();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('updater: downloads with progress, verifies SHA-256, rejects mismatch, cancels cleanly, preserves user data, and gates install confirmation', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-updater-dl-'));
+  try {
+    // Seed user data to confirm updater never touches it
+    const userConfigFile = path.join(tmpDir, 'config.json');
+    fs.writeFileSync(userConfigFile, JSON.stringify({ theme: 'dark', keep: true }), 'utf-8');
+    // Seed prior version to verify post-restart update confirmation banner
+    fs.writeFileSync(path.join(tmpDir, 'updater-prefs.json'), JSON.stringify({
+      lastKnownVersion: '0.9.0',
+      prefs: { autoCheckEnabled: false, checkIntervalHours: 24, allowPrerelease: false },
+    }), 'utf-8');
+
+    const fakeInstallerBytes = Buffer.from('JARVIS_FAKE_INSTALLER_PAYLOAD_1234567890');
+    const validSha256 = crypto.createHash('sha256').update(fakeInstallerBytes).digest('hex');
+    const installerUrl = 'https://github.com/DFPereira2009/Jarvis/releases/download/v1.4.0/Jarvis-Setup-1.4.0-x64.exe';
+    const checksumUrl = 'https://github.com/DFPereira2009/Jarvis/releases/download/v1.4.0/SHA256SUMS.txt';
+
+    let serveCorrupt = false;
+    const fakeFetch = async (url) => {
+      if (url.includes('/releases?')) {
+        return new Response(JSON.stringify([
+          {
+            tag_name: 'v1.4.0',
+            draft: false,
+            prerelease: false,
+            name: 'Jarvis v1.4.0',
+            body: 'Release notes here',
+            html_url: 'https://github.com/DFPereira2009/Jarvis/releases/tag/v1.4.0',
+            assets: [
+              { name: 'Jarvis-Setup-1.4.0-x64.exe', size: fakeInstallerBytes.length, browser_download_url: installerUrl },
+              { name: 'SHA256SUMS.txt', size: 100, browser_download_url: checksumUrl },
+            ],
+          },
+        ]), { status: 200 });
+      }
+      if (url === installerUrl) {
+        const body = serveCorrupt ? Buffer.from('CORRUPTED_BYTES') : fakeInstallerBytes;
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(body.subarray(0, 10));
+            controller.enqueue(body.subarray(10));
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'content-length': String(body.length) },
+        });
+      }
+      if (url === checksumUrl) {
+        return new Response(`${validSha256}  Jarvis-Setup-1.4.0-x64.exe\n`, { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const updater = new UpdaterService({
+      appVersion: '1.0.0',
+      installMode: 'installed',
+      platform: 'win32',
+      userDataDir: tmpDir,
+      lazyLoadElectronUpdater: false,
+      fetchImpl: fakeFetch,
+    });
+    assert.equal(updater.getState().justUpdatedFrom, '0.9.0');
+
+    const progressSeen = [];
+    updater.on('state-changed', (s) => {
+      if (s.progress) progressSeen.push(s.progress.percent);
+    });
+
+    // 1. Check finds v1.4.0
+    const check = await updater.checkForUpdates();
+    assert.equal(check.ok, true);
+    assert.equal(check.state.status, 'available');
+
+    // 2. Rejects tampered binary on SHA-256 mismatch
+    serveCorrupt = true;
+    const badDl = await updater.downloadUpdate();
+    assert.equal(badDl.ok, false);
+    assert.match(badDl.error, /SHA-256 checksum mismatch/i);
+    assert.equal(badDl.state.integrityVerified, false);
+
+    // 3. Valid download succeeds with progress tracking
+    serveCorrupt = false;
+    const goodDl = await updater.downloadUpdate();
+    assert.equal(goodDl.ok, true);
+    assert.equal(goodDl.state.status, 'downloaded');
+    assert.equal(goodDl.state.integrityVerified, true);
+    assert.ok(progressSeen.includes(100));
+
+    // 4. Install requires explicit confirmation
+    const unconfirmed = updater.installUpdate(false);
+    assert.equal(unconfirmed.ok, false);
+    assert.match(unconfirmed.error, /confirmation/i);
+
+    // 5. User data completely untouched
+    assert.deepEqual(JSON.parse(fs.readFileSync(userConfigFile, 'utf-8')), { theme: 'dark', keep: true });
+
+    // 6. Cancel download test with fake slow stream
+    const slowUpdater = new UpdaterService({
+      appVersion: '1.0.0',
+      installMode: 'installed',
+      platform: 'win32',
+      userDataDir: tmpDir,
+      lazyLoadElectronUpdater: false,
+      fetchImpl: async (url, init) => {
+        if (url.includes('/releases?')) return fakeFetch(url);
+        return new Response(new ReadableStream({
+          start(controller) {
+            if (init && init.signal) {
+              const onAbort = () => {
+                try {
+                  controller.error(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+                } catch {
+                  // Stream already closed or errored
+                }
+              };
+              if (init.signal.aborted) {
+                onAbort();
+              } else {
+                init.signal.addEventListener('abort', onAbort, { once: true });
+              }
+            }
+          },
+        }), { status: 200, headers: { 'content-length': '1024' } });
+      },
+    });
+    await slowUpdater.checkForUpdates();
+    const dlPromise = slowUpdater.downloadUpdate();
+    await new Promise((r) => setTimeout(r, 15));
+    const cancelled = slowUpdater.cancelDownload();
+    assert.equal(cancelled.ok, true);
+    assert.equal(cancelled.state.status, 'cancelled');
+    await dlPromise;
+
+    // 7. Install lifecycle with mocked electron-updater quitAndInstall
+    let quitAndInstallCalled = false;
+    const fakeAutoUpdater = new EventEmitter();
+    fakeAutoUpdater.setFeedURL = () => {};
+    fakeAutoUpdater.checkForUpdates = async () => ({});
+    fakeAutoUpdater.createCancellationToken = () => ({ cancel: () => {} });
+    fakeAutoUpdater.downloadUpdate = async () => {
+      fakeAutoUpdater.emit('download-progress', { percent: 100, transferred: 100, total: 100, bytesPerSecond: 100 });
+    };
+    fakeAutoUpdater.quitAndInstall = () => {
+      quitAndInstallCalled = true;
+    };
+
+    const nativeUpdater = new UpdaterService({
+      appVersion: '1.0.0',
+      installMode: 'installed',
+      platform: 'win32',
+      userDataDir: tmpDir,
+      electronUpdater: fakeAutoUpdater,
+      fetchImpl: async () => new Response(JSON.stringify([
+        {
+          tag_name: 'v1.4.0',
+          draft: false,
+          prerelease: false,
+          assets: [
+            { name: 'Jarvis-Setup-1.4.0-x64.exe', size: 100, browser_download_url: installerUrl },
+            { name: 'latest.yml', size: 50, browser_download_url: 'https://github.com/DFPereira2009/Jarvis/releases/download/v1.4.0/latest.yml' },
+          ],
+        },
+      ]), { status: 200 }),
+    });
+    await nativeUpdater.checkForUpdates();
+    const nDl = await nativeUpdater.downloadUpdate();
+    assert.equal(nDl.ok, true);
+    assert.equal(nDl.state.status, 'downloaded');
+    const nInstall = nativeUpdater.installUpdate(true);
+    assert.equal(nInstall.ok, true);
+    assert.equal(quitAndInstallCalled, true);
+
+    updater.dispose();
+    slowUpdater.dispose();
+    nativeUpdater.dispose();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('packaging: electron-builder.yml includes updater.cjs and GitHub publish config', () => {
+  const yml = fs.readFileSync(path.join(ELECTRON_DIR, 'electron-builder.yml'), 'utf-8');
+  assert.equal(yml.includes('- updater.cjs'), true);
+  assert.equal(yml.includes('provider: github'), true);
+  assert.equal(yml.includes('owner: DFPereira2009'), true);
+  assert.equal(yml.includes('repo: Jarvis'), true);
+  const workflow = fs.readFileSync(path.join(ROOT_DIR, '.github', 'workflows', 'build-windows.yml'), 'utf-8');
+  assert.equal(workflow.includes('latest.yml'), true);
+  assert.equal(workflow.includes('*.blockmap'), true);
+  assert.equal(workflow.includes('--require-updater-metadata'), true);
+
+  const electronPkg = JSON.parse(fs.readFileSync(path.join(ELECTRON_DIR, 'package.json'), 'utf-8'));
+  const electronLock = JSON.parse(fs.readFileSync(path.join(ELECTRON_DIR, 'package-lock.json'), 'utf-8'));
+  assert.ok(electronPkg.dependencies && electronPkg.dependencies['electron-updater']);
+  assert.equal(
+    electronLock.packages['']?.dependencies?.['electron-updater'],
+    electronPkg.dependencies['electron-updater'],
+    'electron/package-lock.json must stay in sync with electron/package.json dependencies'
+  );
+  assert.ok(electronLock.packages['node_modules/electron-updater']);
+});
+
+test('release: downgrade guard and required updater artifact verification', async () => {
+  const mod = await import('../scripts/prepare-release-notes.mjs');
+  assert.equal(mod.compareSemver('1.0.0', '0.1.0') > 0, true);
+  assert.equal(mod.compareSemver('1.0.0-beta.1', '1.0.0') < 0, true);
+  assert.equal(mod.compareSemver('1.0.0', '1.0.0'), 0);
+  assert.doesNotThrow(() => mod.assertVersionNotLowerThan('1.0.0', '0.1.0'));
+  assert.throws(() => mod.assertVersionNotLowerThan('0.9.0', '1.0.0'), /Refusing downgrade/i);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-rel-check-'));
+  try {
+    assert.throws(() => mod.verifyRequiredUpdaterArtifacts(tmpDir, '1.0.0'), /Missing required Windows release artifact/i);
+    fs.writeFileSync(path.join(tmpDir, 'Jarvis-Setup-1.0.0-x64.exe'), 'exe');
+    fs.writeFileSync(path.join(tmpDir, 'Jarvis-Portable-1.0.0-x64.exe'), 'exe');
+    fs.writeFileSync(path.join(tmpDir, 'latest.yml'), 'version: 1.0.0\n');
+    fs.writeFileSync(path.join(tmpDir, 'SHA256SUMS.txt'), 'abc\n');
+    assert.throws(() => mod.verifyRequiredUpdaterArtifacts(tmpDir, '1.0.0'), /blockmap/i);
+    fs.writeFileSync(path.join(tmpDir, 'Jarvis-Setup-1.0.0-x64.exe.blockmap'), 'map');
+    const ok = mod.verifyRequiredUpdaterArtifacts(tmpDir, '1.0.0');
+    assert.equal(ok.blockmaps.length, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

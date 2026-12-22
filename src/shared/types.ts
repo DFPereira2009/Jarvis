@@ -54,10 +54,71 @@ export interface PermissionRule {
   autoExecute: boolean;
 }
 
-export interface RoutingDecision {
-  provider: 'ollama' | 'cloud' | 'blocked';
+export type AiProviderId = 'ollama' | 'openrouter' | 'nvidia' | 'gemini';
+
+export type AiErrorCategory =
+  | 'connectivity'
+  | 'authentication'
+  | 'configuration'
+  | 'rate_limit'
+  | 'provider'
+  | 'timeout'
+  | 'aborted'
+  | 'policy'
+  | 'unknown';
+
+export interface AiStructuredError {
+  category: AiErrorCategory;
+  errorCode: AiErrorCode;
+  provider: AiProviderId | 'cloud' | 'unknown';
+  modelId?: string;
+  httpStatus?: number;
+  message: string;
+  cause?: string;
+  retryable: boolean;
+  recoveryHint?: string;
+}
+
+export interface ProviderCapabilities {
+  chat: boolean;
+  streaming: boolean;
+  vision: boolean;
+  tools: boolean;
+  modelDiscovery: boolean;
+  customEndpoint: boolean;
+}
+
+export interface AiProviderSummary {
+  id: AiProviderId;
+  name: string;
+  kind: 'local' | 'cloud';
+  configured: boolean;
+  reachable: boolean | null;
+  status: 'ready' | 'offline' | 'degraded' | 'unconfigured';
+  endpoint: string;
+  modelsCount: number;
+  keyHint?: string | null;
+  capabilities: ProviderCapabilities;
+  lastError?: string | null;
+  lastCheckedAt?: string | null;
+}
+
+export interface AiRouteSelection {
+  providerId: AiProviderId;
   modelId: string;
   modelName: string;
+  reason: string;
+  requiresConsent: boolean;
+}
+
+export interface RoutingDecision {
+  provider: 'ollama' | 'cloud' | 'blocked';
+  providerId?: AiProviderId;
+  modelId: string;
+  modelName: string;
+  requestedModelId?: string;
+  actualModelId?: string;
+  executedBy?: string;
   complexity: TaskComplexity;
   reason: string;
   requiresConsent: boolean;
@@ -72,6 +133,8 @@ export interface RoutingDecision {
 
 export type AiErrorCode =
   | 'connection_failed'
+  | 'auth_failed'
+  | 'rate_limit'
   | 'model_not_found'
   | 'not_installed'
   | 'timeout'
@@ -156,6 +219,7 @@ export interface ModelInfo {
   id: string;
   name: string;
   provider: 'ollama' | 'cloud';
+  providerId?: AiProviderId;
   family: string;
   sizeGb: number;
   vramRequiredGb: number;
@@ -165,6 +229,9 @@ export interface ModelInfo {
   installed: boolean;
   loaded: boolean;
   quantization: string;
+  status?: 'ready' | 'active' | 'error' | 'missing' | 'offline';
+  pricingLabel?: string;
+  compatReasons?: string[];
   supportsVision?: boolean;
   supportsTools?: boolean;
   source?: 'discovered' | 'catalog' | 'cloud';
@@ -190,11 +257,12 @@ export interface AiRoutingConfig {
   requireSensitiveConsent: boolean;
   explainSelection: boolean;
   ollamaUrl: string;
+  nvidiaBaseUrl?: string;
   activeLocalModelId: string;
   activeCloudModelId: string;
   selectionMode?: 'auto' | 'manual';
   manualModelId?: string | null;
-  manualProvider?: 'ollama' | 'cloud' | null;
+  manualProvider?: 'ollama' | 'cloud' | AiProviderId | null;
   ollamaKeepAlive?: string;
   defaultContextWindow?: number;
   lastOllamaStatus?: 'unknown' | 'running' | 'offline' | 'error';
@@ -756,6 +824,8 @@ export interface SystemMetrics {
   cpuModel: string;
   cpuCores: number;
   cpuUsagePct: number;
+  cpuFreqMhz?: number | null;
+  cpuTempC?: number | null;
   ramTotalGb: number;
   ramUsedGb: number;
   ramUsagePct: number;
@@ -765,6 +835,9 @@ export interface SystemMetrics {
     gpu: string;
     vramTotalGb: number;
     vramAllocatedGb: number;
+    vramFreeGb?: number | null;
+    gpuUtilizationPct?: number | null;
+    gpuTempC?: number | null;
     ramBudgetGb: number;
     cpu: string;
   };
@@ -1321,7 +1394,21 @@ export interface ResearchDecision {
   suggestedQueries: string[];
 }
 
-export type SearchProviderId = 'searxng' | 'wikipedia' | 'brave' | 'tavily';
+export type SearchProviderId = 'searxng' | 'wikipedia' | 'brave' | 'tavily' | 'langsearch';
+
+export type LangSearchFreshness = 'noLimit' | 'oneDay' | 'oneWeek' | 'oneMonth' | 'oneYear';
+
+export type LangSearchTransport = 'api' | 'mcp';
+
+export interface SearchProviderOptions {
+  transport?: LangSearchTransport;
+  maxResults?: number;
+  freshness?: LangSearchFreshness;
+  includeDomains?: string[];
+  excludeDomains?: string[];
+  includeFullText?: boolean;
+  maxCharacters?: number;
+}
 
 export interface SearchProviderConfig {
   id: SearchProviderId;
@@ -1338,6 +1425,7 @@ export interface SearchProviderConfig {
   lastError: string | null;
   cooldownUntil?: string | null;
   lastRateLimitAt?: string | null;
+  options?: SearchProviderOptions;
 }
 
 export type SourceQualityTier = 'official' | 'academic' | 'reputable' | 'community' | 'unknown';
@@ -1376,6 +1464,8 @@ export interface ResearchSourceRecord {
   outdatedWarning?: string | null;
   extractedClaims?: ResearchExtractedClaim[];
   reliabilityNotes?: string[];
+  highlights?: string[];
+  tokenUsage?: { inputTokens?: number; outputTokens?: number } | null;
 }
 
 export type ResearchJobState =
@@ -1555,6 +1645,70 @@ export interface NativeAudioActionResult {
   snapshot?: NativeAudioSnapshot;
 }
 
+export type AppUpdateStatus =
+  | 'idle'
+  | 'dev-disabled'
+  | 'checking'
+  | 'up-to-date'
+  | 'available'
+  | 'portable-update-available'
+  | 'downloading'
+  | 'downloaded'
+  | 'installing'
+  | 'cancelled'
+  | 'error';
+
+export interface AppReleaseInfo {
+  version: string;
+  tag: string;
+  name: string;
+  publishedAt: string | null;
+  releaseNotes: string;
+  htmlUrl: string;
+  installerAssetName: string | null;
+  installerAssetSize: number | null;
+  portableAssetName: string | null;
+  hasChecksumFile: boolean;
+  hasUpdaterMetadata: boolean;
+  prerelease: boolean;
+}
+
+export interface AppUpdateProgress {
+  percent: number;
+  transferredBytes: number;
+  totalBytes: number;
+  bytesPerSecond: number;
+}
+
+export interface AppUpdatePrefs {
+  autoCheckEnabled: boolean;
+  checkIntervalHours: number;
+  allowPrerelease: boolean;
+}
+
+export interface AppUpdateState {
+  status: AppUpdateStatus;
+  currentVersion: string;
+  installMode: 'portable' | 'installed' | 'development';
+  canAutoInstall: boolean;
+  repository: string;
+  latestRelease: AppReleaseInfo | null;
+  progress: AppUpdateProgress | null;
+  lastCheckedAt: string | null;
+  downloadedFilePath: string | null;
+  integrityVerified: boolean;
+  error: string | null;
+  recoveryHint: string | null;
+  justUpdatedFrom: string | null;
+  prefs: AppUpdatePrefs;
+}
+
+export interface AppUpdateActionResult {
+  ok: boolean;
+  error?: string;
+  state?: AppUpdateState;
+}
+
 export interface JarvisDesktopBridge {
   readonly isDesktop: true;
   readonly platform: string;
@@ -1591,6 +1745,14 @@ export interface JarvisDesktopBridge {
   onAudioStateChange: (cb: (snapshot: NativeAudioSnapshot) => void) => () => void;
   onStartupStatus: (cb: (status: JarvisDesktopStartupStatus) => void) => () => void;
   onWindowStateChange: (cb: (state: JarvisDesktopWindowState) => void) => () => void;
+  getUpdateState: () => Promise<AppUpdateState>;
+  checkForUpdates: () => Promise<AppUpdateActionResult>;
+  downloadUpdate: () => Promise<AppUpdateActionResult>;
+  cancelUpdateDownload: () => Promise<AppUpdateActionResult>;
+  installUpdate: (confirmed: boolean) => Promise<AppUpdateActionResult>;
+  setUpdatePrefs: (patch: Partial<AppUpdatePrefs>) => Promise<AppUpdateActionResult>;
+  openReleasePage: (url: string) => Promise<{ ok: boolean; error?: string }>;
+  onUpdateStateChange: (cb: (state: AppUpdateState) => void) => () => void;
 }
 
 declare global {

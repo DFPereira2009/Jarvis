@@ -49,6 +49,69 @@ export function assertReleaseVersionsMatch({ rootVersion, electronVersion, tagOr
   return normalizedRoot;
 }
 
+export function compareSemver(a, b) {
+  const parse = (raw) => {
+    const clean = normalizeTagToVersion(raw);
+    const [core, prerelease = ''] = clean.split('-', 2);
+    const [major, minor, patch] = core.split('.').map((n) => Number(n));
+    return { major, minor, patch, prerelease: prerelease ? prerelease.split('.') : [] };
+  };
+  const va = parse(a);
+  const vb = parse(b);
+  if (va.major !== vb.major) return va.major - vb.major;
+  if (va.minor !== vb.minor) return va.minor - vb.minor;
+  if (va.patch !== vb.patch) return va.patch - vb.patch;
+  if (va.prerelease.length === 0 && vb.prerelease.length === 0) return 0;
+  if (va.prerelease.length === 0) return 1;
+  if (vb.prerelease.length === 0) return -1;
+  const len = Math.max(va.prerelease.length, vb.prerelease.length);
+  for (let i = 0; i < len; i += 1) {
+    const pa = va.prerelease[i];
+    const pb = vb.prerelease[i];
+    if (pa === undefined) return -1;
+    if (pb === undefined) return 1;
+    const na = /^\d+$/.test(pa) ? Number(pa) : NaN;
+    const nb = /^\d+$/.test(pb) ? Number(pb) : NaN;
+    if (!Number.isNaN(na) && !Number.isNaN(nb)) {
+      if (na !== nb) return na - nb;
+    } else if (!Number.isNaN(na)) {
+      return -1;
+    } else if (!Number.isNaN(nb)) {
+      return 1;
+    } else if (pa !== pb) {
+      return pa < pb ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+export function assertVersionNotLowerThan(targetVersion, minVersion) {
+  if (!minVersion) return;
+  const cmp = compareSemver(targetVersion, minVersion);
+  if (cmp < 0) {
+    throw new Error(
+      `Release version (${normalizeTagToVersion(targetVersion)}) is lower than minimum allowed/published version (${normalizeTagToVersion(minVersion)}). Refusing downgrade.`
+    );
+  }
+}
+
+export function verifyRequiredUpdaterArtifacts(installerDir, version) {
+  const expectedSetup = `Jarvis-Setup-${version}-x64.exe`;
+  const expectedPortable = `Jarvis-Portable-${version}-x64.exe`;
+  const requiredExact = [expectedSetup, expectedPortable, 'latest.yml', 'SHA256SUMS.txt'];
+  for (const name of requiredExact) {
+    const full = path.join(installerDir, name);
+    if (!fs.existsSync(full)) {
+      throw new Error(`Missing required Windows release artifact: ${name}`);
+    }
+  }
+  const blockmaps = fs.readdirSync(installerDir).filter((f) => f.endsWith('.blockmap'));
+  if (blockmaps.length === 0) {
+    throw new Error(`Missing required electron-updater blockmap artifact (*.blockmap) in ${installerDir}`);
+  }
+  return { expectedSetup, expectedPortable, blockmaps };
+}
+
 export function parseChangelogSection(changelogText, version) {
   const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const lines = String(changelogText || '').split(/\r?\n/);
@@ -178,10 +241,12 @@ function parseArgs(argv) {
   const parsed = {
     tag: null,
     version: null,
+    minVersion: null,
     out: path.join(ROOT_DIR, 'electron', 'dist-installer', 'release-notes.md'),
     envOut: path.join(ROOT_DIR, 'electron', 'dist-installer', 'release-env.json'),
     installerDir: path.join(ROOT_DIR, 'electron', 'dist-installer'),
     skipArtifacts: false,
+    requireUpdaterMetadata: false,
     signedStatus: process.env.JARVIS_SIGNED_STATUS || 'unsigned',
   };
 
@@ -191,6 +256,8 @@ function parseArgs(argv) {
       parsed.tag = argv[++i];
     } else if (arg === '--version' && argv[i + 1]) {
       parsed.version = argv[++i];
+    } else if (arg === '--min-version' && argv[i + 1]) {
+      parsed.minVersion = argv[++i];
     } else if (arg === '--out' && argv[i + 1]) {
       parsed.out = path.resolve(argv[++i]);
     } else if (arg === '--env-out' && argv[i + 1]) {
@@ -201,6 +268,8 @@ function parseArgs(argv) {
       parsed.signedStatus = argv[++i];
     } else if (arg === '--skip-artifacts') {
       parsed.skipArtifacts = true;
+    } else if (arg === '--require-updater-metadata') {
+      parsed.requireUpdaterMetadata = true;
     }
   }
   return parsed;
@@ -220,11 +289,19 @@ export function runPrepareReleaseNotes(argv = process.argv.slice(2)) {
     tagOrVersion: opts.tag || opts.version,
   });
 
+  if (opts.minVersion) {
+    assertVersionNotLowerThan(version, opts.minVersion);
+  }
+
   const { body } = parseChangelogSection(changelog, version);
   const isPrerelease = isPrereleaseVersion(version);
 
   let checksumsRaw = null;
   if (!opts.skipArtifacts) {
+    if (opts.requireUpdaterMetadata) {
+      const checked = verifyRequiredUpdaterArtifacts(opts.installerDir, version);
+      console.log(`==> Verified required updater artifacts (latest.yml + ${checked.blockmaps.length} blockmap file(s)).`);
+    }
     const verified = verifySha256Sums(opts.installerDir);
     checksumsRaw = verified.raw;
     console.log(`==> Verified ${verified.entries.length} release binary checksum(s).`);

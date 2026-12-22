@@ -125,26 +125,31 @@ export class AgentModelRouter {
       }
     }
 
-    // Filter local candidates that satisfy context-window headroom if any model fits
-    const requiredContext = Math.max(2048, estimatedPromptTokens + (agent.maxTokens ?? 1024));
-    const preferredModel = effectiveModels.find((m) => m.id === agent.modelId);
-    let preferredModelId = agent.modelId;
-    if (
-      preferredModel &&
-      preferredModel.provider === 'ollama' &&
-      preferredModel.contextLength < requiredContext
-    ) {
-      const largerFit = effectiveModels.find(
-        (m) =>
-          m.provider === 'ollama' &&
-          m.installed &&
-          m.contextLength >= requiredContext &&
-          (!routingConfig.hardwareAwareRouting ||
-            (m.vramRequiredGb <= routingConfig.hardwareProfile.vramGb &&
-              m.ramRequiredGb <= routingConfig.hardwareProfile.ramGb))
-      );
-      if (largerFit) {
-        preferredModelId = largerFit.id;
+    // In manual mode, strictly honor the user-selected model lock
+    const isManualMode = routingConfig.selectionMode === 'manual';
+    let preferredModelId =
+      isManualMode && routingConfig.manualModelId ? routingConfig.manualModelId : agent.modelId;
+
+    if (!isManualMode) {
+      const requiredContext = Math.max(2048, estimatedPromptTokens + (agent.maxTokens ?? 1024));
+      const preferredModel = effectiveModels.find((m) => m.id === agent.modelId);
+      if (
+        preferredModel &&
+        preferredModel.provider === 'ollama' &&
+        preferredModel.contextLength < requiredContext
+      ) {
+        const largerFit = effectiveModels.find(
+          (m) =>
+            m.provider === 'ollama' &&
+            m.installed &&
+            m.contextLength >= requiredContext &&
+            (!routingConfig.hardwareAwareRouting ||
+              (m.vramRequiredGb <= routingConfig.hardwareProfile.vramGb &&
+                m.ramRequiredGb <= routingConfig.hardwareProfile.ramGb))
+        );
+        if (largerFit) {
+          preferredModelId = largerFit.id;
+        }
       }
     }
 
@@ -185,3 +190,15 @@ export class AgentModelRouter {
     };
   }
 }
+export const agentModelRouter = new AgentModelRouter({
+  consentManager: new CloudConsentManager(),
+  prober: async (url) => {
+    const res = await probeOllamaServer(url, { includeRunning: false });
+    return {
+      reachable: res.reachable,
+      endpoint: res.endpoint,
+      models: res.models,
+      error: res.error,
+    };
+  },
+});
