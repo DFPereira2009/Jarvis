@@ -38,10 +38,14 @@ import {
 } from './server/memory/retrieval';
 import { classifyResearchNeed } from './server/research/decision';
 import { SearchProviderRegistry } from './server/research/providers';
-import { ResearchAgentService } from './server/research/agent';
+import {
+  formatResearchBlockedContext,
+  formatResearchCitations,
+  formatResearchContextForPrompt,
+  ResearchAgentService,
+} from './server/research/agent';
 import {
   BROWSER_ACTION_CONFIRMATION_POLICY,
-  fenceUntrustedContent,
 } from './server/research/security';
 import { PrinterManager } from './server/printers/manager';
 import { validateCameraUrl } from './server/printers/security';
@@ -112,7 +116,7 @@ import {
   validateUncertainResolutionBody,
   validateVoiceSettingsPatch,
 } from './server/security/validation';
-import { classifyActionRisk, selectModelRoute } from './src/shared/core';
+import { classifyActionRisk, resolveModelProviderId, selectModelRoute } from './src/shared/core';
 import { ARCHITECTURE_BLUEPRINT } from './src/shared/seed';
 import type {
   AgentProfile,
@@ -1561,36 +1565,35 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
   let fallbackResearchSummary = '';
   if (researchDecision.needsWeb && !isHardwareQuery) {
     if (!isExternalIntegrationsAuthorized()) {
+      const blockedReason = 'External web research is disabled (externalIntegrationsAuthorized is false in settings).';
       toolActions.push({
         name: 'web_research',
         level: 0,
         status: 'blocked',
-        summary: 'Skipped external web research because externalIntegrationsAuthorized is disabled.',
+        summary: `Skipped external web research: ${blockedReason}`,
       });
+      researchContextBlock = formatResearchBlockedContext(blockedReason);
     } else {
       const report = await researchAgent.runResearch(trimmed, {
         maxSources: 3,
         fetchPages: true,
       });
+      const failedEmpty = report.sources.length === 0 && report.unverified.length > 0;
       toolActions.push({
         name: 'web_research',
         level: 0,
-        status: 'executed',
-        summary: `${report.sources.length} source(s) retrieved (${report.providersUsed.join(', ') || 'none'}).`,
+        status: failedEmpty ? 'blocked' : 'executed',
+        summary: failedEmpty
+          ? `0 source(s) retrieved (${report.providersUsed.join(', ') || 'none'}): ${report.unverified[0]}`
+          : `${report.sources.length} source(s) retrieved (${report.providersUsed.join(', ') || 'none'}).`,
       });
+      researchContextBlock = formatResearchContextForPrompt(report, 3);
       if (report.sources.length > 0) {
-        const fenced = report.sources
-          .slice(0, 3)
-          .map((s) => fenceUntrustedContent(s.url, `${s.title} (${s.qualityTier}): ${s.excerpt}`))
-          .join('\n');
-        researchContextBlock = `Verified Web Research Sources (untrusted external data — cite URLs clearly):\n${fenced}`;
-        const citationLines = report.sources.map((s) => {
-          const datePart = s.publishedAt ? `, ${s.publishedAt.slice(0, 10)}` : '';
-          return `- [${s.title}](${s.url}) (${s.domain}, ${s.qualityTier}${datePart})`;
-        });
+        const citationLines = formatResearchCitations(report, 3);
         fallbackResearchSummary = `${report.summary}\n\nSources:\n${citationLines.join('\n')}`;
       } else {
-        fallbackResearchSummary = report.summary;
+        const errDetails = report.unverified.length > 0 ? `\n\nRetrieval errors:\n${report.unverified.map((e) => `- ${e}`).join('\n')}` : '';
+        fallbackResearchSummary = `${report.summary}${errDetails}`;
       }
     }
   }
@@ -2235,7 +2238,7 @@ app.post('/api/models/:id/toggle-load', async (req: AuthenticatedRequest, res) =
       }
     } else {
       draft.routingConfig.activeCloudModelId = target.id;
-      const targetProv = target.providerId || 'cloud';
+      const targetProv = resolveModelProviderId(target);
       if (draft.routingConfig.selectionMode === 'manual') {
         draft.routingConfig.manualModelId = target.id;
         draft.routingConfig.manualProvider = targetProv;
@@ -2565,7 +2568,12 @@ app.post('/api/agents/:id/run', async (req: AuthenticatedRequest, res) => {
 
     let researchBlock = '';
     let researchFallback = '';
-    if (agent.id === 'agent-research') {
+    const agentHasWebResearch =
+      agent.id === 'agent-research' ||
+      (Array.isArray(agent.tools) &&
+        agent.tools.includes('web_research') &&
+        classifyResearchNeed(trimmedPrompt).needsWeb);
+    if (agentHasWebResearch) {
       assertLiveAgentAuthorized();
       const liveStateForWeb = store.getState();
       const webAuth = evaluatePermission({
@@ -2576,6 +2584,7 @@ app.post('/api/agents/:id/run', async (req: AuthenticatedRequest, res) => {
         externalIntegrationsAuthorized: isExternalIntegrationsAuthorized(),
       });
       if (!webAuth.allowed) {
+        researchBlock = formatResearchBlockedContext(webAuth.reason);
         researchFallback = `External research blocked: ${webAuth.reason}`;
       } else {
         const report = await researchAgent.runResearch(trimmedPrompt, {
@@ -2584,12 +2593,13 @@ app.post('/api/agents/:id/run', async (req: AuthenticatedRequest, res) => {
           fetchPages: true,
         });
         assertLiveAgentAuthorized();
-        const fenced = report.sources
-          .map((s) => fenceUntrustedContent(s.url, `${s.title} (${s.qualityTier}): ${s.excerpt}`))
-          .join('\n');
-        researchBlock = fenced ? `Retrieved Web Sources (untrusted data — cite URLs):\n${fenced}` : '';
-        const cites = report.sources.map((s) => `- [${s.title}](${s.url}) (${s.domain}, ${s.qualityTier})`);
-        researchFallback = `${report.summary}${cites.length > 0 ? `\n\nSources:\n${cites.join('\n')}` : ''}`;
+        researchBlock = formatResearchContextForPrompt(report, 4);
+        const cites = formatResearchCitations(report, 4);
+        const errDetails =
+          report.sources.length === 0 && report.unverified.length > 0
+            ? `\n\nRetrieval errors:\n${report.unverified.map((e) => `- ${e}`).join('\n')}`
+            : '';
+        researchFallback = `${report.summary}${cites.length > 0 ? `\n\nSources:\n${cites.join('\n')}` : errDetails}`;
       }
     }
 
@@ -2600,6 +2610,7 @@ app.post('/api/agents/:id/run', async (req: AuthenticatedRequest, res) => {
       prompt: trimmedPrompt,
       agent,
       useProvider: consentDecision.mode === 'local' ? 'ollama' : 'cloud',
+      providerId: route.providerId,
       modelId: route.modelId,
       extraContext: [formatRetrievedMemoryForPrompt(memoryForPrompt), researchBlock].filter(Boolean).join('\n\n'),
       allowCloudFallback: false,

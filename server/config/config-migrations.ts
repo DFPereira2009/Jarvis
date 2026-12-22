@@ -194,8 +194,31 @@ export function migrateConfig(raw: unknown): ConfigMigrationResult {
       ),
       explainSelection: asBool(rawAi.explainSelection, base.ai.explainSelection),
       ollamaUrl: sanitizeUrl(rawAi.ollamaUrl, base.ai.ollamaUrl) || base.ai.ollamaUrl,
+      ...(typeof rawAi.nvidiaBaseUrl === 'string' && rawAi.nvidiaBaseUrl.trim()
+        ? { nvidiaBaseUrl: sanitizeUrl(rawAi.nvidiaBaseUrl, '') || undefined }
+        : {}),
       activeLocalModelId,
       activeCloudModelId: asString(rawAi.activeCloudModelId, base.ai.activeCloudModelId),
+      ...(rawAi.selectionMode === 'auto' || rawAi.selectionMode === 'manual'
+        ? { selectionMode: rawAi.selectionMode }
+        : {}),
+      ...(rawAi.manualModelId === null || typeof rawAi.manualModelId === 'string'
+        ? { manualModelId: rawAi.manualModelId }
+        : {}),
+      ...(rawAi.manualProvider === null ||
+      rawAi.manualProvider === 'ollama' ||
+      rawAi.manualProvider === 'cloud' ||
+      rawAi.manualProvider === 'openrouter' ||
+      rawAi.manualProvider === 'nvidia' ||
+      rawAi.manualProvider === 'gemini'
+        ? { manualProvider: rawAi.manualProvider }
+        : {}),
+      ...(typeof rawAi.ollamaKeepAlive === 'string' && rawAi.ollamaKeepAlive.trim()
+        ? { ollamaKeepAlive: rawAi.ollamaKeepAlive.trim() }
+        : {}),
+      ...(typeof rawAi.defaultContextWindow === 'number' && Number.isFinite(rawAi.defaultContextWindow)
+        ? { defaultContextWindow: asNumber(rawAi.defaultContextWindow, 8192, 512, 1_048_576) }
+        : {}),
       fallbackPolicy,
     },
     voice: {

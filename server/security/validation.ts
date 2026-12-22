@@ -417,14 +417,24 @@ export function validateRoutingConfigPatch(raw: unknown): ValidationResult<Recor
     }
   }
   if ('manualProvider' in res.value) {
+    const allowedManualProviders = new Set(['ollama', 'cloud', 'openrouter', 'nvidia', 'gemini']);
     if (
       res.value.manualProvider !== null &&
-      res.value.manualProvider !== 'ollama' &&
-      res.value.manualProvider !== 'cloud'
+      (typeof res.value.manualProvider !== 'string' ||
+        !allowedManualProviders.has(res.value.manualProvider))
     ) {
-      return { ok: false, error: 'manualProvider must be "ollama", "cloud", or null.' };
+      return {
+        ok: false,
+        error: 'manualProvider must be "ollama", "cloud", "openrouter", "nvidia", "gemini", or null.',
+      };
     }
-    out.manualProvider = res.value.manualProvider;
+    out.manualProvider = res.value.manualProvider as
+      | 'ollama'
+      | 'cloud'
+      | 'openrouter'
+      | 'nvidia'
+      | 'gemini'
+      | null;
   }
   if ('ollamaKeepAlive' in res.value) {
     const r = asBoundedString(res.value.ollamaKeepAlive, 'ollamaKeepAlive', 24, 1);

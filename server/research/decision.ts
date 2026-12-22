@@ -1,7 +1,9 @@
 import type { ResearchDecision } from '../../src/shared/types';
 
 const CURRENT_TIME_MARKERS =
-  /\b(latest|newest|current|recent|today|now|this week|this year|release|version|price|preco|preço|ultimo|último|atual|atualmente|mais recente|novidade|news|noticia|notícia|2025|2026|2027)\b/i;
+  /(?<![\p{L}\p{N}_])(latest|newest|current|recent|recently|today|now|right now|this week|this month|this quarter|this year|breaking|headlines?|release|version|price|preco|preço|ultimo|último|ultimos|últimos|ultima|última|ultimas|últimas|atual|atuais|atualmente|mais recente|mais recentes|novidade|novidades|atualidades|acontecimentos|manchete|manchetes|hoje|agora|esta semana|este m[eê]s|neste m[eê]s|este ano|neste ano|news|noticia|notícia|noticias|notícias|2025|2026|2027)(?![\p{L}\p{N}_])/iu;
+const NEWS_QUERY_OVERRIDE =
+  /(?<![\p{L}\p{N}_])(news|noticia|notícia|noticias|notícias|headlines?|manchetes?|breaking|novidades?|acontecimentos?|atualidades?|happened yesterday|aconteceu ontem)(?![\p{L}\p{N}_])/iu;
 const MEMORY_PERSONAL_MARKERS =
   /\b(what did i|which model did i|what model did i|my project|my pc|my computer|my preference|what do you remember|o que lembras|qual modelo escolhi|meu projeto|meu pc|minha preferência|preferencia|o que decidimos|que decidimos)\b/i;
 const CONTINUE_PROJECT_MARKERS =
@@ -84,7 +86,7 @@ export function classifyResearchNeed(query: string): ResearchDecision {
     };
   }
 
-  if (CONTINUE_PROJECT_MARKERS.test(q)) {
+  if (CONTINUE_PROJECT_MARKERS.test(q) && !NEWS_QUERY_OVERRIDE.test(q)) {
     return {
       mode: 'continue_project',
       needsWeb: false,

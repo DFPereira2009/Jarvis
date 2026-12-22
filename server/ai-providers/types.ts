@@ -174,11 +174,12 @@ export async function readOpenAiCompatibleChatResponse(options: {
   body: ReadableStream<Uint8Array> | null;
   isStream: boolean;
   onToken?: (token: string) => void;
+  signal?: AbortSignal;
 }): Promise<
   | { ok: true; text: string; finishReason?: string; model?: string }
   | { ok: false; error: string; errorCode: AiErrorCode }
 > {
-  const { body, isStream, onToken } = options;
+  const { body, isStream, onToken, signal } = options;
   if (!body) {
     return { ok: false, error: 'Empty response stream.', errorCode: 'provider_error' };
   }
@@ -242,10 +243,11 @@ export async function readOpenAiCompatibleChatResponse(options: {
 
     return { ok: true, text: accumulatedText, finishReason, model: servedModel };
   } catch (err) {
+    const isAbort = Boolean(signal?.aborted) || (err instanceof Error && err.name === 'AbortError');
     return {
       ok: false,
-      error: err instanceof Error ? err.message : 'Failed to read response stream.',
-      errorCode: 'connection_failed',
+      error: isAbort ? 'Request cancelled.' : err instanceof Error ? err.message : 'Failed to read response stream.',
+      errorCode: isAbort ? 'aborted' : 'connection_failed',
     };
   }
 }

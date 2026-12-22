@@ -338,6 +338,7 @@ export class OpenRouterProviderAdapter implements AiProviderAdapter {
         body: resp.body,
         isStream: Boolean(request.stream),
         onToken: request.onToken,
+        signal: controller.signal,
       });
       cancelTimer();
       const latencyMs = Date.now() - startedAt;
@@ -375,7 +376,10 @@ export class OpenRouterProviderAdapter implements AiProviderAdapter {
     } catch (err) {
       cancelTimer();
       const latencyMs = Date.now() - startedAt;
-      const isAbort = err instanceof Error && err.name === 'AbortError';
+      const isAbort =
+        controller.signal.aborted ||
+        Boolean(request.signal?.aborted) ||
+        (err instanceof Error && err.name === 'AbortError');
       return {
         ok: false,
         providerId: 'openrouter',

@@ -14,7 +14,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { ClientConfigSnapshot } from '../shared/configTypes';
-import { estimateModelMemoryRequirement } from '../shared/core';
+import { estimateModelMemoryRequirement, resolveModelProviderId } from '../shared/core';
 import type {
   ModelDiagnosticsReport,
   ModelInfo,
@@ -179,7 +179,7 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
     await updateConfig({
       selectionMode: 'manual',
       manualModelId: model.id,
-      manualProvider: model.provider,
+      manualProvider: resolveModelProviderId(model),
       ...(model.provider === 'ollama'
         ? { activeLocalModelId: model.id }
         : { activeCloudModelId: model.id }),

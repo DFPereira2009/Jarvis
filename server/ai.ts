@@ -14,7 +14,7 @@ import type {
   WorkflowNode,
 } from '../src/shared/types';
 import { GoogleGenAI } from '@google/genai';
-import { estimateModelMemoryRequirement, selectModelRoute } from '../src/shared/core';
+import { estimateModelMemoryRequirement, resolveModelProviderId, selectModelRoute } from '../src/shared/core';
 import { getCloudProviderAdapter } from './ai-providers/registry';
 import { createStructuredError } from './ai-providers/types';
 
@@ -1020,14 +1020,14 @@ export async function generateJarvisReply(params: {
       providerId ||
       (useProvider === 'ollama' || useProvider === 'openrouter' || useProvider === 'nvidia' || useProvider === 'gemini'
         ? useProvider
-        : targetModel?.providerId || (targetModel?.provider === 'ollama' ? 'ollama' : 'openrouter'));
+        : resolveModelProviderId(targetModel ?? { id: modelId, provider: 'cloud' }, 'openrouter'));
     route = {
       providerId: resolvedProv,
       modelId,
       modelName: targetModel?.name || modelId,
       reason: 'User explicitly selected model.',
       requiresConsent:
-        resolvedProv !== 'ollama' && resolvedProv !== 'nvidia' && !state.routingConfig.cloudEnabled,
+        resolvedProv !== 'ollama' && !state.routingConfig.cloudEnabled,
     };
   } else {
     const selected = selectModelRoute(prompt, state.models, routing, {
@@ -1037,8 +1037,7 @@ export async function generateJarvisReply(params: {
     const resolvedProv: AiProviderId =
       providerId ||
       selected.providerId ||
-      selectedModel?.providerId ||
-      (selected.provider === 'ollama' ? 'ollama' : 'gemini');
+      resolveModelProviderId(selectedModel, selected.provider === 'ollama' ? 'ollama' : 'gemini');
     route = {
       providerId: resolvedProv,
       modelId: selected.modelId,
@@ -1096,6 +1095,7 @@ export async function generateJarvisReply(params: {
           combinedPrompt,
         ].join('\n\n'),
         history,
+        stream: Boolean(onToken),
         signal,
         onToken,
       });
@@ -1135,6 +1135,7 @@ export async function generateJarvisReply(params: {
       systemPrompt,
       userPrompt: combinedPrompt,
       history,
+      stream: Boolean(onToken),
       timeoutMs,
       signal,
       onToken,

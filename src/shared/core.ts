@@ -1,4 +1,5 @@
 import type {
+  AiProviderId,
   AiRoutingConfig,
   MemoryItem,
   ModelInfo,
@@ -7,6 +8,26 @@ import type {
   RoutingDecision,
   TaskComplexity,
 } from './types';
+
+export function resolveModelProviderId(
+  model?: Pick<ModelInfo, 'id' | 'provider' | 'providerId'> | null,
+  fallback: AiProviderId = 'openrouter'
+): AiProviderId {
+  if (!model) return fallback;
+  if (
+    model.providerId === 'ollama' ||
+    model.providerId === 'openrouter' ||
+    model.providerId === 'nvidia' ||
+    model.providerId === 'gemini'
+  ) {
+    return model.providerId;
+  }
+  if (model.provider === 'ollama') return 'ollama';
+  if (model.id.startsWith('nvidia:')) return 'nvidia';
+  if (model.id.startsWith('openrouter:')) return 'openrouter';
+  if (model.id.startsWith('gemini-')) return 'gemini';
+  return fallback;
+}
 
 export interface ClassificationResult {
   action: string;
@@ -238,7 +259,9 @@ export function selectModelRoute(
     const manualId =
       options.preferredModelId ||
       config.manualModelId ||
-      (config.manualProvider === 'cloud' ? config.activeCloudModelId : config.activeLocalModelId);
+      (config.manualProvider && config.manualProvider !== 'ollama'
+        ? config.activeCloudModelId
+        : config.activeLocalModelId);
 
     if (!manualId) {
       return {
@@ -311,6 +334,7 @@ export function selectModelRoute(
       );
       return {
         provider: 'ollama',
+        providerId: 'ollama',
         modelId: manualModel.id,
         modelName: manualModel.name,
         complexity,
@@ -358,8 +382,10 @@ export function selectModelRoute(
       };
     }
 
+    const manualCloudProviderId = resolveModelProviderId(manualModel, 'openrouter');
     return {
       provider: 'cloud',
+      providerId: manualCloudProviderId,
       modelId: manualModel.id,
       modelName: manualModel.name,
       complexity,
@@ -367,7 +393,7 @@ export function selectModelRoute(
       fallbackApplied: false,
       compatibility: 'compatible',
       memoryEstimateGb: 0,
-      reason: `Manual selection: using cloud model ${manualModel.name}.`,
+      reason: `Manual selection: using ${manualCloudProviderId} model ${manualModel.name}.`,
       requiresConsent: false,
       sensitiveDetected,
       estimatedVramGb: 0,
@@ -391,6 +417,7 @@ export function selectModelRoute(
     if (preferred.provider === 'ollama' && preferred.installed) {
       return {
         provider: 'ollama',
+        providerId: 'ollama',
         modelId: preferred.id,
         modelName: preferred.name,
         complexity,
@@ -448,6 +475,7 @@ export function selectModelRoute(
     );
     return {
       provider: 'ollama',
+      providerId: 'ollama',
       modelId: chosenLocal.id,
       modelName: chosenLocal.name,
       complexity,
@@ -501,8 +529,10 @@ export function selectModelRoute(
     };
   }
 
+  const cloudProviderId = resolveModelProviderId(cloudModel, 'openrouter');
   return {
     provider: 'cloud',
+    providerId: cloudProviderId,
     modelId: cloudModel.id,
     modelName: cloudModel.name,
     complexity,
@@ -512,8 +542,8 @@ export function selectModelRoute(
     memoryEstimateGb: 0,
     reason:
       sensitiveDetected.length > 0
-        ? `Cloud provider authorized by user for ${complexity} task via ${cloudModel.name}.`
-        : `Cloud adapter (${cloudModel.name}) selected because cloud fallback is enabled for ${complexity} execution.`,
+        ? `Cloud provider (${cloudProviderId}) authorized by user for ${complexity} task via ${cloudModel.name}.`
+        : `Cloud adapter (${cloudProviderId}: ${cloudModel.name}) selected because cloud fallback is enabled for ${complexity} execution.`,
     requiresConsent: false,
     sensitiveDetected,
     estimatedVramGb: 0,

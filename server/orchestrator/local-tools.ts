@@ -447,11 +447,15 @@ export function registerCanonicalToolHandlers(opts: RegisterCanonicalToolsOption
       signal,
       'web_research'
     );
-    const lines = report.sources.map(
-      (s) => `[${s.title}](${s.url}) (${s.qualityTier}): ${s.excerpt.slice(0, 240)}`
-    );
+    const lines = report.sources.map((s) => {
+      const datePart = s.publishedAt ? `, ${s.publishedAt.slice(0, 10)}` : '';
+      const highlightPart = s.highlights && s.highlights.length > 0 ? ` — ${s.highlights.slice(0, 2).join(' | ')}` : '';
+      return `[${s.title}](${s.url}) (${s.qualityTier}${datePart}): ${s.excerpt.slice(0, 240)}${highlightPart}`;
+    });
+    const failedEmpty = report.sources.length === 0 && report.unverified.length > 0;
     return {
-      ok: true,
+      ok: !failedEmpty,
+      error: failedEmpty ? report.unverified.join(' | ') : undefined,
       untrusted: true,
       sourceRef: report.providersUsed.join(', ') || 'public-web',
       outputData: {
@@ -459,8 +463,16 @@ export function registerCanonicalToolHandlers(opts: RegisterCanonicalToolsOption
         sourceCount: report.sources.length,
         providersUsed: report.providersUsed,
         summary: report.summary,
+        errors: report.unverified,
       },
-      output: `${report.summary}\n${lines.join('\n')}`.trim(),
+      output: [
+        report.summary,
+        ...lines,
+        ...(failedEmpty ? [`Errors: ${report.unverified.join(' | ')}`] : []),
+      ]
+        .filter(Boolean)
+        .join('\n')
+        .trim(),
     };
   });
 

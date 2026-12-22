@@ -2,7 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { MemoryDatabase } from '../memory/db';
 import { KnowledgeGraphStore } from '../memory/graph';
-import { ResearchAgentService } from './agent';
+import { TOOL_REGISTRY } from '../security/permissions';
+import {
+  formatResearchBlockedContext,
+  formatResearchCitations,
+  formatResearchContextForPrompt,
+  ResearchAgentService,
+} from './agent';
 import { classifyResearchNeed } from './decision';
 import {
   LANGSEARCH_API_ENDPOINT,
@@ -324,3 +330,124 @@ test('langsearch: DB migration v7 seeds provider, hides API key, persists option
     'Python 3.13 introduces an improved interactive interpreter.',
   ]);
 });
+
+test('langsearch regression: EN/PT recent-news queries trigger web_search while hardware telemetry and project continuation stay local', () => {
+  const newsQueries = [
+    'What are the latest AI news today?',
+    'Quais são as últimas notícias de hoje?',
+    'Novidades recentes de tecnologia',
+    'Últimos lançamentos de modelos open source',
+    'What happened yesterday in AI news?',
+    'Quais as notícias de ontem sobre tecnologia?',
+    'Breaking tech headlines this month',
+    'Principais manchetes da semana',
+  ];
+  for (const q of newsQueries) {
+    const decision = classifyResearchNeed(q);
+    assert.equal(decision.needsWeb, true, `Expected web search for "${q}", got ${decision.mode}`);
+    assert.ok(
+      decision.mode === 'web_search' || decision.mode === 'complex_delegation',
+      `Unexpected mode "${decision.mode}" for "${q}"`
+    );
+  }
+
+  // Project continuation without news terms stays local memory
+  const cont = classifyResearchNeed('Continue the work we did yesterday');
+  assert.equal(cont.needsWeb, false);
+  assert.equal(cont.mode, 'continue_project');
+
+  // Hardware queries never trigger web search
+  const hw = classifyResearchNeed('What is my current CPU, RAM, and GPU usage right now?');
+  assert.equal(hw.needsWeb, false);
+});
+
+test('langsearch regression: web_research tool is registered and prompt formatting preserves citations, dates, highlights, errors, and policy blocks', async () => {
+  // Confirm canonical tool registration exists for both local & cloud agents
+  assert.ok(TOOL_REGISTRY.web_research);
+  assert.equal(TOOL_REGISTRY.web_research.category, 'research');
+
+  // 1) Successful LangSearch retrieval -> grounded context with dates, highlights, URLs, and anti-refusal instruction
+  const memDbOk = new MemoryDatabase({ dbPath: ':memory:' });
+  const graphOk = new KnowledgeGraphStore(memDbOk);
+  const okRegistry = new SearchProviderRegistry(
+    memDbOk,
+    [
+      {
+        id: 'langsearch',
+        isConfigured: () => true,
+        search: async () => ({
+          ok: true,
+          hits: [
+            {
+              url: 'https://www.reuters.com/technology/ai-update-2026',
+              title: 'Major AI Update Announced',
+              snippet: 'New open-weights release announced today.',
+              fullText:
+                'A major open-weights AI model release was announced today with benchmark improvements and local deployment support across consumer GPUs. '.repeat(3),
+              highlights: ['New open-weights release supports local consumer GPUs.'],
+              publishedAt: '2026-12-20T08:00:00Z',
+              provider: 'langsearch',
+            },
+          ],
+        }),
+      },
+    ],
+    (k) => (k === 'langsearchApiKey' ? 'ls-ok-key' : null)
+  );
+  const okAgent = new ResearchAgentService(memDbOk, graphOk, okRegistry);
+  const okReport = await okAgent.runResearch('Latest AI news today', {
+    forceWeb: true,
+    maxSources: 3,
+    fetchPages: true,
+  });
+  const okContext = formatResearchContextForPrompt(okReport, 3);
+  assert.match(okContext, /Web Research Status: EXECUTED/);
+  assert.match(okContext, /Do NOT say that you lack real-time Internet access/i);
+  assert.match(okContext, /https:\/\/www\.reuters\.com\/technology\/ai-update-2026/);
+  assert.match(okContext, /Major AI Update Announced/);
+  assert.match(okContext, /2026-12-20/);
+  assert.match(okContext, /New open-weights release supports local consumer GPUs\./);
+
+  const cites = formatResearchCitations(okReport, 3);
+  assert.equal(cites.length, 1);
+  assert.match(cites[0], /\[Major AI Update Announced\]\(https:\/\/www\.reuters\.com\/technology\/ai-update-2026\)/);
+  assert.match(cites[0], /2026-12-20/);
+
+  // 2) Provider failure / timeout -> honest retrieval error instead of claiming no Internet access
+  const memDbErr = new MemoryDatabase({ dbPath: ':memory:' });
+  const graphErr = new KnowledgeGraphStore(memDbErr);
+  const errRegistry = new SearchProviderRegistry(
+    memDbErr,
+    [
+      {
+        id: 'langsearch',
+        isConfigured: () => true,
+        search: async () => ({
+          ok: false,
+          error: 'LangSearch API returned HTTP 401: invalid API key.',
+        }),
+      },
+    ],
+    (k) => (k === 'langsearchApiKey' ? 'ls-bad-key' : null)
+  );
+  const errAgent = new ResearchAgentService(memDbErr, graphErr, errRegistry);
+  const errReport = await errAgent.runResearch('Quais são as últimas notícias de hoje?', {
+    forceWeb: true,
+    maxSources: 3,
+    fetchPages: true,
+  });
+  assert.equal(errReport.sources.length, 0);
+  const errContext = formatResearchContextForPrompt(errReport, 3);
+  assert.match(errContext, /0 SOURCES RETURNED/);
+  assert.match(errContext, /HTTP 401/);
+  assert.match(errContext, /Do NOT claim that you lack real-time Internet access/i);
+
+  // 3) Policy-blocked context explains setting honestly without claiming lack of Internet access
+  const blockedContext = formatResearchBlockedContext(
+    'External web research is disabled (externalIntegrationsAuthorized is false in settings).'
+  );
+  assert.match(blockedContext, /BLOCKED BY POLICY/);
+  assert.match(blockedContext, /externalIntegrationsAuthorized/);
+  assert.match(blockedContext, /Do NOT claim that you lack real-time Internet access/i);
+});
+

@@ -16,6 +16,7 @@ import {
   Zap,
   X,
 } from 'lucide-react';
+import { resolveModelProviderId } from '../shared/core';
 import type { AiProviderId, AiRoutingConfig, ModelInfo, OpenJarvisState } from '../shared/types';
 
 interface ModelQuickSelectorModalProps {
@@ -135,7 +136,7 @@ export function ModelQuickSelectorModal({
 
   const handleSelectModel = async (model: ModelInfo) => {
     if (!onUpdateRoutingConfig) return;
-    const providerId: AiProviderId = model.providerId || (model.provider === 'ollama' ? 'ollama' : 'openrouter');
+    const providerId: AiProviderId = resolveModelProviderId(model);
     try {
       const updates: Partial<AiRoutingConfig> = {
         selectionMode: 'manual',
