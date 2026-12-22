@@ -1802,5 +1802,58 @@ test('packaging: package-lock.json includes Windows native optional dependencies
   assert.ok(verifyIdx > 0 && buildIdx > verifyIdx, 'verify-native-deps.mjs must run before npm run build');
 });
 
+test('packaging: separates packaging (--publish never) from tag-only GitHub Release publishing', async () => {
+  const buildElectronMod = await import(pathToFileURL(path.join(ROOT_DIR, 'scripts', 'build-electron.mjs')).href);
+  const electronPkg = JSON.parse(fs.readFileSync(path.join(ELECTRON_DIR, 'package.json'), 'utf-8'));
+
+  // 1. Every dist script enforces --publish never so CI detection never attempts GH_TOKEN upload during packaging
+  for (const scriptName of ['dist:win', 'dist:nsis', 'dist:portable', 'dist:dir']) {
+    const cmd = buildElectronMod.assertPackagingNeverPublishes(electronPkg, scriptName);
+    assert.match(cmd, /--publish\s+never\b/);
+  }
+
+  assert.equal(buildElectronMod.resolveDistScript({ dirOnly: true }), 'dist:dir');
+  assert.equal(buildElectronMod.resolveDistScript({ nsisOnly: true }), 'dist:nsis');
+  assert.equal(buildElectronMod.resolveDistScript({ portableOnly: true }), 'dist:portable');
+  assert.equal(buildElectronMod.resolveDistScript({}), 'dist:win');
+
+  // 2. Rejects any script missing --publish never
+  assert.throws(
+    () =>
+      buildElectronMod.assertPackagingNeverPublishes(
+        { scripts: { 'dist:win': 'electron-builder --config electron-builder.yml --win nsis --x64' } },
+        'dist:win'
+      ),
+    /must specify "--publish never"/i
+  );
+
+  // 3. Workflow separates read-only packaging job from push-tag-only release publication
+  const workflow = fs.readFileSync(path.join(ROOT_DIR, '.github', 'workflows', 'build-windows.yml'), 'utf-8');
+  const buildJobSection = workflow.slice(workflow.indexOf('  build-and-test:'), workflow.indexOf('  publish-release:'));
+  const publishJobSection = workflow.slice(workflow.indexOf('  publish-release:'));
+
+  assert.match(buildJobSection, /permissions:\s*\n\s*contents:\s*read/);
+  assert.doesNotMatch(buildJobSection, /softprops\/action-gh-release/);
+  const packagingStep = buildJobSection.slice(
+    buildJobSection.indexOf('Build Jarvis Windows Binaries'),
+    buildJobSection.indexOf('Inspect Authenticode signature status')
+  );
+  assert.doesNotMatch(packagingStep, /GH_TOKEN/);
+
+  assert.match(
+    publishJobSection,
+    /if:\s*github\.event_name == 'push' && startsWith\(github\.ref, 'refs\/tags\/v'\)/
+  );
+  assert.match(publishJobSection, /permissions:\s*\n\s*contents:\s*write/);
+  assert.match(publishJobSection, /uses:\s*softprops\/action-gh-release@/);
+  assert.match(publishJobSection, /GITHUB_TOKEN:\s*\$\{\{\s*secrets\.GITHUB_TOKEN\s*\}\}/);
+  assert.match(publishJobSection, /dist-release\/\*\.exe/);
+  assert.match(publishJobSection, /dist-release\/\*\.blockmap/);
+  assert.match(publishJobSection, /dist-release\/latest\.yml/);
+  assert.match(publishJobSection, /dist-release\/SHA256SUMS\.txt/);
+  assert.match(publishJobSection, /dist-release\/release-env\.json/);
+});
+
+
 
 

@@ -6,10 +6,10 @@
   "main": "main.cjs",
   "scripts": {
     "start": "electron .",
-    "dist:win": "electron-builder --config electron-builder.yml --win nsis portable --x64",
-    "dist:nsis": "electron-builder --config electron-builder.yml --win nsis --x64",
-    "dist:portable": "electron-builder --config electron-builder.yml --win portable --x64",
-    "dist:dir": "electron-builder --config electron-builder.yml --win --x64 --dir"
+    "dist:win": "electron-builder --config electron-builder.yml --win nsis portable --x64 --publish never",
+    "dist:nsis": "electron-builder --config electron-builder.yml --win nsis --x64 --publish never",
+    "dist:portable": "electron-builder --config electron-builder.yml --win portable --x64 --publish never",
+    "dist:dir": "electron-builder --config electron-builder.yml --win --x64 --dir --publish never"
   },
   "dependencies": {
     "electron-updater": "^6.3.9"

@@ -19,7 +19,7 @@ import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -34,20 +34,47 @@ const ICON_PNG_PATH = path.join(ROOT_DIR, 'public', 'pwa-512x512.png');
 
 const RUNTIME_DEPENDENCY_NAMES = ['@google/genai', 'dotenv', 'express', 'qrcode', 'ws'];
 
-const args = new Set(process.argv.slice(2));
-const flags = {
-  nsisOnly: args.has('--nsis'),
-  portableOnly: args.has('--portable'),
-  dirOnly: args.has('--dir'),
-  prepareOnly: args.has('--prepare-only'),
-  skipRootInstall: args.has('--skip-root-install'),
-  skipBuild: args.has('--skip-build'),
-  skipInstall: args.has('--skip-install'),
-  skipElectronInstall: args.has('--skip-electron-install'),
-  help: args.has('--help') || args.has('-h'),
-};
+export function parseBuildArgs(argv = process.argv.slice(2)) {
+  const args = new Set(argv);
+  return {
+    nsisOnly: args.has('--nsis'),
+    portableOnly: args.has('--portable'),
+    dirOnly: args.has('--dir'),
+    prepareOnly: args.has('--prepare-only'),
+    skipRootInstall: args.has('--skip-root-install'),
+    skipBuild: args.has('--skip-build'),
+    skipInstall: args.has('--skip-install'),
+    skipElectronInstall: args.has('--skip-electron-install'),
+    help: args.has('--help') || args.has('-h'),
+  };
+}
 
-if (flags.help) {
+export function resolveDistScript(buildFlags) {
+  if (buildFlags?.dirOnly) return 'dist:dir';
+  if (buildFlags?.nsisOnly) return 'dist:nsis';
+  if (buildFlags?.portableOnly) return 'dist:portable';
+  return 'dist:win';
+}
+
+export function assertPackagingNeverPublishes(electronPkg, distScript) {
+  const scriptCmd = electronPkg?.scripts?.[distScript];
+  if (typeof scriptCmd !== 'string' || !scriptCmd.includes('electron-builder')) {
+    throw new Error(`Missing electron-builder script "${distScript}" in electron/package.json.`);
+  }
+  if (!/--publish(?:=|\s+)never\b/.test(scriptCmd)) {
+    throw new Error(
+      `Electron script "${distScript}" must specify "--publish never" to prevent implicit CI publishing.`
+    );
+  }
+  return scriptCmd;
+}
+
+const flags = parseBuildArgs();
+
+const isEntrypoint =
+  process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isEntrypoint && flags.help) {
   console.log(`
 Jarvis Windows .EXE Build Script
 
@@ -409,18 +436,26 @@ function main() {
     console.log('==> Skipping electron/ npm install');
   }
 
-  let distScript = 'dist:win';
-  if (flags.dirOnly) distScript = 'dist:dir';
-  else if (flags.nsisOnly) distScript = 'dist:nsis';
-  else if (flags.portableOnly) distScript = 'dist:portable';
+  const electronPkg = JSON.parse(
+    fs.readFileSync(path.join(ELECTRON_DIR, 'package.json'), 'utf-8')
+  );
+  const distScript = resolveDistScript(flags);
+  assertPackagingNeverPublishes(electronPkg, distScript);
 
-  runStep(`Packaging Windows target (${distScript})`, npmCmd, ['run', distScript], ELECTRON_DIR);
+  runStep(
+    `Packaging Windows target (${distScript}, --publish never)`,
+    npmCmd,
+    ['run', distScript],
+    ELECTRON_DIR
+  );
   writeChecksumsAndReport(targetVersion);
 }
 
-try {
-  main();
-} catch (err) {
-  console.error(`\n[ERROR] ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
+if (isEntrypoint) {
+  try {
+    main();
+  } catch (err) {
+    console.error(`\n[ERROR] ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
 }
