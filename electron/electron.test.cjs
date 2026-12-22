@@ -1755,4 +1755,52 @@ test('ipc: jarvis:get-app-info and updater fallback expose version and buildId c
   assert.equal(fallbackUpdateState.buildComparison, 'unknown');
 });
 
+test('packaging: package-lock.json includes Windows native optional dependencies and verify-native-deps fails clearly when missing', async () => {
+  const nativeMod = await import(pathToFileURL(path.join(ROOT_DIR, 'scripts', 'verify-native-deps.mjs')).href);
+
+  // 1. Real root lockfile contains all required Windows & Linux optional native entries
+  const lockCheck = nativeMod.verifyLockfileNativeEntries(path.join(ROOT_DIR, 'package-lock.json'));
+  assert.equal(lockCheck.ok, true);
+  assert.ok(lockCheck.checkedCount >= 15);
+
+  // 2. Host native bindings resolve and load cleanly
+  const hostCheck = await nativeMod.verifyInstalledNativeBindings({ rootDir: ROOT_DIR });
+  assert.equal(hostCheck.ok, true);
+
+  // 3. Missing win32-x64 lockfile entry fails clearly
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-native-check-'));
+  try {
+    const brokenLock = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package-lock.json'), 'utf-8'));
+    delete brokenLock.packages['node_modules/@rolldown/binding-win32-x64-msvc'];
+    const brokenLockPath = path.join(tmpDir, 'package-lock.json');
+    fs.writeFileSync(brokenLockPath, JSON.stringify(brokenLock));
+    assert.throws(
+      () => nativeMod.verifyLockfileNativeEntries(brokenLockPath),
+      /@rolldown\/binding-win32-x64-msvc/
+    );
+
+    // 4. Missing node_modules Windows binding fails clearly with actionable error
+    fs.writeFileSync(path.join(tmpDir, 'package.json'), JSON.stringify({ name: 'dummy', version: '1.0.0' }));
+    await assert.rejects(
+      nativeMod.verifyInstalledNativeBindings({
+        rootDir: tmpDir,
+        platform: 'win32',
+        arch: 'x64',
+        loadBindings: false,
+      }),
+      /@rolldown\/binding-win32-x64-msvc.*npm ci --include=optional/s
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 5. GitHub Actions Windows workflow enforces --include=optional and verifies native bindings before build
+  const winWorkflow = fs.readFileSync(path.join(ROOT_DIR, '.github', 'workflows', 'build-windows.yml'), 'utf-8');
+  assert.match(winWorkflow, /npm ci --include=optional --no-audit --no-fund/);
+  const verifyIdx = winWorkflow.indexOf('node scripts/verify-native-deps.mjs --check-lockfile');
+  const buildIdx = winWorkflow.indexOf('npm run build');
+  assert.ok(verifyIdx > 0 && buildIdx > verifyIdx, 'verify-native-deps.mjs must run before npm run build');
+});
+
+
 

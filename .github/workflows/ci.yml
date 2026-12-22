@@ -25,10 +25,13 @@ jobs:
           cache: 'npm'
 
       - name: Deterministic root dependency install
-        run: npm ci --no-audit --no-fund
+        run: npm ci --include=optional --no-audit --no-fund
 
       - name: Deterministic Electron dependency install
-        run: npm --prefix electron ci --no-audit --no-fund
+        run: npm --prefix electron ci --include=optional --no-audit --no-fund
+
+      - name: Verify native optional dependencies & lockfile cross-platform entries
+        run: node scripts/verify-native-deps.mjs --check-lockfile
 
       - name: Type check
         run: npm run lint

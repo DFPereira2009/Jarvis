@@ -27,11 +27,14 @@ jobs:
           cache: 'npm'
 
       - name: Deterministic root dependency install
-        run: npm ci --no-audit --no-fund
+        run: npm ci --include=optional --no-audit --no-fund
 
       - name: Deterministic Electron dependency install
         working-directory: electron
-        run: npm ci --no-audit --no-fund
+        run: npm ci --include=optional --no-audit --no-fund
+
+      - name: Verify Windows native optional dependencies (Rolldown, Tailwind, LightningCSS, Rollup, esbuild)
+        run: node scripts/verify-native-deps.mjs --check-lockfile
 
       - name: Validate release tag version parity and monotonic ordering (tag builds only)
         if: startsWith(github.ref, 'refs/tags/v')
