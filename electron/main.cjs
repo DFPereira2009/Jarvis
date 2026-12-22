@@ -74,6 +74,35 @@ function resolveAssetPath(filename, devRelative) {
     : path.resolve(ELECTRON_DIR, devRelative);
 }
 
+function getInstalledBuildInfo() {
+  const candidates = [
+    path.join(ELECTRON_DIR, 'build-info.json'),
+    path.resolve(ROOT_DIR, 'electron', 'build-info.json'),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (!fs.existsSync(candidate)) continue;
+      const parsed = JSON.parse(fs.readFileSync(candidate, 'utf-8'));
+      if (parsed && typeof parsed === 'object') {
+        return {
+          version: typeof parsed.version === 'string' ? parsed.version : app.getVersion(),
+          buildId: typeof parsed.buildId === 'string' ? parsed.buildId : null,
+          builtAt: typeof parsed.builtAt === 'string' ? parsed.builtAt : null,
+          gitSha: typeof parsed.gitSha === 'string' ? parsed.gitSha : null,
+        };
+      }
+    } catch {
+      // Ignore malformed/missing build-info.json fallback cleanly
+    }
+  }
+  return {
+    version: app.getVersion(),
+    buildId: null,
+    builtAt: null,
+    gitSha: null,
+  };
+}
+
 function getAppIcons() {
   const iconPng = resolveAssetPath('icon.png', '../public/pwa-512x512.png');
   const iconIco = resolveAssetPath('icon.ico', 'assets/icon.ico');
@@ -262,6 +291,7 @@ function ensureBackendManager() {
   if (backendManager) return backendManager;
 
   const storage = getStorageInfo();
+  const buildInfo = getInstalledBuildInfo();
   backendManager = new BackendManager({
     isPackaged: app.isPackaged,
     resourcesPath: process.resourcesPath,
@@ -273,6 +303,7 @@ function ensureBackendManager() {
     desktopAuthToken: process.env.JARVIS_DESKTOP_BOOTSTRAP_TOKEN || undefined,
     devMode: isDevMode(),
     expectedVersion: app.getVersion(),
+    expectedBuildId: buildInfo.buildId || undefined,
     preferredPort: Number(process.env.JARVIS_DESKTOP_PORT || 3000),
     startupTimeoutMs: 30000,
   });
@@ -422,12 +453,16 @@ if (!gotLock) {
       }
     });
 
+    const installedBuild = getInstalledBuildInfo();
     updaterService = new UpdaterService({
       appVersion: app.getVersion(),
+      currentBuildId: installedBuild.buildId,
+      currentBuiltAt: installedBuild.builtAt,
       installMode: getInstallMode(),
       isDevMode: isDevMode(),
       userDataDir: app.getPath('userData'),
       platform: process.platform,
+      arch: process.arch || 'x64',
     });
     updaterService.on('state-changed', (nextState) => {
       if (mainWindow && !mainWindow.isDestroyed()) {
@@ -438,6 +473,7 @@ if (!gotLock) {
     registerIpcHandlers(ipcMain, {
       appName: 'Jarvis',
       appVersion: app.getVersion(),
+      appBuildId: installedBuild.buildId,
       electronDir: ELECTRON_DIR,
       getLocalOrigin: () => backendManager?.activeUrl || null,
       getMainWindow: () => mainWindow,

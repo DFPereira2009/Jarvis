@@ -516,7 +516,33 @@ test('release: prepare-release-notes validates version parity, extracts CHANGELO
   );
 
   const section = mod.parseChangelogSection(changelog, rootPkg.version);
-  assert.match(section.body, /Jarvis-Setup-1\.0\.0-x64\.exe/);
+  assert.ok(section.body.length > 40);
+  assert.match(section.body, /###\s+(Added|Changed|Fixed)/);
+
+  // Monotonic published-tag enforcement
+  assert.equal(
+    mod.assertMonotonicAgainstPublishedReleases({
+      targetVersion: '1.1.0',
+      publishedTags: ['v1.0.0'],
+    }),
+    '1.1.0'
+  );
+  assert.throws(
+    () =>
+      mod.assertMonotonicAgainstPublishedReleases({
+        targetVersion: '1.0.0',
+        publishedTags: ['v1.0.0'],
+      }),
+    /already exists/i
+  );
+  assert.throws(
+    () =>
+      mod.assertMonotonicAgainstPublishedReleases({
+        targetVersion: '1.0.9',
+        publishedTags: ['v1.1.0'],
+      }),
+    /lower than already-published/i
+  );
 
   const tmpReleaseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-release-sums-'));
   try {
@@ -544,17 +570,71 @@ test('release: prepare-release-notes validates version parity, extracts CHANGELO
       changelogBody: section.body,
       checksumsRaw: verified.raw,
       signedStatus: 'unsigned',
+      buildId: `${rootPkg.version}-abc1234`,
+      builtAt: '2026-12-22T09:00:00Z',
     });
     assert.match(notes, new RegExp(setupName));
     assert.match(notes, new RegExp(portableName));
     assert.match(notes, new RegExp(setupHash));
     assert.match(notes, /Code Signing & Trust/);
+    assert.match(notes, /jarvis-release-meta:/);
+    assert.match(notes, new RegExp(`${rootPkg.version}-abc1234`));
 
     // Tampered binary fails checksum verification
     fs.writeFileSync(path.join(tmpReleaseDir, setupName), Buffer.from('tampered'));
     assert.throws(() => mod.verifySha256Sums(tmpReleaseDir), /SHA-256 mismatch/);
   } finally {
     fs.rmSync(tmpReleaseDir, { recursive: true, force: true });
+  }
+});
+
+test('release: bump-version enforces monotonic SemVer, updates manifests & CHANGELOG, and rejects duplicate tags', async () => {
+  const bumpMod = await import(pathToFileURL(path.join(ROOT_DIR, 'scripts', 'bump-version.mjs')).href);
+
+  assert.equal(bumpMod.computeNextVersion('1.0.0', 'patch'), '1.0.1');
+  assert.equal(bumpMod.computeNextVersion('1.0.0', 'minor'), '1.1.0');
+  assert.equal(bumpMod.computeNextVersion('1.1.0', 'major'), '2.0.0');
+  assert.equal(bumpMod.computeNextVersion('1.1.0', 'minor', { prerelease: 'rc.1' }), '1.2.0-rc.1');
+  assert.throws(() => bumpMod.computeNextVersion('1.1.0', '1.0.0'), /strictly greater/i);
+  assert.throws(() => bumpMod.computeNextVersion('1.1.0', '1.1.0'), /strictly greater/i);
+
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-bump-test-'));
+  try {
+    fs.mkdirSync(path.join(tmpRepo, 'electron'), { recursive: true });
+    fs.mkdirSync(path.join(tmpRepo, 'src', 'shared'), { recursive: true });
+    fs.writeFileSync(path.join(tmpRepo, 'package.json'), JSON.stringify({ name: 'jarvis', version: '1.1.0' }, null, 2));
+    fs.writeFileSync(path.join(tmpRepo, 'electron', 'package.json'), JSON.stringify({ name: 'jarvis-desktop', version: '1.1.0' }, null, 2));
+    fs.writeFileSync(
+      path.join(tmpRepo, 'CHANGELOG.md'),
+      '# Changelog\n\n## [Unreleased]\n\n### Added\n- New desktop diagnostics.\n\n## [1.1.0] - 2026-12-22\n\n- Prior release.\n'
+    );
+
+    assert.throws(
+      () => bumpMod.runBumpVersion(['patch'], { rootDir: tmpRepo, gitTags: ['1.1.1'] }),
+      /strictly greater than existing git tag/i
+    );
+
+    const res = bumpMod.runBumpVersion(['minor'], {
+      rootDir: tmpRepo,
+      gitTags: ['1.0.0', '1.1.0'],
+      releaseDate: '2026-12-23',
+    });
+    assert.equal(res.previousVersion, '1.1.0');
+    assert.equal(res.nextVersion, '1.2.0');
+    assert.equal(res.tag, 'v1.2.0');
+
+    const nextRoot = JSON.parse(fs.readFileSync(path.join(tmpRepo, 'package.json'), 'utf8'));
+    const nextElectron = JSON.parse(fs.readFileSync(path.join(tmpRepo, 'electron', 'package.json'), 'utf8'));
+    const nextBuildInfo = JSON.parse(fs.readFileSync(path.join(tmpRepo, 'electron', 'build-info.json'), 'utf8'));
+    const nextChangelog = fs.readFileSync(path.join(tmpRepo, 'CHANGELOG.md'), 'utf8');
+
+    assert.equal(nextRoot.version, '1.2.0');
+    assert.equal(nextElectron.version, '1.2.0');
+    assert.equal(nextBuildInfo.version, '1.2.0');
+    assert.match(nextChangelog, /## \[1\.2\.0\] - 2026-12-23/);
+    assert.match(nextChangelog, /New desktop diagnostics/);
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
   }
 });
 
@@ -895,17 +975,24 @@ test('audio-mixer: returns honest unsupported state without fake devices when OS
 const {
   parseSemver,
   compareSemver,
+  compareBuildIds,
+  extractReleaseMetadata,
+  evaluateReleaseCompatibility,
   isTrustedGitHubHttpsUrl,
   selectBestRelease,
   UpdaterService,
 } = require('./updater.cjs');
 
-test('updater: semver parsing, comparison, draft/prerelease filtering, and GitHub HTTPS lock', () => {
+test('updater: semver parsing, comparison, build ID comparison, compatibility skipping, and GitHub HTTPS lock', () => {
   assert.equal(compareSemver('1.0.0', '1.0.0'), 0);
   assert.equal(compareSemver('1.1.0', '1.0.9'), 1);
   assert.equal(compareSemver('1.0.0-beta.1', '1.0.0'), -1);
   assert.equal(compareSemver('v2.0.0', '1.9.9'), 1);
   assert.equal(parseSemver('not-a-version'), null);
+
+  assert.equal(compareBuildIds('1.1.0-abc123', '1.1.0-abc123'), 'match');
+  assert.equal(compareBuildIds('1.1.0-abc123', '1.1.0-def456'), 'different');
+  assert.equal(compareBuildIds('1.1.0-abc123', null), 'unknown');
 
   assert.equal(isTrustedGitHubHttpsUrl('https://api.github.com/repos/DFPereira2009/Jarvis/releases'), true);
   assert.equal(isTrustedGitHubHttpsUrl('https://github.com/DFPereira2009/Jarvis/releases/tag/v1.1.0', { releasePageOnly: true }), true);
@@ -924,14 +1011,25 @@ test('updater: semver parsing, comparison, draft/prerelease filtering, and GitHu
       tag_name: 'v1.2.0-beta.1',
       draft: false,
       prerelease: true,
-      assets: [],
+      assets: [
+        {
+          name: 'Jarvis-Setup-1.2.0-beta.1-x64.exe',
+          size: 1000,
+          browser_download_url: 'https://github.com/DFPereira2009/Jarvis/releases/download/v1.2.0-beta.1/Jarvis-Setup-1.2.0-beta.1-x64.exe',
+        },
+        {
+          name: 'SHA256SUMS.txt',
+          size: 120,
+          browser_download_url: 'https://github.com/DFPereira2009/Jarvis/releases/download/v1.2.0-beta.1/SHA256SUMS.txt',
+        },
+      ],
     },
     {
       tag_name: 'v1.1.0',
       draft: false,
       prerelease: false,
       name: 'Jarvis v1.1.0',
-      body: 'Stability improvements.',
+      body: '<!-- jarvis-release-meta:{"version":"1.1.0","buildId":"1.1.0-rel001","platform":"win32","arch":"x64"} -->\nStability improvements.',
       html_url: 'https://github.com/DFPereira2009/Jarvis/releases/tag/v1.1.0',
       published_at: '2026-06-01T12:00:00Z',
       assets: [
@@ -949,23 +1047,73 @@ test('updater: semver parsing, comparison, draft/prerelease filtering, and GitHu
     },
   ];
 
-  const stable = selectBestRelease(releases, { currentVersion: '1.0.0', allowPrerelease: false });
+  // Newer release detection (1.0.0 -> 1.1.0)
+  const stable = selectBestRelease(releases, {
+    currentVersion: '1.0.0',
+    currentBuildId: '1.0.0-old001',
+    allowPrerelease: false,
+  });
   assert.equal(stable.ok, true);
   assert.equal(stable.isNewer, true);
+  assert.equal(stable.versionComparison, 'newer');
+  assert.equal(stable.buildComparison, 'different');
   assert.equal(stable.latest.version, '1.1.0');
+  assert.equal(stable.latest.buildId, '1.1.0-rel001');
 
   const withPre = selectBestRelease(releases, { currentVersion: '1.0.0', allowPrerelease: true });
   assert.equal(withPre.latest.version, '1.2.0-beta.1');
 
-  const equal = selectBestRelease(releases, { currentVersion: '1.1.0', allowPrerelease: false });
-  assert.equal(equal.isNewer, false);
+  // Equal SemVer with matching build ID -> up to date
+  const equalMatch = selectBestRelease(releases, {
+    currentVersion: '1.1.0',
+    currentBuildId: '1.1.0-rel001',
+    allowPrerelease: false,
+  });
+  assert.equal(equalMatch.isNewer, false);
+  assert.equal(equalMatch.versionComparison, 'equal');
+  assert.equal(equalMatch.buildComparison, 'match');
+
+  // Equal SemVer with differing build ID -> buildComparison: 'different', still NOT isNewer
+  const equalDiffBuild = selectBestRelease(releases, {
+    currentVersion: '1.1.0',
+    currentBuildId: '1.1.0-dev999',
+    allowPrerelease: false,
+  });
+  assert.equal(equalDiffBuild.isNewer, false);
+  assert.equal(equalDiffBuild.versionComparison, 'equal');
+  assert.equal(equalDiffBuild.buildComparison, 'different');
+
+  // Older remote release rejection
+  const olderRemote = selectBestRelease(releases, {
+    currentVersion: '1.2.0',
+    currentBuildId: '1.2.0-local1',
+    allowPrerelease: false,
+  });
+  assert.equal(olderRemote.isNewer, false);
+  assert.equal(olderRemote.versionComparison, 'older-remote');
+  assert.equal(olderRemote.latest.version, '1.1.0');
+
+  // Skips incompatible higher tag (arm64/linux) if a compatible newer x64 release exists
+  const mixedCompat = selectBestRelease([
+    {
+      tag_name: 'v1.3.0',
+      draft: false,
+      prerelease: false,
+      body: '<!-- jarvis-release-meta:{"platform":"linux","arch":"arm64"} -->',
+      assets: [],
+    },
+    releases[2],
+  ], { currentVersion: '1.0.0', allowPrerelease: false, platform: 'win32', arch: 'x64' });
+  assert.equal(mixedCompat.latest.version, '1.1.0');
+  assert.equal(mixedCompat.skippedIncompatibleTag, 'v1.3.0');
 });
 
 test('updater: dev-mode and portable-mode guards behave honestly without in-place installs', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-updater-modes-'));
   try {
     const devUpdater = new UpdaterService({
-      appVersion: '1.0.0',
+      appVersion: '1.1.0',
+      currentBuildId: '1.1.0-dev001',
       installMode: 'development',
       isDevMode: true,
       platform: 'win32',
@@ -974,12 +1122,13 @@ test('updater: dev-mode and portable-mode guards behave honestly without in-plac
     });
     assert.equal(devUpdater.getState().status, 'dev-disabled');
     assert.equal(devUpdater.getState().canAutoInstall, false);
+    assert.equal(devUpdater.getState().currentBuildId, '1.1.0-dev001');
     const devCheck = await devUpdater.checkForUpdates();
     assert.equal(devCheck.ok, false);
     devUpdater.dispose();
 
     const portableUpdater = new UpdaterService({
-      appVersion: '1.0.0',
+      appVersion: '1.1.0',
       installMode: 'portable',
       isDevMode: false,
       platform: 'win32',
@@ -1013,11 +1162,12 @@ test('updater: dev-mode and portable-mode guards behave honestly without in-plac
   }
 });
 
-test('updater: handles API errors, timeout, invalid JSON, and missing Windows installer asset', async () => {
+test('updater: handles empty/missing metadata, equal vs different build IDs, older release rejection, API errors, and incompatible releases', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-updater-errs-'));
   try {
+    // 1. GitHub API 429 error -> status: 'error'
     const apiErr = new UpdaterService({
-      appVersion: '1.0.0',
+      appVersion: '1.1.0',
       installMode: 'installed',
       platform: 'win32',
       userDataDir: tmpDir,
@@ -1030,8 +1180,9 @@ test('updater: handles API errors, timeout, invalid JSON, and missing Windows in
     assert.match(r1.error, /rate limit/i);
     apiErr.dispose();
 
+    // 2. Malformed JSON -> status: 'error'
     const badJson = new UpdaterService({
-      appVersion: '1.0.0',
+      appVersion: '1.1.0',
       installMode: 'installed',
       platform: 'win32',
       userDataDir: tmpDir,
@@ -1040,11 +1191,13 @@ test('updater: handles API errors, timeout, invalid JSON, and missing Windows in
     });
     const r2 = await badJson.checkForUpdates();
     assert.equal(r2.ok, false);
+    assert.equal(r2.state.status, 'error');
     assert.match(r2.error, /invalid JSON/i);
     badJson.dispose();
 
+    // 3. Timeout -> status: 'error'
     const timedOut = new UpdaterService({
-      appVersion: '1.0.0',
+      appVersion: '1.1.0',
       installMode: 'installed',
       platform: 'win32',
       userDataDir: tmpDir,
@@ -1056,11 +1209,59 @@ test('updater: handles API errors, timeout, invalid JSON, and missing Windows in
     });
     const r3 = await timedOut.checkForUpdates();
     assert.equal(r3.ok, false);
+    assert.equal(r3.state.status, 'error');
     assert.match(r3.error, /timed out/i);
     timedOut.dispose();
 
+    // 4. Empty releases array -> must NOT falsely claim 'up-to-date'
+    const noReleases = new UpdaterService({
+      appVersion: '1.1.0',
+      currentBuildId: '1.1.0-local1',
+      installMode: 'installed',
+      platform: 'win32',
+      userDataDir: tmpDir,
+      lazyLoadElectronUpdater: false,
+      fetchImpl: async () => new Response(JSON.stringify([]), { status: 200 }),
+    });
+    const rEmpty = await noReleases.checkForUpdates();
+    assert.equal(rEmpty.ok, false);
+    assert.equal(rEmpty.state.status, 'error');
+    assert.equal(rEmpty.state.versionComparison, 'none');
+    assert.match(rEmpty.error, /No published releases/i);
+    noReleases.dispose();
+
+    // 5. Missing verification metadata (neither SHA256SUMS.txt nor latest.yml) on newer release
+    const missingMeta = new UpdaterService({
+      appVersion: '1.1.0',
+      installMode: 'installed',
+      platform: 'win32',
+      userDataDir: tmpDir,
+      lazyLoadElectronUpdater: false,
+      fetchImpl: async () => new Response(JSON.stringify([
+        {
+          tag_name: 'v1.2.0',
+          draft: false,
+          prerelease: false,
+          assets: [
+            {
+              name: 'Jarvis-Setup-1.2.0-x64.exe',
+              size: 1000,
+              browser_download_url: 'https://github.com/DFPereira2009/Jarvis/releases/download/v1.2.0/Jarvis-Setup-1.2.0-x64.exe',
+            },
+          ],
+        },
+      ]), { status: 200 }),
+    });
+    const rMeta = await missingMeta.checkForUpdates();
+    assert.equal(rMeta.ok, false);
+    assert.equal(rMeta.state.status, 'error');
+    assert.equal(rMeta.state.latestRelease.missingMetadata, true);
+    assert.match(rMeta.error, /verification metadata/i);
+    missingMeta.dispose();
+
+    // 6. Incompatible release (missing Windows x64 installer asset) -> status: 'incompatible'
     const noWinAsset = new UpdaterService({
-      appVersion: '1.0.0',
+      appVersion: '1.1.0',
       installMode: 'installed',
       platform: 'win32',
       userDataDir: tmpDir,
@@ -1082,8 +1283,108 @@ test('updater: handles API errors, timeout, invalid JSON, and missing Windows in
     });
     const r4 = await noWinAsset.checkForUpdates();
     assert.equal(r4.ok, false);
+    assert.equal(r4.state.status, 'incompatible');
     assert.match(r4.error, /Windows x64 installer asset/i);
     noWinAsset.dispose();
+
+    // 7. Incompatible release via minSupportedVersion -> status: 'incompatible'
+    const minSupportedErr = new UpdaterService({
+      appVersion: '1.0.0',
+      installMode: 'installed',
+      platform: 'win32',
+      userDataDir: tmpDir,
+      lazyLoadElectronUpdater: false,
+      fetchImpl: async () => new Response(JSON.stringify([
+        {
+          tag_name: 'v2.0.0',
+          draft: false,
+          prerelease: false,
+          body: '<!-- jarvis-release-meta:{"minSupportedVersion":"1.1.0","platform":"win32","arch":"x64"} -->',
+          assets: [
+            {
+              name: 'Jarvis-Setup-2.0.0-x64.exe',
+              size: 1000,
+              browser_download_url: 'https://github.com/DFPereira2009/Jarvis/releases/download/v2.0.0/Jarvis-Setup-2.0.0-x64.exe',
+            },
+            {
+              name: 'SHA256SUMS.txt',
+              size: 100,
+              browser_download_url: 'https://github.com/DFPereira2009/Jarvis/releases/download/v2.0.0/SHA256SUMS.txt',
+            },
+          ],
+        },
+      ]), { status: 200 }),
+    });
+    const rMin = await minSupportedErr.checkForUpdates();
+    assert.equal(rMin.ok, false);
+    assert.equal(rMin.state.status, 'incompatible');
+    assert.match(rMin.error, /requires at least v1\.1\.0/i);
+    minSupportedErr.dispose();
+
+    // 8. Equal SemVer + differing buildId fetches buildId from release-env.json and sets buildComparison: 'different'
+    const releaseEnvUrl = 'https://github.com/DFPereira2009/Jarvis/releases/download/v1.1.0/release-env.json';
+    const diffBuildUpdater = new UpdaterService({
+      appVersion: '1.1.0',
+      currentBuildId: '1.1.0-localbuild',
+      installMode: 'installed',
+      platform: 'win32',
+      userDataDir: tmpDir,
+      lazyLoadElectronUpdater: false,
+      fetchImpl: async (url) => {
+        if (url === releaseEnvUrl) {
+          return new Response(JSON.stringify({ version: '1.1.0', buildId: '1.1.0-ci9999', platform: 'win32', arch: 'x64' }), { status: 200 });
+        }
+        return new Response(JSON.stringify([
+          {
+            tag_name: 'v1.1.0',
+            draft: false,
+            prerelease: false,
+            assets: [
+              { name: 'Jarvis-Setup-1.1.0-x64.exe', size: 100, browser_download_url: 'https://github.com/DFPereira2009/Jarvis/releases/download/v1.1.0/Jarvis-Setup-1.1.0-x64.exe' },
+              { name: 'SHA256SUMS.txt', size: 100, browser_download_url: 'https://github.com/DFPereira2009/Jarvis/releases/download/v1.1.0/SHA256SUMS.txt' },
+              { name: 'release-env.json', size: 100, browser_download_url: releaseEnvUrl },
+            ],
+          },
+        ]), { status: 200 });
+      },
+    });
+    const rDiffBuild = await diffBuildUpdater.checkForUpdates();
+    assert.equal(rDiffBuild.ok, true);
+    assert.equal(rDiffBuild.state.status, 'up-to-date');
+    assert.equal(rDiffBuild.state.versionComparison, 'equal');
+    assert.equal(rDiffBuild.state.buildComparison, 'different');
+    assert.equal(rDiffBuild.state.latestRelease.buildId, '1.1.0-ci9999');
+    assert.match(rDiffBuild.state.recoveryHint, /build IDs differ/i);
+    diffBuildUpdater.dispose();
+
+    // 9. Older remote release blocked from download
+    const olderUpdater = new UpdaterService({
+      appVersion: '1.2.0',
+      currentBuildId: '1.2.0-local1',
+      installMode: 'installed',
+      platform: 'win32',
+      userDataDir: tmpDir,
+      lazyLoadElectronUpdater: false,
+      fetchImpl: async () => new Response(JSON.stringify([
+        {
+          tag_name: 'v1.1.0',
+          draft: false,
+          prerelease: false,
+          assets: [
+            { name: 'Jarvis-Setup-1.1.0-x64.exe', size: 100, browser_download_url: 'https://github.com/DFPereira2009/Jarvis/releases/download/v1.1.0/Jarvis-Setup-1.1.0-x64.exe' },
+            { name: 'SHA256SUMS.txt', size: 100, browser_download_url: 'https://github.com/DFPereira2009/Jarvis/releases/download/v1.1.0/SHA256SUMS.txt' },
+          ],
+        },
+      ]), { status: 200 }),
+    });
+    const rOlder = await olderUpdater.checkForUpdates();
+    assert.equal(rOlder.ok, true);
+    assert.equal(rOlder.state.status, 'up-to-date');
+    assert.equal(rOlder.state.versionComparison, 'older-remote');
+    const dlOlder = await olderUpdater.downloadUpdate();
+    assert.equal(dlOlder.ok, false);
+    assert.match(dlOlder.error, /No downloadable update/i);
+    olderUpdater.dispose();
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -1187,7 +1488,28 @@ test('updater: downloads with progress, verifies SHA-256, rejects mismatch, canc
     // 5. User data completely untouched
     assert.deepEqual(JSON.parse(fs.readFileSync(userConfigFile, 'utf-8')), { theme: 'dark', keep: true });
 
-    // 6. Cancel download test with fake slow stream
+    // 6. HTTP download failure (500 server error) returns error and leaves user data untouched
+    const httpFailUpdater = new UpdaterService({
+      appVersion: '1.0.0',
+      installMode: 'installed',
+      platform: 'win32',
+      userDataDir: tmpDir,
+      lazyLoadElectronUpdater: false,
+      fetchImpl: async (url) => {
+        if (url.includes('/releases?')) return fakeFetch(url);
+        if (url === checksumUrl) return fakeFetch(url);
+        return new Response('server error', { status: 500 });
+      },
+    });
+    await httpFailUpdater.checkForUpdates();
+    const httpFailRes = await httpFailUpdater.downloadUpdate();
+    assert.equal(httpFailRes.ok, false);
+    assert.equal(httpFailRes.state.status, 'error');
+    assert.match(httpFailRes.error, /HTTP 500/i);
+    assert.deepEqual(JSON.parse(fs.readFileSync(userConfigFile, 'utf-8')), { theme: 'dark', keep: true });
+    httpFailUpdater.dispose();
+
+    // 7. Cancel download test with fake slow stream
     const slowUpdater = new UpdaterService({
       appVersion: '1.0.0',
       installMode: 'installed',
@@ -1224,11 +1546,11 @@ test('updater: downloads with progress, verifies SHA-256, rejects mismatch, canc
     assert.equal(cancelled.state.status, 'cancelled');
     await dlPromise;
 
-    // 7. Install lifecycle with mocked electron-updater quitAndInstall
+    // 8. Install lifecycle with mocked electron-updater quitAndInstall & feed mismatch guard
     let quitAndInstallCalled = false;
     const fakeAutoUpdater = new EventEmitter();
     fakeAutoUpdater.setFeedURL = () => {};
-    fakeAutoUpdater.checkForUpdates = async () => ({});
+    fakeAutoUpdater.checkForUpdates = async () => ({ updateInfo: { version: '1.4.0' } });
     fakeAutoUpdater.createCancellationToken = () => ({ cancel: () => {} });
     fakeAutoUpdater.downloadUpdate = async () => {
       fakeAutoUpdater.emit('download-progress', { percent: 100, transferred: 100, total: 100, bytesPerSecond: 100 });
@@ -1263,17 +1585,48 @@ test('updater: downloads with progress, verifies SHA-256, rejects mismatch, canc
     assert.equal(nInstall.ok, true);
     assert.equal(quitAndInstallCalled, true);
 
+    // Reject if electron-updater feed advertises mismatched or downgraded version
+    const fakeMismatchAutoUpdater = new EventEmitter();
+    fakeMismatchAutoUpdater.setFeedURL = () => {};
+    fakeMismatchAutoUpdater.checkForUpdates = async () => ({ updateInfo: { version: '1.0.0' } });
+    fakeMismatchAutoUpdater.createCancellationToken = () => ({ cancel: () => {} });
+    fakeMismatchAutoUpdater.downloadUpdate = async () => {};
+    const nativeUpdaterMismatch = new UpdaterService({
+      appVersion: '1.0.0',
+      installMode: 'installed',
+      platform: 'win32',
+      userDataDir: tmpDir,
+      electronUpdater: fakeMismatchAutoUpdater,
+      fetchImpl: async () => new Response(JSON.stringify([
+        {
+          tag_name: 'v1.4.0',
+          draft: false,
+          prerelease: false,
+          assets: [
+            { name: 'Jarvis-Setup-1.4.0-x64.exe', size: 100, browser_download_url: installerUrl },
+            { name: 'latest.yml', size: 50, browser_download_url: 'https://github.com/DFPereira2009/Jarvis/releases/download/v1.4.0/latest.yml' },
+          ],
+        },
+      ]), { status: 200 }),
+    });
+    await nativeUpdaterMismatch.checkForUpdates();
+    const mismatchedFeed = await nativeUpdaterMismatch.downloadUpdate();
+    assert.equal(mismatchedFeed.ok, false);
+    assert.match(mismatchedFeed.error, /returned non-newer version/i);
+
     updater.dispose();
     slowUpdater.dispose();
     nativeUpdater.dispose();
+    nativeUpdaterMismatch.dispose();
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test('packaging: electron-builder.yml includes updater.cjs and GitHub publish config', () => {
+test('packaging: electron-builder.yml includes updater.cjs, build-info.json, and GitHub publish config', () => {
   const yml = fs.readFileSync(path.join(ELECTRON_DIR, 'electron-builder.yml'), 'utf-8');
   assert.equal(yml.includes('- updater.cjs'), true);
+  assert.equal(yml.includes('- build-info.json'), true);
   assert.equal(yml.includes('provider: github'), true);
   assert.equal(yml.includes('owner: DFPereira2009'), true);
   assert.equal(yml.includes('repo: Jarvis'), true);
@@ -1281,8 +1634,12 @@ test('packaging: electron-builder.yml includes updater.cjs and GitHub publish co
   assert.equal(workflow.includes('latest.yml'), true);
   assert.equal(workflow.includes('*.blockmap'), true);
   assert.equal(workflow.includes('--require-updater-metadata'), true);
+  assert.equal(workflow.includes('--published-tags'), true);
 
+  const rootPkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf-8'));
   const electronPkg = JSON.parse(fs.readFileSync(path.join(ELECTRON_DIR, 'package.json'), 'utf-8'));
+  assert.equal(rootPkg.version, electronPkg.version, 'root package.json and electron/package.json versions must stay synchronized');
+
   const electronLock = JSON.parse(fs.readFileSync(path.join(ELECTRON_DIR, 'package-lock.json'), 'utf-8'));
   assert.ok(electronPkg.dependencies && electronPkg.dependencies['electron-updater']);
   assert.equal(
@@ -1303,21 +1660,23 @@ test('release: downgrade guard and required updater artifact verification', asyn
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-rel-check-'));
   try {
-    assert.throws(() => mod.verifyRequiredUpdaterArtifacts(tmpDir, '1.0.0'), /Missing required Windows release artifact/i);
-    fs.writeFileSync(path.join(tmpDir, 'Jarvis-Setup-1.0.0-x64.exe'), 'exe');
-    fs.writeFileSync(path.join(tmpDir, 'Jarvis-Portable-1.0.0-x64.exe'), 'exe');
-    fs.writeFileSync(path.join(tmpDir, 'latest.yml'), 'version: 1.0.0\n');
+    assert.throws(() => mod.verifyRequiredUpdaterArtifacts(tmpDir, '1.1.0'), /Missing required Windows release artifact/i);
+    fs.writeFileSync(path.join(tmpDir, 'Jarvis-Setup-1.1.0-x64.exe'), 'exe');
+    fs.writeFileSync(path.join(tmpDir, 'Jarvis-Portable-1.1.0-x64.exe'), 'exe');
+    fs.writeFileSync(path.join(tmpDir, 'latest.yml'), 'version: 1.0.0\npath: Jarvis-Setup-1.0.0-x64.exe\n');
     fs.writeFileSync(path.join(tmpDir, 'SHA256SUMS.txt'), 'abc\n');
-    assert.throws(() => mod.verifyRequiredUpdaterArtifacts(tmpDir, '1.0.0'), /blockmap/i);
-    fs.writeFileSync(path.join(tmpDir, 'Jarvis-Setup-1.0.0-x64.exe.blockmap'), 'map');
-    const ok = mod.verifyRequiredUpdaterArtifacts(tmpDir, '1.0.0');
+    assert.throws(() => mod.verifyRequiredUpdaterArtifacts(tmpDir, '1.1.0'), /does not match release version/i);
+    fs.writeFileSync(path.join(tmpDir, 'latest.yml'), 'version: 1.1.0\npath: Jarvis-Setup-1.1.0-x64.exe\n');
+    assert.throws(() => mod.verifyRequiredUpdaterArtifacts(tmpDir, '1.1.0'), /blockmap/i);
+    fs.writeFileSync(path.join(tmpDir, 'Jarvis-Setup-1.1.0-x64.exe.blockmap'), 'map');
+    const ok = mod.verifyRequiredUpdaterArtifacts(tmpDir, '1.1.0');
     assert.equal(ok.blockmaps.length, 1);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test('build-parity: generate-build-info emits unique metadata and BackendManager detects version drift', async () => {
+test('build-parity: generate-build-info emits unique metadata and BackendManager detects version and buildId drift', async () => {
   const buildMod = await import(pathToFileURL(path.join(ROOT_DIR, 'scripts', 'generate-build-info.mjs')).href);
   const rootPkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf-8'));
 
@@ -1331,6 +1690,7 @@ test('build-parity: generate-build-info emits unique metadata and BackendManager
 
   const manager = new BackendManager({
     expectedVersion: '9.9.9',
+    expectedBuildId: '9.9.9-expected',
     devMode: false,
   });
   const warn = manager.evaluateHealthParity({
@@ -1345,5 +1705,54 @@ test('build-parity: generate-build-info emits unique metadata and BackendManager
   assert.equal(manager.lastHealth.buildId, infoA.buildId);
   assert.ok(manager.getLogsTail(5).some((line) => line.includes('[BUILD]') && line.includes(infoA.buildId)));
   assert.ok(manager.getLogsTail(5).some((line) => line.includes('[BUILD_WARN]')));
+
+  const sameVerDiffBuild = new BackendManager({
+    expectedVersion: infoA.version,
+    expectedBuildId: '0.0.0-different',
+    devMode: false,
+  });
+  const buildWarn = sameVerDiffBuild.evaluateHealthParity({
+    ok: true,
+    status: 'ready',
+    version: infoA.version,
+    buildId: infoA.buildId,
+    builtAt: infoA.builtAt,
+    runtimeMode: 'production',
+  });
+  assert.match(buildWarn, /buildId.*differs from running backend/i);
 });
+
+test('ipc: jarvis:get-app-info and updater fallback expose version and buildId cleanly', async () => {
+  const handlers = createIpcHandlers({
+    appName: 'Jarvis',
+    appVersion: '1.1.0',
+    appBuildId: '1.1.0-abc1234',
+    electronDir: ELECTRON_DIR,
+    getLocalOrigin: () => 'http://127.0.0.1:4100',
+    getMainWindow: () => null,
+    getStartupSnapshot: () => ({ status: 'ready' }),
+    getDataDir: () => os.tmpdir(),
+    getInstallMode: () => 'installed',
+    isDevMode: () => false,
+    retryStartup: async () => ({ ok: true }),
+    restartBackend: async () => ({ ok: true }),
+    openPath: async () => '',
+    showNotification: () => true,
+    quitApp: async () => {},
+    getUpdater: () => null,
+  });
+
+  const trustedEvent = { senderFrame: { url: 'http://127.0.0.1:4100/' } };
+  const appInfo = await handlers['jarvis:get-app-info'](trustedEvent);
+  assert.equal(appInfo.version, '1.1.0');
+  assert.equal(appInfo.buildId, '1.1.0-abc1234');
+  assert.equal(appInfo.installMode, 'installed');
+
+  const fallbackUpdateState = await handlers['jarvis:updater-get-state'](trustedEvent);
+  assert.equal(fallbackUpdateState.currentVersion, '1.1.0');
+  assert.equal(fallbackUpdateState.currentBuildId, '1.1.0-abc1234');
+  assert.equal(fallbackUpdateState.versionComparison, 'none');
+  assert.equal(fallbackUpdateState.buildComparison, 'unknown');
+});
+
 

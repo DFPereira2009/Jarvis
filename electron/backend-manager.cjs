@@ -211,6 +211,14 @@ class BackendManager extends EventEmitter {
       const warning = `Packaged app version (v${this.options.expectedVersion}) differs from running backend (v${health.version}, build ${bId}).`;
       this.buildMismatchWarning = warning;
       this.appendLog('BUILD_WARN', warning);
+    } else if (
+      this.options.expectedBuildId &&
+      health.buildId &&
+      String(health.buildId) !== String(this.options.expectedBuildId)
+    ) {
+      const warning = `Packaged app buildId (${this.options.expectedBuildId}) differs from running backend (${health.buildId}). Rebuild or reinstall Jarvis.`;
+      this.buildMismatchWarning = warning;
+      this.appendLog('BUILD_WARN', warning);
     }
     return this.buildMismatchWarning;
   }

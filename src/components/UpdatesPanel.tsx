@@ -45,6 +45,39 @@ function modeBadge(mode: AppUpdateState['installMode']): { label: string; classN
   }
 }
 
+function statusPresentation(status: AppUpdateState['status'] | undefined): {
+  label: string;
+  className: string;
+} {
+  switch (status) {
+    case 'up-to-date':
+      return { label: 'Up to date', className: 'text-emerald-300' };
+    case 'available':
+      return { label: 'Update available', className: 'text-cyan-300' };
+    case 'portable-update-available':
+      return { label: 'Portable update available', className: 'text-amber-300' };
+    case 'incompatible':
+      return { label: 'Incompatible release', className: 'text-amber-300' };
+    case 'error':
+      return { label: 'Check / metadata error', className: 'text-rose-300' };
+    case 'checking':
+      return { label: 'Checking GitHub…', className: 'text-sky-300' };
+    case 'downloading':
+      return { label: 'Downloading update…', className: 'text-sky-300' };
+    case 'downloaded':
+      return { label: 'Ready to install', className: 'text-emerald-300' };
+    case 'installing':
+      return { label: 'Installing…', className: 'text-emerald-300' };
+    case 'cancelled':
+      return { label: 'Cancelled', className: 'text-slate-300' };
+    case 'dev-disabled':
+      return { label: 'Dev mode (disabled)', className: 'text-slate-400' };
+    case 'idle':
+    default:
+      return { label: 'Not checked yet', className: 'text-slate-300' };
+  }
+}
+
 export function UpdatesPanel({ updateState, onStateChange, backendHealth }: UpdatesPanelProps) {
   const bridge = typeof window !== 'undefined' ? window.jarvisDesktop : undefined;
   const [busy, setBusy] = useState(false);
@@ -159,6 +192,8 @@ export function UpdatesPanel({ updateState, onStateChange, backendHealth }: Upda
 
   const st = updateState;
   const badge = modeBadge(st?.installMode ?? 'development');
+  const statusInfo = statusPresentation(st?.status);
+  const installedBuildId = st?.currentBuildId ?? embeddedBuild.buildId;
   const isChecking = st?.status === 'checking' || busy;
   const isDownloading = st?.status === 'downloading';
 
@@ -206,18 +241,48 @@ export function UpdatesPanel({ updateState, onStateChange, backendHealth }: Upda
           </span>
         </div>
 
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 text-xs">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
           <div className="rounded-lg border border-slate-800 bg-[#06090F] p-3">
             <div className="text-slate-400">Installed Version</div>
             <div className="mt-1 font-mono text-sm font-semibold text-slate-100">
-              v{st?.currentVersion ?? '—'}
+              v{st?.currentVersion ?? embeddedBuild.version}
+            </div>
+            <div className="mt-0.5 truncate font-mono text-[10px] text-slate-400" title={installedBuildId}>
+              Build {installedBuildId}
+            </div>
+          </div>
+          <div className="rounded-lg border border-slate-800 bg-[#06090F] p-3">
+            <div className="text-slate-400">Latest GitHub Release</div>
+            <div className="mt-1 font-mono text-sm font-semibold text-slate-100">
+              {st?.latestRelease ? `v${st.latestRelease.version}` : '—'}
+            </div>
+            <div
+              className="mt-0.5 truncate font-mono text-[10px] text-slate-400"
+              title={st?.latestRelease?.buildId ?? undefined}
+            >
+              {st?.latestRelease
+                ? st.latestRelease.buildId
+                  ? `Build ${st.latestRelease.buildId}`
+                  : 'Build ID not published'
+                : 'Check for releases'}
             </div>
           </div>
           <div className="rounded-lg border border-slate-800 bg-[#06090F] p-3">
             <div className="text-slate-400">Status</div>
-            <div className="mt-1 font-mono text-xs font-semibold text-sky-300 capitalize">
-              {(st?.status ?? 'idle').replace(/-/g, ' ')}
+            <div className={`mt-1 font-mono text-xs font-semibold ${statusInfo.className}`}>
+              {statusInfo.label}
             </div>
+            {st?.versionComparison && st.versionComparison !== 'none' && (
+              <div className="mt-0.5 font-mono text-[10px] text-slate-400">
+                {st.versionComparison === 'newer'
+                  ? 'Newer release ready'
+                  : st.versionComparison === 'older-remote'
+                    ? 'Local newer than tag'
+                    : st.buildComparison === 'different'
+                      ? 'Same SemVer · build differs'
+                      : 'SemVer matched'}
+              </div>
+            )}
           </div>
           <div className="rounded-lg border border-slate-800 bg-[#06090F] p-3">
             <div className="text-slate-400">Last Checked</div>
@@ -364,12 +429,17 @@ export function UpdatesPanel({ updateState, onStateChange, backendHealth }: Upda
         {st?.latestRelease && (
           <div className="space-y-2 rounded-xl border border-slate-800 bg-[#06090F] p-4 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="font-semibold text-slate-100">{st.latestRelease.name}</span>
-                <span className="ml-2 font-mono text-slate-400">({st.latestRelease.tag})</span>
+                <span className="font-mono text-slate-400">({st.latestRelease.tag})</span>
                 {st.latestRelease.prerelease && (
-                  <span className="ml-2 rounded border border-amber-400/35 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+                  <span className="rounded border border-amber-400/35 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
                     Pre-release
+                  </span>
+                )}
+                {st.latestRelease.compatible === false && (
+                  <span className="rounded border border-rose-400/35 bg-rose-500/10 px-1.5 py-0.5 font-mono text-[10px] text-rose-300">
+                    Incompatible
                   </span>
                 )}
               </div>
@@ -386,10 +456,18 @@ export function UpdatesPanel({ updateState, onStateChange, backendHealth }: Upda
               {st.latestRelease.publishedAt
                 ? `Published ${new Date(st.latestRelease.publishedAt).toLocaleDateString('pt-PT')}`
                 : 'Release date unavailable'}
+              {st.latestRelease.buildId ? ` · Build ${st.latestRelease.buildId}` : ''}
               {st.latestRelease.installerAssetName &&
                 ` · ${st.latestRelease.installerAssetName} (${formatBytes(st.latestRelease.installerAssetSize)})`}
               {st.latestRelease.hasChecksumFile ? ' · SHA-256 verified' : ''}
+              {st.latestRelease.hasUpdaterMetadata ? ' · latest.yml present' : ''}
+              {st.latestRelease.missingMetadata ? ' · Metadata incomplete' : ''}
             </div>
+            {st.latestRelease.compatibilityReason && (
+              <div className="rounded border border-amber-500/30 bg-amber-950/20 px-2.5 py-1.5 text-[11px] text-amber-200">
+                {st.latestRelease.compatibilityReason}
+              </div>
+            )}
             {st.latestRelease.releaseNotes && (
               <pre className="max-h-56 overflow-y-auto whitespace-pre-wrap rounded-lg border border-slate-800/80 bg-slate-950/70 p-3 font-sans text-xs leading-relaxed text-slate-300">
                 {st.latestRelease.releaseNotes}

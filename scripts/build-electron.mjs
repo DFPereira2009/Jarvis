@@ -159,11 +159,25 @@ function assertCleanServerBundle() {
   }
 
   const buildMetaFile = path.join(ROOT_DIR, 'src', 'shared', 'build-info.generated.ts');
+  const electronBuildInfoFile = path.join(ELECTRON_DIR, 'build-info.json');
   if (fs.existsSync(buildMetaFile)) {
     const metaText = fs.readFileSync(buildMetaFile, 'utf-8');
     const idMatch = metaText.match(/buildId:\s*['"]([^'"]+)['"]/);
+    const verMatch = metaText.match(/version:\s*['"]([^'"]+)['"]/);
     if (idMatch) {
       const expectedBuildId = idMatch[1];
+      const expectedVer = verMatch?.[1] ?? null;
+      if (!fs.existsSync(electronBuildInfoFile)) {
+        throw new Error(
+          `Build parity error: missing electron/build-info.json. Run "npm run build" cleanly.`
+        );
+      }
+      const electronMeta = JSON.parse(fs.readFileSync(electronBuildInfoFile, 'utf-8'));
+      if (electronMeta.buildId !== expectedBuildId || (expectedVer && electronMeta.version !== expectedVer)) {
+        throw new Error(
+          `Build parity error: electron/build-info.json (${electronMeta.version} / ${electronMeta.buildId}) does not match generated build-info (${expectedVer} / ${expectedBuildId}).`
+        );
+      }
       if (!serverCode.includes(expectedBuildId)) {
         throw new Error(
           `Build parity error: dist-server/server.mjs does not contain expected buildId "${expectedBuildId}". Run "npm run build" cleanly.`

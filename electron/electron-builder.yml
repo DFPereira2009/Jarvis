@@ -21,6 +21,7 @@ files:
   - loading.js
   - error.html
   - error.js
+  - build-info.json
   - package.json
 
 publish:

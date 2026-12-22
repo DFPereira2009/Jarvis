@@ -58,7 +58,8 @@ function isTrustedSender(event, { getLocalOrigin, electronDir }) {
 function createIpcHandlers(deps) {
   const {
     appName = 'Jarvis',
-    appVersion = '1.0.0',
+    appVersion = '1.1.0',
+    appBuildId = null,
     electronDir,
     getLocalOrigin,
     getMainWindow,
@@ -90,6 +91,7 @@ function createIpcHandlers(deps) {
       return {
         name: appName,
         version: appVersion,
+        buildId: appBuildId,
         platform: process.platform,
         arch: process.arch,
         isDev: Boolean(isDevMode()),
@@ -257,10 +259,13 @@ function createIpcHandlers(deps) {
         return {
           status: 'dev-disabled',
           currentVersion: appVersion,
+          currentBuildId: appBuildId,
           installMode: isDevMode() ? 'development' : 'installed',
           canAutoInstall: false,
           repository: OFFICIAL_REPO_SLUG,
           latestRelease: null,
+          versionComparison: 'none',
+          buildComparison: 'unknown',
           progress: null,
           lastCheckedAt: null,
           downloadedFilePath: null,

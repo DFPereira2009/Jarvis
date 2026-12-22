@@ -95,6 +95,34 @@ export function assertVersionNotLowerThan(targetVersion, minVersion) {
   }
 }
 
+export function assertMonotonicAgainstPublishedReleases({
+  targetVersion,
+  publishedTags = [],
+  allowSameTag = false,
+}) {
+  const target = normalizeTagToVersion(targetVersion);
+  for (const rawTag of publishedTags) {
+    let existing;
+    try {
+      existing = normalizeTagToVersion(rawTag);
+    } catch {
+      continue;
+    }
+    const cmp = compareSemver(target, existing);
+    if (cmp < 0) {
+      throw new Error(
+        `Release version (${target}) is lower than already-published GitHub release (${existing}). Refusing out-of-order release.`
+      );
+    }
+    if (cmp === 0 && !allowSameTag) {
+      throw new Error(
+        `Release version (${target}) already exists as published GitHub release (${existing}). Bump semantic version before releasing.`
+      );
+    }
+  }
+  return target;
+}
+
 export function verifyRequiredUpdaterArtifacts(installerDir, version) {
   const expectedSetup = `Jarvis-Setup-${version}-x64.exe`;
   const expectedPortable = `Jarvis-Portable-${version}-x64.exe`;
@@ -104,6 +132,16 @@ export function verifyRequiredUpdaterArtifacts(installerDir, version) {
     if (!fs.existsSync(full)) {
       throw new Error(`Missing required Windows release artifact: ${name}`);
     }
+  }
+  const latestYmlRaw = fs.readFileSync(path.join(installerDir, 'latest.yml'), 'utf-8');
+  const ymlVersionMatch = latestYmlRaw.match(/^version:\s*['"]?([^'"\r\n]+)['"]?/m);
+  if (!ymlVersionMatch || normalizeTagToVersion(ymlVersionMatch[1]) !== normalizeTagToVersion(version)) {
+    throw new Error(
+      `latest.yml version (${ymlVersionMatch?.[1] ?? 'missing'}) does not match release version (${version}).`
+    );
+  }
+  if (!latestYmlRaw.includes(expectedSetup)) {
+    throw new Error(`latest.yml does not reference expected installer "${expectedSetup}".`);
   }
   const blockmaps = fs.readdirSync(installerDir).filter((f) => f.endsWith('.blockmap'));
   if (blockmaps.length === 0) {
@@ -190,15 +228,29 @@ export function buildReleaseNotes({
   changelogBody,
   checksumsRaw = null,
   signedStatus = 'unsigned',
+  buildId = null,
+  builtAt = null,
+  gitSha = null,
 }) {
   const isPrerelease = isPrereleaseVersion(version);
   const setupFilename = `Jarvis-Setup-${version}-x64.exe`;
   const portableFilename = `Jarvis-Portable-${version}-x64.exe`;
 
+  const metaPayload = {
+    version,
+    buildId: buildId || null,
+    builtAt: builtAt || null,
+    gitSha: gitSha || null,
+    platform: 'win32',
+    arch: 'x64',
+  };
+
   const sections = [
+    `<!-- jarvis-release-meta:${JSON.stringify(metaPayload)} -->`,
     `## Jarvis v${version} ${isPrerelease ? '(Pre-release)' : '— Windows Desktop Release'}`,
     '',
     `> **Release Channel:** ${isPrerelease ? '🧪 Pre-release (Preview Build)' : '🌟 Stable Release'}`,
+    ...(buildId ? [`> **Build ID:** \`${buildId}\`${builtAt ? ` · **Built:** \`${builtAt}\`` : ''}`] : []),
     '',
     '### Quick Windows Downloads (No Node.js, Git, or Python Required)',
     '',
@@ -242,6 +294,7 @@ function parseArgs(argv) {
     tag: null,
     version: null,
     minVersion: null,
+    publishedTags: null,
     out: path.join(ROOT_DIR, 'electron', 'dist-installer', 'release-notes.md'),
     envOut: path.join(ROOT_DIR, 'electron', 'dist-installer', 'release-env.json'),
     installerDir: path.join(ROOT_DIR, 'electron', 'dist-installer'),
@@ -258,6 +311,11 @@ function parseArgs(argv) {
       parsed.version = argv[++i];
     } else if (arg === '--min-version' && argv[i + 1]) {
       parsed.minVersion = argv[++i];
+    } else if (arg === '--published-tags' && argv[i + 1]) {
+      parsed.publishedTags = argv[++i]
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
     } else if (arg === '--out' && argv[i + 1]) {
       parsed.out = path.resolve(argv[++i]);
     } else if (arg === '--env-out' && argv[i + 1]) {
@@ -273,6 +331,36 @@ function parseArgs(argv) {
     }
   }
   return parsed;
+}
+
+function readEmbeddedBuildInfo() {
+  const electronInfoPath = path.join(ROOT_DIR, 'electron', 'build-info.json');
+  if (fs.existsSync(electronInfoPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(electronInfoPath, 'utf-8'));
+      if (parsed && typeof parsed === 'object') {
+        return {
+          version: typeof parsed.version === 'string' ? parsed.version : null,
+          buildId: typeof parsed.buildId === 'string' ? parsed.buildId : null,
+          builtAt: typeof parsed.builtAt === 'string' ? parsed.builtAt : null,
+          gitSha: typeof parsed.gitSha === 'string' ? parsed.gitSha : null,
+        };
+      }
+    } catch {
+      // Fallback to TS generated module regex
+    }
+  }
+  const genPath = path.join(ROOT_DIR, 'src', 'shared', 'build-info.generated.ts');
+  if (fs.existsSync(genPath)) {
+    const raw = fs.readFileSync(genPath, 'utf-8');
+    return {
+      version: raw.match(/version:\s*['"]([^'"]+)['"]/)?.[1] ?? null,
+      buildId: raw.match(/buildId:\s*['"]([^'"]+)['"]/)?.[1] ?? null,
+      builtAt: raw.match(/builtAt:\s*['"]([^'"]+)['"]/)?.[1] ?? null,
+      gitSha: raw.match(/gitSha:\s*['"]([^'"]+)['"]/)?.[1] ?? null,
+    };
+  }
+  return { version: null, buildId: null, builtAt: null, gitSha: null };
 }
 
 export function runPrepareReleaseNotes(argv = process.argv.slice(2)) {
@@ -292,6 +380,18 @@ export function runPrepareReleaseNotes(argv = process.argv.slice(2)) {
   if (opts.minVersion) {
     assertVersionNotLowerThan(version, opts.minVersion);
   }
+  if (opts.publishedTags && opts.publishedTags.length > 0) {
+    assertMonotonicAgainstPublishedReleases({
+      targetVersion: version,
+      publishedTags: opts.publishedTags,
+      allowSameTag: false,
+    });
+  }
+
+  const embeddedBuild = readEmbeddedBuildInfo();
+  const buildId = embeddedBuild.version === version ? embeddedBuild.buildId : null;
+  const builtAt = embeddedBuild.version === version ? embeddedBuild.builtAt : null;
+  const gitSha = embeddedBuild.version === version ? embeddedBuild.gitSha : null;
 
   const { body } = parseChangelogSection(changelog, version);
   const isPrerelease = isPrereleaseVersion(version);
@@ -314,6 +414,9 @@ export function runPrepareReleaseNotes(argv = process.argv.slice(2)) {
     changelogBody: body,
     checksumsRaw,
     signedStatus: opts.signedStatus,
+    buildId,
+    builtAt,
+    gitSha,
   });
 
   fs.mkdirSync(path.dirname(opts.out), { recursive: true });
@@ -322,6 +425,11 @@ export function runPrepareReleaseNotes(argv = process.argv.slice(2)) {
   const metadata = {
     version,
     tag: `v${version}`,
+    buildId,
+    builtAt,
+    gitSha,
+    platform: 'win32',
+    arch: 'x64',
     isPrerelease,
     channel: isPrerelease ? 'prerelease' : 'stable',
     signedStatus: opts.signedStatus,

@@ -6,13 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-22
+
 ### Added
-- **LangSearch Web Intelligence Integration**: Official REST API (`POST https://api.langsearch.com/v1/web-search`) and hosted MCP Streamable HTTP (`POST https://mcp.langsearch.com/mcp`, tool `web_search`), freshness/domain filters, full-text extraction reuse, live connection testing, safe clickable citations (`SafeRichText`), and encrypted `langsearchApiKey` storage in `SecretStore`.
-- **Native GitHub Releases Updater**: `electron/updater.cjs`, `Settings → Updates` UI, compact top-bar update indicator, `electron-updater` GitHub provider config, `latest.yml` + `*.blockmap` release workflow enforcement, SHA-256/SHA-512 verification, download cancellation, explicit install confirmation, downgrade guard in `prepare-release-notes.mjs`, and honest portable/dev mode handling. *(Pending end-to-end validation with two real packaged Windows releases.)*
-- **AI Provider Expansion & Reliability**: OpenRouter and NVIDIA NIM adapters with served model identity reporting, HTTP `402` insufficient-credits handling, abort listener cleanup, HUD Quick Model Selector, and offline hardware telemetry routing protection.
+- **LangSearch Web Intelligence Integration**: Official REST API (`POST https://api.langsearch.com/v1/web-search`) and hosted MCP Streamable HTTP (`POST https://mcp.langsearch.com/mcp`, tool `web_search`), freshness/domain filters (`inferSearchFreshness`), full-text extraction reuse, live connection testing, safe clickable citations (`SafeRichText`), encrypted `langsearchApiKey` storage in `SecretStore`, explicit `externalIntegrationsAuthorized` permission toggle, and small-model web-research system grounding (`[CRITICAL WEB RESEARCH GROUNDING]`).
+- **Native GitHub Releases Updater & Monotonic Versioning (`1.1.0`)**: `electron/updater.cjs`, `Settings → Updates` UI (`UpdatesPanel.tsx`), compact top-bar update indicator, `electron-updater` GitHub provider config, `latest.yml` + `*.blockmap` + `release-env.json` release workflow enforcement, SHA-256/SHA-512 verification, download cancellation, explicit install confirmation, `scripts/bump-version.mjs`, build ID parity metadata (`build-info.generated.ts`, `electron/build-info.json`), incompatible/missing-metadata/build-comparison detection states, and monotonic version/downgrade guards in `prepare-release-notes.mjs` and `.github/workflows/build-windows.yml`.
+- **AI Provider Expansion & Reliability**: OpenRouter and NVIDIA NIM adapters with served model identity reporting, synchronized `validateConfigPatch` / `validateRoutingConfigPatch`, explicit `providerId` preservation (`nvidia`, `openrouter`, `gemini`, `ollama`), adapter reset on secret/endpoint changes, HTTP `402` handling, HUD Quick Model Selector, and offline hardware telemetry routing protection.
 - **3D Print Studio & Native Windows Audio Mixer**: Build plate editor, model catalog discovery, external slicer integration, and Windows Core Audio COM mixer bridge.
 
 ### Fixed
+- Resolved `"Up to date"` false negatives caused by unbumped `1.0.0` manifests alongside changing `buildId`s, missing release compatibility/metadata checks, and `0`-release responses collapsing to `up-to-date`.
+- Resolved NVIDIA model selection validation (`"Provider must be ollama, cloud, or null"`) and Qwen3.5:4B web-research tool/grounding propagation.
 - Synced `electron/package-lock.json` with `electron-updater` so `npm --prefix electron ci` succeeds in CI and Windows release workflows.
 - Corrected cloud model metadata (`sizeGb`/`vramRequiredGb` reported as `0`) and unprobed provider summary status.
 - Updated public documentation (`README.md`, `WINDOWS_EXE_GUIDE.md`, `docs/windows-desktop.md`, `docs/memory-and-research.md`) to match actual code and release scripts.

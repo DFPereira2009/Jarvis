@@ -30,7 +30,7 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 12000;
 function parseSemver(raw) {
   if (typeof raw !== 'string') return null;
   const cleaned = raw.trim().replace(/^v/i, '');
-  const match = cleaned.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/);
+  const match = cleaned.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/);
   if (!match) return null;
   const major = Number(match[1]);
   const minor = Number(match[2]);
@@ -39,7 +39,9 @@ function parseSemver(raw) {
     return null;
   }
   const prerelease = match[4] ? match[4].split('.').filter(Boolean) : [];
-  return { major, minor, patch, prerelease, normalized: cleaned };
+  const buildMetadata = match[5] || null;
+  const coreNormalized = `${major}.${minor}.${patch}${prerelease.length ? `-${prerelease.join('.')}` : ''}`;
+  return { major, minor, patch, prerelease, buildMetadata, normalized: coreNormalized };
 }
 
 function compareSemver(aRaw, bRaw) {
@@ -168,6 +170,7 @@ function pickWindowsAssets(assets) {
       portable: null,
       checksumFile: null,
       latestYml: null,
+      releaseMetadata: null,
     };
   }
   const safeAssets = assets.filter(
@@ -175,18 +178,191 @@ function pickWindowsAssets(assets) {
   );
   const installer =
     safeAssets.find((a) => /^Jarvis-Setup-[0-9A-Za-z.-]+-x64\.exe$/i.test(a.name)) ??
+    safeAssets.find((a) => /setup.*x64.*\.exe$/i.test(a.name)) ??
     safeAssets.find((a) => /setup.*\.exe$/i.test(a.name)) ??
     null;
   const portable =
     safeAssets.find((a) => /^Jarvis-Portable-[0-9A-Za-z.-]+-x64\.exe$/i.test(a.name)) ??
+    safeAssets.find((a) => /portable.*x64.*\.exe$/i.test(a.name)) ??
     safeAssets.find((a) => /portable.*\.exe$/i.test(a.name)) ??
     null;
   const checksumFile = safeAssets.find((a) => a.name.toLowerCase() === 'sha256sums.txt') ?? null;
   const latestYml = safeAssets.find((a) => a.name.toLowerCase() === 'latest.yml') ?? null;
-  return { installer, portable, checksumFile, latestYml };
+  const releaseMetadata =
+    safeAssets.find((a) => a.name.toLowerCase() === 'release-env.json') ??
+    safeAssets.find((a) => a.name.toLowerCase() === 'release-metadata.json') ??
+    null;
+  return { installer, portable, checksumFile, latestYml, releaseMetadata };
 }
 
-function selectBestRelease(releases, { currentVersion, allowPrerelease = false }) {
+function compareBuildIds(installedBuildId, remoteBuildId) {
+  const a = typeof installedBuildId === 'string' && installedBuildId.trim() ? installedBuildId.trim() : null;
+  const b = typeof remoteBuildId === 'string' && remoteBuildId.trim() ? remoteBuildId.trim() : null;
+  if (!a || !b) return 'unknown';
+  return a === b ? 'match' : 'different';
+}
+
+function extractReleaseMetadata(rel, parsedSemver = null) {
+  const body = typeof rel?.body === 'string' ? rel.body : '';
+  const meta = {
+    buildId: parsedSemver?.buildMetadata || null,
+    builtAt: null,
+    gitSha: null,
+    platform: null,
+    arch: null,
+    minSupportedVersion: null,
+  };
+
+  const commentMatch = body.match(/<!--\s*jarvis-release-meta:(\{[\s\S]*?\})\s*-->/i);
+  if (commentMatch) {
+    try {
+      const parsed = JSON.parse(commentMatch[1]);
+      if (parsed && typeof parsed === 'object') {
+        if (typeof parsed.buildId === 'string' && parsed.buildId.trim()) {
+          meta.buildId = parsed.buildId.trim();
+        }
+        if (typeof parsed.builtAt === 'string' && parsed.builtAt.trim()) {
+          meta.builtAt = parsed.builtAt.trim();
+        }
+        if (typeof parsed.gitSha === 'string' && parsed.gitSha.trim()) {
+          meta.gitSha = parsed.gitSha.trim();
+        }
+        if (typeof parsed.platform === 'string' && parsed.platform.trim()) {
+          meta.platform = parsed.platform.trim().toLowerCase();
+        }
+        if (typeof parsed.arch === 'string' && parsed.arch.trim()) {
+          meta.arch = parsed.arch.trim().toLowerCase();
+        }
+        if (typeof parsed.minSupportedVersion === 'string' && parsed.minSupportedVersion.trim()) {
+          meta.minSupportedVersion = parsed.minSupportedVersion.trim();
+        }
+      }
+    } catch {
+      // Ignore malformed comment metadata; continue with line regex
+    }
+  }
+
+  if (!meta.buildId) {
+    const buildIdMatch = body.match(/(?:^|\n)\s*(?:[-*]\s*)?\*{0,2}Build\s+ID\*{0,2}\s*:\s*`?([0-9A-Za-z._-]+)`?/i);
+    if (buildIdMatch) {
+      meta.buildId = buildIdMatch[1].trim();
+    }
+  }
+  return meta;
+}
+
+function evaluateReleaseCompatibility(rel, assets, options = {}) {
+  const platform = String(options.platform || 'win32').toLowerCase();
+  const arch = String(options.arch || 'x64').toLowerCase();
+  const installMode = options.installMode || 'installed';
+  const currentVersion = options.currentVersion || '1.0.0';
+  const parsedSemver = options.parsedSemver || parseSemver(rel?.tag_name || '');
+  const meta = {
+    ...extractReleaseMetadata(rel, parsedSemver),
+    ...(options.externalMetadata && typeof options.externalMetadata === 'object'
+      ? options.externalMetadata
+      : {}),
+  };
+
+  const tag = String(rel?.tag_name || parsedSemver?.normalized || 'release');
+
+  if (meta.platform && meta.platform !== platform) {
+    return {
+      compatible: false,
+      incompatibleReason: `Release ${tag} targets "${meta.platform}", which is incompatible with this "${platform}" installation.`,
+      missingMetadata: false,
+      missingMetadataReason: null,
+      meta,
+    };
+  }
+
+  if (meta.arch && meta.arch !== arch) {
+    return {
+      compatible: false,
+      incompatibleReason: `Release ${tag} targets "${meta.arch}", which is incompatible with this "${arch}" installation.`,
+      missingMetadata: false,
+      missingMetadataReason: null,
+      meta,
+    };
+  }
+
+  if (meta.minSupportedVersion && parseSemver(meta.minSupportedVersion) && parseSemver(currentVersion)) {
+    const minCmp = compareSemver(currentVersion, meta.minSupportedVersion);
+    if (minCmp !== null && minCmp < 0) {
+      return {
+        compatible: false,
+        incompatibleReason: `Release ${tag} requires at least v${meta.minSupportedVersion} before auto-updating (installed: v${currentVersion}).`,
+        missingMetadata: false,
+        missingMetadataReason: null,
+        meta,
+      };
+    }
+  }
+
+  if (platform !== 'win32') {
+    return {
+      compatible: false,
+      incompatibleReason: `In-app installer updates require Windows (current platform: ${platform}).`,
+      missingMetadata: false,
+      missingMetadataReason: null,
+      meta,
+    };
+  }
+
+  if (installMode === 'portable') {
+    if (!assets?.portable) {
+      return {
+        compatible: false,
+        incompatibleReason: `Release ${tag} does not include a Windows ${arch} portable executable asset.`,
+        missingMetadata: false,
+        missingMetadataReason: null,
+        meta,
+      };
+    }
+    return {
+      compatible: true,
+      incompatibleReason: null,
+      missingMetadata: !assets.checksumFile,
+      missingMetadataReason: !assets.checksumFile
+        ? `Release ${tag} is missing SHA256SUMS.txt checksum metadata.`
+        : null,
+      meta,
+    };
+  }
+
+  if (!assets?.installer) {
+    return {
+      compatible: false,
+      incompatibleReason: `Release ${tag} does not include a Windows ${arch} installer asset.`,
+      missingMetadata: false,
+      missingMetadataReason: null,
+      meta,
+    };
+  }
+
+  const hasVerificationMetadata = Boolean(assets.checksumFile || assets.latestYml);
+  return {
+    compatible: true,
+    incompatibleReason: null,
+    missingMetadata: !hasVerificationMetadata,
+    missingMetadataReason: hasVerificationMetadata
+      ? null
+      : `Release ${tag} is missing required verification metadata (SHA256SUMS.txt or latest.yml).`,
+    meta,
+  };
+}
+
+function selectBestRelease(
+  releases,
+  {
+    currentVersion,
+    currentBuildId = null,
+    allowPrerelease = false,
+    platform = 'win32',
+    arch = 'x64',
+    installMode = 'installed',
+  }
+) {
   if (!Array.isArray(releases)) {
     return { ok: false, error: 'GitHub Releases response was not an array.' };
   }
@@ -196,53 +372,115 @@ function selectBestRelease(releases, { currentVersion, allowPrerelease = false }
   }
 
   const candidates = [];
+  let sawDraftOrPreOnly = false;
+  let sawUnparseable = false;
+
   for (const rel of releases) {
     if (!rel || typeof rel !== 'object') continue;
-    if (rel.draft === true) continue;
+    if (rel.draft === true) {
+      sawDraftOrPreOnly = true;
+      continue;
+    }
     const isPre = rel.prerelease === true;
     const tag = typeof rel.tag_name === 'string' ? rel.tag_name.trim() : '';
     const parsed = parseSemver(tag);
-    if (!parsed) continue;
+    if (!parsed) {
+      sawUnparseable = true;
+      continue;
+    }
     const isSemverPre = isPre || parsed.prerelease.length > 0;
-    if (isSemverPre && !allowPrerelease) continue;
+    if (isSemverPre && !allowPrerelease) {
+      sawDraftOrPreOnly = true;
+      continue;
+    }
     const htmlUrl = isTrustedGitHubHttpsUrl(rel.html_url, { releasePageOnly: true })
       ? rel.html_url
       : `${GITHUB_RELEASES_WEB_PREFIX}/tag/${encodeURIComponent(tag)}`;
-    candidates.push({ rel, parsed, isSemverPre, htmlUrl });
+    const assets = pickWindowsAssets(rel.assets);
+    const compat = evaluateReleaseCompatibility(rel, assets, {
+      platform,
+      arch,
+      installMode,
+      currentVersion,
+      parsedSemver: parsed,
+    });
+    candidates.push({ rel, parsed, isSemverPre, htmlUrl, assets, compat });
   }
 
   if (candidates.length === 0) {
-    return { ok: true, latest: null, isNewer: false };
+    const noReleasesReason =
+      releases.length === 0
+        ? 'No published releases found on GitHub yet.'
+        : sawDraftOrPreOnly
+          ? 'Only draft or pre-release tags were found on GitHub.'
+          : sawUnparseable
+            ? 'Published GitHub releases lack valid semantic version tags.'
+            : 'No compatible release metadata found on GitHub.';
+    return {
+      ok: true,
+      latest: null,
+      assets: null,
+      compat: null,
+      isNewer: false,
+      versionComparison: 'none',
+      buildComparison: 'unknown',
+      noReleasesReason,
+    };
   }
 
   candidates.sort((a, b) => compareSemver(b.parsed, a.parsed) ?? 0);
-  const best = candidates[0];
+  const highest = candidates[0];
+  const newerCompatible = candidates.find(
+    (c) => (compareSemver(c.parsed, currentSemver) ?? 0) > 0 && c.compat.compatible
+  );
+  const best =
+    !highest.compat.compatible && newerCompatible
+      ? newerCompatible
+      : highest;
+
   const cmp = compareSemver(best.parsed, currentSemver);
-  const assets = pickWindowsAssets(best.rel.assets);
+  const versionComparison =
+    cmp !== null && cmp > 0
+      ? 'newer'
+      : cmp === 0
+        ? 'equal'
+        : 'older-remote';
+  const buildComparison = compareBuildIds(currentBuildId, best.compat.meta.buildId);
 
   const info = {
     version: best.parsed.normalized,
     tag: String(best.rel.tag_name || `v${best.parsed.normalized}`),
     name: String(best.rel.name || best.rel.tag_name || `Jarvis v${best.parsed.normalized}`),
+    buildId: best.compat.meta.buildId ?? null,
+    builtAt: best.compat.meta.builtAt ?? null,
     publishedAt: typeof best.rel.published_at === 'string' ? best.rel.published_at : null,
     releaseNotes: typeof best.rel.body === 'string' ? best.rel.body.slice(0, 12000) : '',
     htmlUrl: best.htmlUrl,
-    installerAssetName: assets.installer ? assets.installer.name : null,
+    installerAssetName: best.assets.installer ? best.assets.installer.name : null,
     installerAssetSize:
-      assets.installer && Number.isFinite(Number(assets.installer.size))
-        ? Number(assets.installer.size)
+      best.assets.installer && Number.isFinite(Number(best.assets.installer.size))
+        ? Number(best.assets.installer.size)
         : null,
-    portableAssetName: assets.portable ? assets.portable.name : null,
-    hasChecksumFile: Boolean(assets.checksumFile),
-    hasUpdaterMetadata: Boolean(assets.latestYml),
+    portableAssetName: best.assets.portable ? best.assets.portable.name : null,
+    hasChecksumFile: Boolean(best.assets.checksumFile),
+    hasUpdaterMetadata: Boolean(best.assets.latestYml),
     prerelease: best.isSemverPre,
+    compatible: best.compat.compatible,
+    compatibilityReason: best.compat.incompatibleReason,
+    missingMetadata: best.compat.missingMetadata,
+    missingMetadataReason: best.compat.missingMetadataReason,
   };
 
   return {
     ok: true,
     latest: info,
-    assets,
+    assets: best.assets,
+    compat: best.compat,
     isNewer: cmp !== null && cmp > 0,
+    versionComparison,
+    buildComparison,
+    skippedIncompatibleTag:
+      best !== highest && !highest.compat.compatible ? String(highest.rel.tag_name || '') : null,
   };
 }
 
@@ -277,10 +515,19 @@ function tryLoadElectronUpdater() {
 class UpdaterService extends EventEmitter {
   constructor(options = {}) {
     super();
-    this.currentVersion = String(options.appVersion || '1.0.0');
+    this.currentVersion = String(options.appVersion || '1.1.0');
+    this.currentBuildId =
+      typeof options.currentBuildId === 'string' && options.currentBuildId.trim()
+        ? options.currentBuildId.trim()
+        : null;
+    this.currentBuiltAt =
+      typeof options.currentBuiltAt === 'string' && options.currentBuiltAt.trim()
+        ? options.currentBuiltAt.trim()
+        : null;
     this.installMode = options.installMode || 'installed';
     this.isDevMode = Boolean(options.isDevMode);
     this.platform = options.platform || process.platform;
+    this.arch = options.arch || process.arch || 'x64';
     this.userDataDir = options.userDataDir || null;
     this.fs = options.fsImpl || fs;
     this.fetchImpl = options.fetchImpl || (typeof fetch === 'function' ? fetch : null);
@@ -309,10 +556,14 @@ class UpdaterService extends EventEmitter {
     this.state = {
       status: this.isDevMode ? 'dev-disabled' : 'idle',
       currentVersion: this.currentVersion,
+      currentBuildId: this.currentBuildId,
+      currentBuiltAt: this.currentBuiltAt,
       installMode: this.isDevMode ? 'development' : this.installMode,
       canAutoInstall: this._canUseInPlaceInstaller(),
       repository: OFFICIAL_REPO_SLUG,
       latestRelease: null,
+      versionComparison: 'none',
+      buildComparison: 'unknown',
       progress: null,
       lastCheckedAt: null,
       downloadedFilePath: null,
@@ -359,7 +610,15 @@ class UpdaterService extends EventEmitter {
       this.fs.mkdirSync(path.dirname(this.prefsPath), { recursive: true });
       this.fs.writeFileSync(
         this.prefsPath,
-        `${JSON.stringify({ prefs: this.prefs, lastKnownVersion }, null, 2)}\n`,
+        `${JSON.stringify(
+          {
+            prefs: this.prefs,
+            lastKnownVersion,
+            ...(this.currentBuildId ? { lastKnownBuildId: this.currentBuildId } : {}),
+          },
+          null,
+          2
+        )}\n`,
         'utf-8'
       );
     } catch {
@@ -504,24 +763,119 @@ class UpdaterService extends EventEmitter {
 
       const selected = selectBestRelease(payload, {
         currentVersion: this.currentVersion,
+        currentBuildId: this.currentBuildId,
         allowPrerelease: this.prefs.allowPrerelease,
+        platform: this.platform,
+        arch: this.arch,
+        installMode: this.installMode,
       });
       if (!selected.ok) {
         throw new Error(selected.error);
       }
 
-      if (!selected.latest || !selected.isNewer) {
+      if (!selected.latest) {
         this.activeAssets = null;
+        const msg = selected.noReleasesReason || 'No published release metadata found on GitHub.';
+        const state = this._emitState({
+          status: 'error',
+          latestRelease: null,
+          versionComparison: 'none',
+          buildComparison: 'unknown',
+          lastCheckedAt: checkedAt,
+          downloadedFilePath: null,
+          integrityVerified: false,
+          error: msg,
+          recoveryHint:
+            'No compatible release metadata is published yet. Check GitHub Releases or retry later.',
+        });
+        return { ok: false, error: msg, state };
+      }
+
+      let latestRelease = selected.latest;
+      let compat = selected.compat;
+      let buildComparison = selected.buildComparison;
+
+      if (selected.assets?.releaseMetadata?.browser_download_url) {
+        try {
+          const metaResp = await this._fetchWithTimeout(
+            selected.assets.releaseMetadata.browser_download_url,
+            { headers: { Accept: 'application/json' } }
+          );
+          if (metaResp.ok) {
+            const metaText = await metaResp.text();
+            if (Buffer.byteLength(metaText, 'utf8') <= 64 * 1024) {
+              const extMeta = JSON.parse(metaText);
+              if (extMeta && typeof extMeta === 'object') {
+                const reEval = evaluateReleaseCompatibility(
+                  { tag_name: latestRelease.tag, body: latestRelease.releaseNotes },
+                  selected.assets,
+                  {
+                    platform: this.platform,
+                    arch: this.arch,
+                    installMode: this.installMode,
+                    currentVersion: this.currentVersion,
+                    externalMetadata: extMeta,
+                  }
+                );
+                compat = reEval;
+                latestRelease = {
+                  ...latestRelease,
+                  buildId: reEval.meta.buildId ?? latestRelease.buildId,
+                  builtAt: reEval.meta.builtAt ?? latestRelease.builtAt,
+                  compatible: reEval.compatible,
+                  compatibilityReason: reEval.incompatibleReason,
+                  missingMetadata: reEval.missingMetadata,
+                  missingMetadataReason: reEval.missingMetadataReason,
+                };
+                buildComparison = compareBuildIds(this.currentBuildId, latestRelease.buildId);
+              }
+            }
+          }
+        } catch {
+          // Optional metadata fetch failure should not block checking release tag/assets
+        }
+      }
+
+      if (!selected.isNewer) {
+        this.activeAssets = null;
+        const recoveryHint =
+          selected.versionComparison === 'older-remote'
+            ? `Installed v${this.currentVersion} is newer than the latest published release (${latestRelease.tag}). Downgrades are blocked.`
+            : buildComparison === 'different'
+              ? `Installed v${this.currentVersion} (${this.currentBuildId}) matches remote SemVer ${latestRelease.tag}, but build IDs differ (${latestRelease.buildId}). Bump semantic version for automatic release upgrades.`
+              : null;
         const state = this._emitState({
           status: 'up-to-date',
-          latestRelease: selected.latest ?? null,
+          latestRelease,
+          versionComparison: selected.versionComparison,
+          buildComparison,
           lastCheckedAt: checkedAt,
           downloadedFilePath: null,
           integrityVerified: false,
           error: null,
-          recoveryHint: null,
+          recoveryHint,
         });
         return { ok: true, state };
+      }
+
+      if (!compat?.compatible) {
+        this.activeAssets = null;
+        const msg =
+          compat?.incompatibleReason ||
+          `Release ${latestRelease.tag} is incompatible with this ${this.platform}/${this.arch} installation.`;
+        const state = this._emitState({
+          status: 'incompatible',
+          latestRelease,
+          versionComparison: selected.versionComparison,
+          buildComparison,
+          lastCheckedAt: checkedAt,
+          downloadedFilePath: null,
+          integrityVerified: false,
+          error: msg,
+          recoveryHint:
+            'This release cannot be auto-installed on your current platform, architecture, or version path. Check GitHub Releases for compatible binaries.',
+        });
+        return { ok: false, error: msg, state };
       }
 
       this.activeAssets = selected.assets;
@@ -529,7 +883,9 @@ class UpdaterService extends EventEmitter {
       if (this.installMode === 'portable') {
         const state = this._emitState({
           status: 'portable-update-available',
-          latestRelease: selected.latest,
+          latestRelease,
+          versionComparison: selected.versionComparison,
+          buildComparison,
           lastCheckedAt: checkedAt,
           canAutoInstall: false,
           error: null,
@@ -539,25 +895,40 @@ class UpdaterService extends EventEmitter {
         return { ok: true, state };
       }
 
-      if (!selected.latest.installerAssetName) {
+      if (compat.missingMetadata) {
+        this.activeAssets = null;
+        const msg =
+          compat.missingMetadataReason ||
+          `Release ${latestRelease.tag} is missing required verification metadata.`;
         const state = this._emitState({
           status: 'error',
-          latestRelease: selected.latest,
+          latestRelease,
+          versionComparison: selected.versionComparison,
+          buildComparison,
           lastCheckedAt: checkedAt,
-          error: `Release ${selected.latest.tag} does not include a Windows x64 installer asset.`,
-          recoveryHint: 'Wait for the Windows release build to finish or download manually from GitHub Releases.',
+          downloadedFilePath: null,
+          integrityVerified: false,
+          error: msg,
+          recoveryHint:
+            'Wait for the release workflow to finish uploading checksums/latest.yml or verify manually on GitHub Releases.',
         });
-        return { ok: false, error: state.error, state };
+        return { ok: false, error: msg, state };
       }
+
+      const skippedNote = selected.skippedIncompatibleTag
+        ? `Skipped incompatible newer release ${selected.skippedIncompatibleTag}; offering latest compatible ${latestRelease.tag}.`
+        : null;
 
       const state = this._emitState({
         status: 'available',
-        latestRelease: selected.latest,
+        latestRelease,
+        versionComparison: selected.versionComparison,
+        buildComparison,
         lastCheckedAt: checkedAt,
         downloadedFilePath: null,
         integrityVerified: false,
         error: null,
-        recoveryHint: null,
+        recoveryHint: skippedNote,
       });
       return { ok: true, state };
     } catch (err) {
@@ -889,7 +1260,24 @@ class UpdaterService extends EventEmitter {
     autoUpdater.on('download-progress', onProgress);
     autoUpdater.on('error', onError);
     try {
-      await autoUpdater.checkForUpdates();
+      const checkRes = await autoUpdater.checkForUpdates();
+      const feedVersion = checkRes?.updateInfo?.version ? String(checkRes.updateInfo.version) : null;
+      if (feedVersion) {
+        const vsCurrent = compareSemver(feedVersion, this.currentVersion);
+        if (vsCurrent === null || vsCurrent <= 0) {
+          throw new Error(
+            `Updater feed returned non-newer version "${feedVersion}" (installed: "${this.currentVersion}"). Refusing install.`
+          );
+        }
+        if (
+          this.state.latestRelease?.version &&
+          compareSemver(feedVersion, this.state.latestRelease.version) !== 0
+        ) {
+          throw new Error(
+            `Updater feed version (${feedVersion}) does not match selected release (${this.state.latestRelease.version}).`
+          );
+        }
+      }
       const cancelToken = typeof autoUpdater.createCancellationToken === 'function'
         ? autoUpdater.createCancellationToken()
         : null;
@@ -1007,6 +1395,9 @@ module.exports = {
   DEFAULT_PREFS,
   parseSemver,
   compareSemver,
+  compareBuildIds,
+  extractReleaseMetadata,
+  evaluateReleaseCompatibility,
   isTrustedGitHubHttpsUrl,
   validateUpdaterPrefsPatch,
   parseSha256Sums,

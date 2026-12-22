@@ -42,5 +42,7 @@ jobs:
       - name: Validate Electron packaging & server runtime staging
         run: node scripts/build-electron.mjs --prepare-only --skip-root-install --skip-build
 
-      - name: Validate release metadata & CHANGELOG extraction
-        run: node scripts/prepare-release-notes.mjs --skip-artifacts --out /tmp/jarvis-release-notes.md
+      - name: Validate release metadata, version bump check & CHANGELOG extraction
+        run: |
+          node scripts/prepare-release-notes.mjs --skip-artifacts --out /tmp/jarvis-release-notes.md
+          node scripts/bump-version.mjs minor --dry-run --allow-empty-changelog

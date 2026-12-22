@@ -1567,6 +1567,7 @@ export interface OpenJarvisState {
 export interface JarvisDesktopAppInfo {
   name: string;
   version: string;
+  buildId?: string | null;
   platform: string;
   arch: string;
   isDev: boolean;
@@ -1652,6 +1653,7 @@ export type AppUpdateStatus =
   | 'up-to-date'
   | 'available'
   | 'portable-update-available'
+  | 'incompatible'
   | 'downloading'
   | 'downloaded'
   | 'installing'
@@ -1662,6 +1664,8 @@ export interface AppReleaseInfo {
   version: string;
   tag: string;
   name: string;
+  buildId?: string | null;
+  builtAt?: string | null;
   publishedAt: string | null;
   releaseNotes: string;
   htmlUrl: string;
@@ -1671,6 +1675,10 @@ export interface AppReleaseInfo {
   hasChecksumFile: boolean;
   hasUpdaterMetadata: boolean;
   prerelease: boolean;
+  compatible?: boolean;
+  compatibilityReason?: string | null;
+  missingMetadata?: boolean;
+  missingMetadataReason?: string | null;
 }
 
 export interface AppUpdateProgress {
@@ -1689,10 +1697,14 @@ export interface AppUpdatePrefs {
 export interface AppUpdateState {
   status: AppUpdateStatus;
   currentVersion: string;
+  currentBuildId?: string | null;
+  currentBuiltAt?: string | null;
   installMode: 'portable' | 'installed' | 'development';
   canAutoInstall: boolean;
   repository: string;
   latestRelease: AppReleaseInfo | null;
+  versionComparison?: 'newer' | 'equal' | 'older-remote' | 'none';
+  buildComparison?: 'match' | 'different' | 'unknown';
   progress: AppUpdateProgress | null;
   lastCheckedAt: string | null;
   downloadedFilePath: string | null;

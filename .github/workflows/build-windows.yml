@@ -33,11 +33,26 @@ jobs:
         working-directory: electron
         run: npm ci --no-audit --no-fund
 
-      - name: Validate release tag version parity (tag builds only)
+      - name: Validate release tag version parity and monotonic ordering (tag builds only)
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          node scripts/prepare-release-notes.mjs --tag "${{ github.ref_name }}" --skip-artifacts
+          $headers = @{ Accept = "application/vnd.github+json" }
+          if ($env:GH_TOKEN) { $headers["Authorization"] = "Bearer $($env:GH_TOKEN)" }
+          $publishedTags = @()
+          try {
+            $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/${{ github.repository }}/releases?per_page=30" -Headers $headers
+            $publishedTags = @($releases | Where-Object { -not $_.draft } | ForEach-Object { $_.tag_name })
+          } catch {
+            Write-Host "::warning::Could not query existing GitHub Releases for monotonic check: $_"
+          }
+          if ($publishedTags.Count -gt 0) {
+            node scripts/prepare-release-notes.mjs --tag "${{ github.ref_name }}" --published-tags ($publishedTags -join ',') --skip-artifacts
+          } else {
+            node scripts/prepare-release-notes.mjs --tag "${{ github.ref_name }}" --skip-artifacts
+          }
 
       - name: Type check (TypeScript)
         run: npm run lint
@@ -170,3 +185,4 @@ jobs:
             dist-release/*.blockmap
             dist-release/latest.yml
             dist-release/SHA256SUMS.txt
+            dist-release/release-env.json
