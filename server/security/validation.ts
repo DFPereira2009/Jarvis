@@ -167,22 +167,9 @@ export function validateConfigPatch(rawBody: unknown): ValidationResult<{
   if ('ai' in patchSource) {
     const obj = assertPlainObject(patchSource.ai, 'ai');
     if (!obj.ok) return obj;
-    const err = hasForbiddenKeys(
-      obj.value,
-      new Set([
-        'preferLocal',
-        'hardwareAwareRouting',
-        'cloudEnabled',
-        'requireSensitiveConsent',
-        'explainSelection',
-        'ollamaUrl',
-        'activeLocalModelId',
-        'activeCloudModelId',
-        'fallbackPolicy',
-      ])
-    );
-    if (err) return { ok: false, error: err };
-    patch.ai = obj.value as JarvisConfig['ai'];
+    const validatedAi = validateAiConfigPatchObject(obj.value, { allowFallbackPolicy: true });
+    if (!validatedAi.ok) return validatedAi;
+    patch.ai = validatedAi.value as JarvisConfig['ai'];
   }
   if ('voice' in patchSource) {
     const obj = assertPlainObject(patchSource.voice, 'voice');
@@ -357,9 +344,10 @@ export function validateAppearancePatch(raw: unknown): ValidationResult<Partial<
   return { ok: true, value: out };
 }
 
-export function validateRoutingConfigPatch(raw: unknown): ValidationResult<Record<string, unknown>> {
-  const res = assertPlainObject(raw);
-  if (!res.ok) return res;
+function validateAiConfigPatchObject(
+  source: Record<string, unknown>,
+  options: { allowFallbackPolicy: boolean }
+): ValidationResult<Record<string, unknown>> {
   const allowed = new Set([
     'preferLocal',
     'hardwareAwareRouting',
@@ -367,6 +355,7 @@ export function validateRoutingConfigPatch(raw: unknown): ValidationResult<Recor
     'requireSensitiveConsent',
     'explainSelection',
     'ollamaUrl',
+    'nvidiaBaseUrl',
     'activeLocalModelId',
     'activeCloudModelId',
     'selectionMode',
@@ -374,61 +363,86 @@ export function validateRoutingConfigPatch(raw: unknown): ValidationResult<Recor
     'manualProvider',
     'ollamaKeepAlive',
     'defaultContextWindow',
+    ...(options.allowFallbackPolicy ? ['fallbackPolicy'] : []),
   ]);
-  const err = hasForbiddenKeys(res.value, allowed);
+  const err = hasForbiddenKeys(source, allowed);
   if (err) return { ok: false, error: err };
 
   const out: Record<string, unknown> = {};
-  for (const key of ['preferLocal', 'hardwareAwareRouting', 'cloudEnabled', 'requireSensitiveConsent', 'explainSelection']) {
-    if (key in res.value) {
-      const r = asBoolean(res.value[key], key);
+  for (const key of [
+    'preferLocal',
+    'hardwareAwareRouting',
+    'cloudEnabled',
+    'requireSensitiveConsent',
+    'explainSelection',
+  ]) {
+    if (key in source) {
+      const r = asBoolean(source[key], key);
       if (!r.ok) return r;
       out[key] = r.value;
     }
   }
-  if ('ollamaUrl' in res.value) {
-    if (typeof res.value.ollamaUrl !== 'string') {
+  if ('ollamaUrl' in source) {
+    if (typeof source.ollamaUrl !== 'string') {
       return { ok: false, error: 'ollamaUrl must be a string.' };
     }
-    const clean = sanitizeUrl(res.value.ollamaUrl, '');
+    const clean = sanitizeUrl(source.ollamaUrl, '');
     if (!clean) return { ok: false, error: 'ollamaUrl must be a valid http:// or https:// URL.' };
     out.ollamaUrl = clean;
   }
+  if ('nvidiaBaseUrl' in source) {
+    if (source.nvidiaBaseUrl === null || source.nvidiaBaseUrl === '') {
+      out.nvidiaBaseUrl = '';
+    } else if (typeof source.nvidiaBaseUrl === 'string') {
+      const trimmed = source.nvidiaBaseUrl.trim();
+      if (!trimmed) {
+        out.nvidiaBaseUrl = '';
+      } else {
+        const clean = sanitizeUrl(trimmed, '');
+        if (!clean) {
+          return { ok: false, error: 'nvidiaBaseUrl must be a valid http:// or https:// URL.' };
+        }
+        out.nvidiaBaseUrl = clean;
+      }
+    } else {
+      return { ok: false, error: 'nvidiaBaseUrl must be a valid URL string or empty.' };
+    }
+  }
   for (const key of ['activeLocalModelId', 'activeCloudModelId']) {
-    if (key in res.value) {
-      const r = asBoundedString(res.value[key], key, 120, 0);
+    if (key in source) {
+      const r = asBoundedString(source[key], key, 120, 0);
       if (!r.ok) return r;
       out[key] = r.value;
     }
   }
-  if ('selectionMode' in res.value) {
-    if (res.value.selectionMode !== 'auto' && res.value.selectionMode !== 'manual') {
+  if ('selectionMode' in source) {
+    if (source.selectionMode !== 'auto' && source.selectionMode !== 'manual') {
       return { ok: false, error: 'selectionMode must be "auto" or "manual".' };
     }
-    out.selectionMode = res.value.selectionMode;
+    out.selectionMode = source.selectionMode;
   }
-  if ('manualModelId' in res.value) {
-    if (res.value.manualModelId === null) {
+  if ('manualModelId' in source) {
+    if (source.manualModelId === null) {
       out.manualModelId = null;
     } else {
-      const r = asBoundedString(res.value.manualModelId, 'manualModelId', 120, 0);
+      const r = asBoundedString(source.manualModelId, 'manualModelId', 120, 0);
       if (!r.ok) return r;
       out.manualModelId = r.value || null;
     }
   }
-  if ('manualProvider' in res.value) {
+  if ('manualProvider' in source) {
     const allowedManualProviders = new Set(['ollama', 'cloud', 'openrouter', 'nvidia', 'gemini']);
     if (
-      res.value.manualProvider !== null &&
-      (typeof res.value.manualProvider !== 'string' ||
-        !allowedManualProviders.has(res.value.manualProvider))
+      source.manualProvider !== null &&
+      (typeof source.manualProvider !== 'string' ||
+        !allowedManualProviders.has(source.manualProvider))
     ) {
       return {
         ok: false,
         error: 'manualProvider must be "ollama", "cloud", "openrouter", "nvidia", "gemini", or null.',
       };
     }
-    out.manualProvider = res.value.manualProvider as
+    out.manualProvider = source.manualProvider as
       | 'ollama'
       | 'cloud'
       | 'openrouter'
@@ -436,22 +450,41 @@ export function validateRoutingConfigPatch(raw: unknown): ValidationResult<Recor
       | 'gemini'
       | null;
   }
-  if ('ollamaKeepAlive' in res.value) {
-    const r = asBoundedString(res.value.ollamaKeepAlive, 'ollamaKeepAlive', 24, 1);
+  if ('ollamaKeepAlive' in source) {
+    const r = asBoundedString(source.ollamaKeepAlive, 'ollamaKeepAlive', 24, 1);
     if (!r.ok) return r;
     if (!/^(\d+(s|m|h)?|-1|0)$/i.test(r.value)) {
       return { ok: false, error: 'ollamaKeepAlive must be a duration such as "0", "5m", "15m", or "-1".' };
     }
     out.ollamaKeepAlive = r.value;
   }
-  if ('defaultContextWindow' in res.value) {
-    const n = Number(res.value.defaultContextWindow);
+  if ('defaultContextWindow' in source) {
+    const n = Number(source.defaultContextWindow);
     if (!Number.isFinite(n) || n < 512 || n > 131072) {
       return { ok: false, error: 'defaultContextWindow must be a number between 512 and 131072.' };
     }
     out.defaultContextWindow = Math.trunc(n);
   }
+  if (options.allowFallbackPolicy && 'fallbackPolicy' in source) {
+    if (
+      source.fallbackPolicy !== 'local-only' &&
+      source.fallbackPolicy !== 'local-then-cloud' &&
+      source.fallbackPolicy !== 'cloud-only'
+    ) {
+      return {
+        ok: false,
+        error: 'fallbackPolicy must be "local-only", "local-then-cloud", or "cloud-only".',
+      };
+    }
+    out.fallbackPolicy = source.fallbackPolicy;
+  }
   return { ok: true, value: out };
+}
+
+export function validateRoutingConfigPatch(raw: unknown): ValidationResult<Record<string, unknown>> {
+  const res = assertPlainObject(raw);
+  if (!res.ok) return res;
+  return validateAiConfigPatchObject(res.value, { allowFallbackPolicy: false });
 }
 
 export function validateAgentUpdate(raw: unknown): ValidationResult<Partial<AgentProfile>> {

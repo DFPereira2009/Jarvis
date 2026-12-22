@@ -207,7 +207,7 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
     }
   };
 
-  const runDiagnostics = async (modelOverride?: { id: string; provider: 'ollama' | 'cloud' }) => {
+  const runDiagnostics = async (modelOverride?: { id: string; provider: 'ollama' | 'cloud' | 'openrouter' | 'nvidia' | 'gemini' }) => {
     setRunningDiagnostics(true);
     setConfigError(null);
     try {
@@ -346,21 +346,20 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
             <button
               type="button"
               disabled={savingConfig}
-              onClick={() =>
+              onClick={() => {
+                const fallbackManualModel = selectedModel ?? installedLocalModels[0] ?? cloudModels[0];
+                const nextManualProvider =
+                  state.routingConfig.manualProvider ||
+                  (fallbackManualModel ? resolveModelProviderId(fallbackManualModel) : null);
                 void updateConfig({
                   selectionMode: 'manual',
                   manualModelId:
                     state.routingConfig.manualModelId ||
-                    selectedModelId ||
-                    installedLocalModels[0]?.id ||
-                    cloudModels[0]?.id ||
+                    fallbackManualModel?.id ||
                     null,
-                  manualProvider:
-                    state.routingConfig.manualProvider ||
-                    selectedModel?.provider ||
-                    (installedLocalModels.length > 0 ? 'ollama' : 'cloud'),
-                })
-              }
+                  manualProvider: nextManualProvider,
+                });
+              }}
               className={`rounded-2xl border p-4 text-left transition-all ${
                 selectionMode === 'manual'
                   ? 'border-sky-300/55 bg-sky-400/12 text-slate-100'
@@ -769,7 +768,7 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
                       </button>
                       <button
                         type="button"
-                        onClick={() => void runDiagnostics({ id: m.id, provider: 'cloud' })}
+                        onClick={() => void runDiagnostics({ id: m.id, provider: resolveModelProviderId(m) })}
                         disabled={runningDiagnostics || !state.routingConfig.cloudEnabled}
                         className="text-[10px] text-slate-400 hover:text-sky-200 underline disabled:opacity-45"
                       >

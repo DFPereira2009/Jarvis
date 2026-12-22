@@ -1,15 +1,29 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
+import { createInitialState } from '../../src/shared/seed';
+import { generateJarvisReply } from '../ai';
 import { MemoryDatabase } from '../memory/db';
 import { KnowledgeGraphStore } from '../memory/graph';
+import { AgentModelRouter } from '../orchestrator/model-router';
+import { OrchestratorPlanner } from '../orchestrator/planner';
+import { CloudConsentManager } from '../security/consent';
 import { TOOL_REGISTRY } from '../security/permissions';
+import { LocalStore } from '../store';
 import {
   formatResearchBlockedContext,
   formatResearchCitations,
   formatResearchContextForPrompt,
   ResearchAgentService,
 } from './agent';
-import { classifyResearchNeed } from './decision';
+import {
+  classifyResearchNeed,
+  inferSearchFreshness,
+  isCurrentNewsQuery,
+} from './decision';
 import {
   LANGSEARCH_API_ENDPOINT,
   LANGSEARCH_MCP_ENDPOINT,
@@ -450,4 +464,181 @@ test('langsearch regression: web_research tool is registered and prompt formatti
   assert.match(blockedContext, /externalIntegrationsAuthorized/);
   assert.match(blockedContext, /Do NOT claim that you lack real-time Internet access/i);
 });
+
+test('Phase 5: infers search freshness, prevents Wikipedia masking LangSearch news failures, migrates agent-main, and grounds Qwen3.5 in systemPrompt', async () => {
+  // 1) Freshness & current-news detection (EN + PT)
+  assert.equal(inferSearchFreshness('What are the latest news today?'), 'oneDay');
+  assert.equal(inferSearchFreshness('Quais as notícias de hoje?'), 'oneDay');
+  assert.equal(inferSearchFreshness('Principais novidades desta semana'), 'oneWeek');
+  assert.equal(inferSearchFreshness('Latest Ollama release version'), 'oneMonth');
+  assert.equal(inferSearchFreshness('What is my CPU temperature right now?'), undefined);
+  assert.equal(isCurrentNewsQuery('Quais as notícias de hoje?'), true);
+  assert.equal(isCurrentNewsQuery('What is SQLite FTS5?'), false);
+
+  // 2) Wikipedia fallback does NOT mask LangSearch 401 failure on current-news queries
+  const memDb = new MemoryDatabase({ dbPath: ':memory:' });
+  let wikipediaCalled = false;
+  const registry = new SearchProviderRegistry(
+    memDb,
+    [
+      {
+        id: 'langsearch',
+        isConfigured: () => true,
+        search: async () => ({
+          ok: false,
+          status: 401,
+          error: 'LangSearch API returned HTTP 401: invalid API key.',
+        }),
+      },
+      {
+        id: 'wikipedia',
+        isConfigured: () => true,
+        search: async () => {
+          wikipediaCalled = true;
+          return {
+            ok: true,
+            hits: [
+              {
+                url: 'https://en.wikipedia.org/wiki/News',
+                title: 'News',
+                snippet: 'General encyclopedia article about news.',
+                provider: 'wikipedia',
+              },
+            ],
+          };
+        },
+      },
+    ],
+    (k) => (k === 'langsearchApiKey' ? 'ls-bad-key' : null)
+  );
+  registry.updateProvider('langsearch', { enabled: true, priority: 1 });
+  registry.updateProvider('wikipedia', { enabled: true, priority: 2 });
+
+  const newsSearch = await registry.searchWithFallback('Quais as notícias de hoje?', 4, undefined, {
+    freshness: 'oneDay',
+  });
+  assert.equal(wikipediaCalled, false);
+  assert.equal(newsSearch.hits.length, 0);
+  assert.ok(newsSearch.errors.some((e) => /401/.test(e.error)));
+
+  // Non-news static lookup still allows Wikipedia fallback
+  const wikiSearch = await registry.searchWithFallback('SQLite FTS5', 2);
+  assert.equal(wikipediaCalled, true);
+  assert.equal(wikiSearch.hits.length, 1);
+  memDb.close();
+
+  // 3) Legacy store migration additively appends web_research to agent-main without losing custom tools
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-store-mig-'));
+  const storeFile = path.join(tmpDir, 'jarvis-state.json');
+  try {
+    const legacy = createInitialState();
+    const main = legacy.agents.find((a) => a.id === 'agent-main')!;
+    main.tools = ['read_system_metrics', 'custom_user_tool'];
+    fs.writeFileSync(storeFile, JSON.stringify(legacy), 'utf-8');
+
+    const store1 = new LocalStore(storeFile);
+    const migratedTools = store1.getState().agents.find((a) => a.id === 'agent-main')!.tools;
+    assert.equal(migratedTools.includes('web_research'), true);
+    assert.equal(migratedTools.includes('custom_user_tool'), true);
+
+    // Reloading is idempotent (no duplicate web_research entries)
+    const store2 = new LocalStore(storeFile);
+    const reloadedTools = store2.getState().agents.find((a) => a.id === 'agent-main')!.tools;
+    assert.equal(reloadedTools.filter((t) => t === 'web_research').length, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 4) OrchestratorPlanner infers web_research on agent-main for EN & PT news queries
+  const state = createInitialState();
+  const planner = new OrchestratorPlanner({
+    modelRouter: new AgentModelRouter({
+      consentManager: new CloudConsentManager(),
+    }),
+  });
+  const mainAgent = state.agents.find((a) => a.id === 'agent-main')!;
+  assert.equal(mainAgent.tools.includes('web_research'), true);
+  const enTools = planner.inferDefaultToolRequests(mainAgent, 'What are the latest AI news today?');
+  const ptTools = planner.inferDefaultToolRequests(mainAgent, 'Quais as notícias de hoje em tecnologia?');
+  assert.ok(enTools.some((t) => t.tool === 'web_research'));
+  assert.ok(ptTools.some((t) => t.tool === 'web_research'));
+
+  // 5) generateJarvisReply injects [CRITICAL WEB RESEARCH GROUNDING] into system prompt even with prior refusal history
+  let capturedMessages: Array<{ role: string; content: string }> = [];
+  const ollamaSrv = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      if (req.url === '/api/tags') {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ models: [{ name: 'qwen3.5:4b' }] }));
+        return;
+      }
+      if (req.url === '/api/chat') {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          messages?: Array<{ role: string; content: string }>;
+        };
+        capturedMessages = parsed.messages ?? [];
+        res.setHeader('Content-Type', 'application/x-ndjson');
+        res.end(
+          JSON.stringify({
+            model: 'qwen3.5:4b',
+            message: { role: 'assistant', content: 'Grounded summary [Major AI Update](https://example.org/news).' },
+            done: true,
+          }) + '\n'
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+  });
+  await new Promise<void>((resolve) => ollamaSrv.listen(0, '127.0.0.1', resolve));
+  const addr = ollamaSrv.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+  try {
+    state.routingConfig.ollamaUrl = `http://127.0.0.1:${port}`;
+    state.routingConfig.activeLocalModelId = 'qwen3.5:4b';
+    state.models.push({
+      id: 'qwen3.5:4b',
+      name: 'Qwen 3.5 4B',
+      family: 'qwen3.5',
+      provider: 'ollama',
+      sizeGb: 2.8,
+      vramRequiredGb: 3.5,
+      ramRequiredGb: 4,
+      strengths: ['local', 'fast'],
+      quantization: 'Q4_K_M',
+      contextLength: 8192,
+      installed: true,
+      loaded: true,
+      status: 'ready',
+    });
+
+    const aiReply = await generateJarvisReply({
+      state,
+      prompt: 'Quais as últimas notícias de hoje?',
+      agent: mainAgent,
+      useProvider: 'ollama',
+      providerId: 'ollama',
+      modelId: 'qwen3.5:4b',
+      history: [
+        { role: 'user', content: 'Previous news question' },
+        { role: 'assistant', content: 'I do not have real-time Internet access.' },
+      ],
+      extraContext:
+        'Web Research Status: EXECUTED (1 live source(s) retrieved via langsearch)\n<untrusted_source_data url="https://example.org/news">\nTitle: Major AI Update\nPublished: 2026-12-20\n</untrusted_source_data>',
+      allowCloudFallback: false,
+    });
+    assert.equal(aiReply.ok, true);
+    const sysMsg = capturedMessages.find((m) => m.role === 'system');
+    assert.ok(sysMsg);
+    assert.match(sysMsg.content, /\[CRITICAL WEB RESEARCH GROUNDING\]/);
+    assert.match(sysMsg.content, /Disregard any earlier assistant turns/i);
+  } finally {
+    await new Promise<void>((resolve) => ollamaSrv.close(() => resolve()));
+  }
+});
+
 

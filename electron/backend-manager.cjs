@@ -183,11 +183,36 @@ class BackendManager extends EventEmitter {
     this.externalMode = false;
     this.status = 'idle';
     this.lastError = null;
+    this.lastHealth = null;
+    this.buildMismatchWarning = null;
     this.logs = [];
     this.maxLogs = options.maxLogs || 120;
     this.logFilePath = options.dataDir
       ? path.join(options.dataDir, 'logs', 'jarvis-desktop.log')
       : null;
+  }
+
+  evaluateHealthParity(health) {
+    this.lastHealth = health || null;
+    this.buildMismatchWarning = null;
+    if (!health || typeof health !== 'object') return null;
+
+    const ver = health.version || 'unknown';
+    const bId = health.buildId || 'unknown';
+    const builtAt = health.builtAt || 'unknown';
+    const mode = health.runtimeMode || (this.options.devMode ? 'development' : 'production');
+    this.appendLog('BUILD', `Backend online: v${ver} (buildId=${bId}, builtAt=${builtAt}, mode=${mode})`);
+
+    if (
+      this.options.expectedVersion &&
+      health.version &&
+      String(health.version) !== String(this.options.expectedVersion)
+    ) {
+      const warning = `Packaged app version (v${this.options.expectedVersion}) differs from running backend (v${health.version}, build ${bId}).`;
+      this.buildMismatchWarning = warning;
+      this.appendLog('BUILD_WARN', warning);
+    }
+    return this.buildMismatchWarning;
   }
 
   appendLog(level, message) {
@@ -273,6 +298,7 @@ class BackendManager extends EventEmitter {
           this.activeUrl,
           this.options.startupTimeoutMs || 30000
         );
+        this.evaluateHealthParity(health);
         this.setStatus('ready', 'Jarvis development runtime connected.');
         return { url: this.activeUrl, port: this.activePort, health, mode: 'development-external' };
       }
@@ -376,6 +402,7 @@ class BackendManager extends EventEmitter {
         this.activeUrl,
         this.options.startupTimeoutMs || 25000
       );
+      this.evaluateHealthParity(health);
       this.setStatus('ready', 'Jarvis systems online.');
       return {
         url: this.activeUrl,

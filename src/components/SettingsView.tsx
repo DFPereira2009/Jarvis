@@ -1,9 +1,11 @@
 import React, { useState } from 'react';
 import {
+  AlertTriangle,
   Archive,
   Cpu,
   Download,
   FolderOpen,
+  Globe,
   KeyRound,
   RefreshCw,
   RotateCcw,
@@ -12,6 +14,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { ARCHITECTURE_BLUEPRINT } from '../shared/seed';
+import { compareBuildParity, getEmbeddedBuildInfo, type BackendHealthInfo } from '../shared/buildInfo';
 import type { ClientConfigSnapshot, SettingSourceStatus, SupportedLanguage } from '../shared/configTypes';
 import type { AppUpdateState, OpenJarvisState, PermissionLevel } from '../shared/types';
 import { formatPermissionLabel } from '../shared/core';
@@ -28,6 +31,7 @@ interface SettingsViewProps {
   updateState?: AppUpdateState | null;
   onUpdateStateChange?: (next: AppUpdateState) => void;
   initialSubTab?: SubTab;
+  backendHealth?: BackendHealthInfo | null;
 }
 
 type SubTab =
@@ -80,6 +84,7 @@ export function SettingsView({
   updateState = null,
   onUpdateStateChange,
   initialSubTab,
+  backendHealth = null,
 }: SettingsViewProps) {
   const [subTab, setSubTab] = useState<SubTab>(initialSubTab ?? 'system');
   React.useEffect(() => {
@@ -94,6 +99,8 @@ export function SettingsView({
   const hw = configSnapshot?.hardware;
   const sw = configSnapshot?.software;
   const sources = configSnapshot?.sources ?? {};
+  const embeddedBuild = getEmbeddedBuildInfo();
+  const buildParity = compareBuildParity(embeddedBuild, backendHealth);
 
   const updateConfigPatch = async (patch: Record<string, unknown>, overrideKeys: string[] = []) => {
     const resp = await apiFetch('/api/config', {
@@ -409,6 +416,13 @@ export function SettingsView({
                   value: cfg?.ai.activeLocalModelId || 'None selected',
                   status: sources['ai.activeLocalModelId']?.source,
                 },
+                {
+                  label: 'Running Backend Build',
+                  value: backendHealth?.buildId
+                    ? `v${backendHealth.version ?? embeddedBuild.version} · ${backendHealth.buildId} (${backendHealth.runtimeMode ?? 'unknown'})`
+                    : `v${embeddedBuild.version} · ${embeddedBuild.buildId}`,
+                  status: backendHealth ? ('detected' as const) : ('default' as const),
+                },
               ].map((row) => {
                 const badge = sourceLabel(row.status);
                 return (
@@ -422,6 +436,12 @@ export function SettingsView({
                 );
               })}
             </dl>
+            {!buildParity.matched && buildParity.reason && (
+              <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-950/25 px-3 py-2 text-xs text-amber-200">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+                <span>{buildParity.reason}</span>
+              </div>
+            )}
           </section>
 
           <section className="rounded-xl border border-slate-800/80 bg-[#0B111C] p-5 space-y-4">
@@ -637,13 +657,53 @@ export function SettingsView({
 
       {/* Permissions Matrix */}
       {subTab === 'security' && (
-        <section className="rounded-xl border border-slate-800/80 bg-[#0B111C] overflow-hidden">
-          <div className="flex items-center justify-between border-b border-slate-800/80 px-5 py-3.5">
-            <h2 className="font-display text-base font-semibold text-slate-100">
-              Central Autonomy Policy (Levels 0–3)
-            </h2>
-            <ShieldCheck className="h-4 w-4 text-cyan-400" />
-          </div>
+        <div className="space-y-4">
+          <section className="rounded-xl border border-slate-800/80 bg-[#0B111C] p-5">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div className="space-y-1 max-w-2xl">
+                <div className="flex items-center gap-2">
+                  <Globe className="h-4 w-4 text-cyan-400" />
+                  <h2 className="font-display text-base font-semibold text-slate-100">
+                    External Web Research &amp; Integration Authorization
+                  </h2>
+                </div>
+                <p className="text-xs leading-relaxed text-slate-400">
+                  Disabled by default to preserve local-first privacy. Enabling allows Jarvis to send search queries and connection tests to explicitly configured external research providers (LangSearch, Tavily, Brave, SearXNG). Encrypted API keys remain local.
+                </p>
+              </div>
+              <label className="flex items-center gap-2.5 rounded-lg border border-slate-700/80 bg-slate-900/70 px-3.5 py-2 text-xs font-medium text-slate-100 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(cfg?.permissions.externalIntegrationsAuthorized)}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    void updateConfigPatch(
+                      {
+                        permissions: {
+                          ...(cfg?.permissions ?? {}),
+                          externalIntegrationsAuthorized: checked,
+                        },
+                      },
+                      ['permissions.externalIntegrationsAuthorized']
+                    );
+                  }}
+                  aria-label="Authorize external web research and integrations"
+                  className="h-4 w-4 accent-cyan-400"
+                />
+                <span>
+                  {cfg?.permissions.externalIntegrationsAuthorized ? 'Authorized' : 'Blocked (Default)'}
+                </span>
+              </label>
+            </div>
+          </section>
+
+          <section className="rounded-xl border border-slate-800/80 bg-[#0B111C] overflow-hidden">
+            <div className="flex items-center justify-between border-b border-slate-800/80 px-5 py-3.5">
+              <h2 className="font-display text-base font-semibold text-slate-100">
+                Central Autonomy Policy (Levels 0–3)
+              </h2>
+              <ShieldCheck className="h-4 w-4 text-cyan-400" />
+            </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead className="border-b border-slate-800/80 text-slate-400">
@@ -692,7 +752,8 @@ export function SettingsView({
               </tbody>
             </table>
           </div>
-        </section>
+          </section>
+        </div>
       )}
 
       {/* Voice Settings */}
@@ -1012,6 +1073,7 @@ export function SettingsView({
         <UpdatesPanel
           updateState={updateState}
           onStateChange={(next) => onUpdateStateChange?.(next)}
+          backendHealth={backendHealth}
         />
       )}
 

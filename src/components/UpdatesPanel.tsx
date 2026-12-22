@@ -10,10 +10,12 @@ import {
   X,
 } from 'lucide-react';
 import type { AppUpdatePrefs, AppUpdateState } from '../shared/types';
+import { compareBuildParity, getEmbeddedBuildInfo, type BackendHealthInfo } from '../shared/buildInfo';
 
 interface UpdatesPanelProps {
   updateState: AppUpdateState | null;
   onStateChange: (next: AppUpdateState) => void;
+  backendHealth?: BackendHealthInfo | null;
 }
 
 function formatBytes(bytes: number | null | undefined): string {
@@ -43,29 +45,56 @@ function modeBadge(mode: AppUpdateState['installMode']): { label: string; classN
   }
 }
 
-export function UpdatesPanel({ updateState, onStateChange }: UpdatesPanelProps) {
+export function UpdatesPanel({ updateState, onStateChange, backendHealth }: UpdatesPanelProps) {
   const bridge = typeof window !== 'undefined' ? window.jarvisDesktop : undefined;
   const [busy, setBusy] = useState(false);
   const [confirmInstall, setConfirmInstall] = useState(false);
   const [feedback, setFeedback] = useState<{ text: string; tone: 'ok' | 'amber' | 'rose' } | null>(null);
+  const embeddedBuild = getEmbeddedBuildInfo();
+  const parity = compareBuildParity(embeddedBuild, backendHealth);
 
   if (!bridge) {
     return (
-      <section className="max-w-3xl rounded-xl border border-slate-800/80 bg-[#0B111C] p-5 space-y-3">
-        <h2 className="font-display text-base font-semibold text-slate-100">Application Updates</h2>
-        <p className="text-xs text-slate-400">
-          In-app updates from GitHub Releases (<span className="font-mono">DFPereira2009/Jarvis</span>) are only available inside the packaged Windows desktop application.
-        </p>
-        <a
-          href="https://github.com/DFPereira2009/Jarvis/releases"
-          target="_blank"
-          rel="noopener noreferrer"
-          className="inline-flex items-center gap-1.5 rounded-lg border border-sky-400/35 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20"
-        >
-          View Releases on GitHub
-          <ExternalLink className="h-3.5 w-3.5" />
-        </a>
-      </section>
+      <div className="max-w-3xl space-y-4">
+        <section className="rounded-xl border border-slate-800/80 bg-[#0B111C] p-5 space-y-3">
+          <h2 className="font-display text-base font-semibold text-slate-100">Runtime &amp; Build Parity</h2>
+          <dl className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 text-xs">
+            <div className="rounded-lg border border-slate-800 bg-[#06090F] p-3">
+              <dt className="text-slate-400">Backend Build</dt>
+              <dd className="mt-1 font-mono text-slate-100">
+                v{backendHealth?.version ?? embeddedBuild.version} · {backendHealth?.buildId ?? 'unknown'}
+              </dd>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-[#06090F] p-3">
+              <dt className="text-slate-400">Frontend Build</dt>
+              <dd className="mt-1 font-mono text-slate-100">
+                v{embeddedBuild.version} · {embeddedBuild.buildId}
+              </dd>
+            </div>
+          </dl>
+          {!parity.matched && parity.reason && (
+            <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+              <span>{parity.reason}</span>
+            </div>
+          )}
+        </section>
+        <section className="rounded-xl border border-slate-800/80 bg-[#0B111C] p-5 space-y-3">
+          <h2 className="font-display text-base font-semibold text-slate-100">Application Updates</h2>
+          <p className="text-xs text-slate-400">
+            In-app updates from GitHub Releases (<span className="font-mono">DFPereira2009/Jarvis</span>) are only available inside the packaged Windows desktop application.
+          </p>
+          <a
+            href="https://github.com/DFPereira2009/Jarvis/releases"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-400/35 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20"
+          >
+            View Releases on GitHub
+            <ExternalLink className="h-3.5 w-3.5" />
+          </a>
+        </section>
+      </div>
     );
   }
 
@@ -197,6 +226,35 @@ export function UpdatesPanel({ updateState, onStateChange }: UpdatesPanelProps) 
             </div>
           </div>
         </div>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 text-xs">
+          <div className="rounded-lg border border-slate-800 bg-[#06090F] p-3">
+            <div className="text-slate-400">Running Backend Build</div>
+            <div className="mt-1 font-mono text-xs text-slate-200">
+              v{backendHealth?.version ?? '—'} · {backendHealth?.buildId ?? 'unknown'}
+            </div>
+            <div className="mt-0.5 font-mono text-[10px] text-slate-400">
+              {backendHealth?.builtAt ? new Date(backendHealth.builtAt).toLocaleString('pt-PT') : '—'}
+              {backendHealth?.runtimeMode ? ` · ${backendHealth.runtimeMode}` : ''}
+            </div>
+          </div>
+          <div className="rounded-lg border border-slate-800 bg-[#06090F] p-3">
+            <div className="text-slate-400">Frontend Bundle Build</div>
+            <div className="mt-1 font-mono text-xs text-slate-200">
+              v{embeddedBuild.version} · {embeddedBuild.buildId}
+            </div>
+            <div className="mt-0.5 font-mono text-[10px] text-slate-400">
+              {new Date(embeddedBuild.builtAt).toLocaleString('pt-PT')}
+            </div>
+          </div>
+        </div>
+
+        {!parity.matched && parity.reason && (
+          <div className="flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-950/30 px-4 py-2.5 text-xs text-amber-200">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+            <span>{parity.reason}</span>
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center gap-2">
           <button

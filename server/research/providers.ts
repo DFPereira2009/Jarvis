@@ -5,6 +5,7 @@ import type {
   SearchProviderOptions,
 } from '../../src/shared/types';
 import { MemoryDatabase } from '../memory/db';
+import { isCurrentNewsQuery } from './decision';
 import {
   sanitizeLangSearchOptions,
   searchLangSearch,
@@ -720,7 +721,17 @@ export class SearchProviderRegistry {
       };
     }
 
-    const providers = this.listProviders().filter((p) => p.enabled && p.configured);
+    const allProviders = this.listProviders().filter((p) => p.enabled && p.configured);
+    const timeSensitiveNews =
+      options?.freshness === 'oneDay' ||
+      options?.freshness === 'oneWeek' ||
+      isCurrentNewsQuery(cleanQuery);
+    const skippedWikipediaForNews =
+      timeSensitiveNews && allProviders.some((p) => p.id === 'wikipedia');
+    const providers = timeSensitiveNews
+      ? allProviders.filter((p) => p.id !== 'wikipedia')
+      : allProviders;
+
     const errors: Array<{ provider: string; error: string }> = [];
     const seenUrls = new Set<string>();
     const combined: SearchResultHit[] = [];
@@ -754,6 +765,14 @@ export class SearchProviderRegistry {
         // Return once primary provider yields strong results, unless < 2 results
         if (combined.length >= Math.min(3, maxResults)) break;
       }
+    }
+
+    if (skippedWikipediaForNews && combined.length === 0 && errors.length === 0) {
+      errors.push({
+        provider: 'wikipedia',
+        error:
+          'Skipped static Wikipedia fallback for current-news query; configure and enable LangSearch, Tavily, Brave, or SearXNG.',
+      });
     }
 
     // Prioritize official/academic sources before community discussions

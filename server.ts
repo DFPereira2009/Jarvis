@@ -36,7 +36,7 @@ import {
   formatRetrievedMemoryForPrompt,
   retrieveHybridMemories,
 } from './server/memory/retrieval';
-import { classifyResearchNeed } from './server/research/decision';
+import { classifyResearchNeed, inferSearchFreshness } from './server/research/decision';
 import { SearchProviderRegistry } from './server/research/providers';
 import {
   formatResearchBlockedContext,
@@ -68,6 +68,8 @@ import {
 } from './server/ai';
 import {
   getCloudProviderAdapter,
+  getNvidiaAdapter,
+  getOpenRouterAdapter,
   setNvidiaBaseUrlResolver,
   setNvidiaSecretResolver,
   setOpenRouterSecretResolver,
@@ -117,6 +119,7 @@ import {
   validateVoiceSettingsPatch,
 } from './server/security/validation';
 import { classifyActionRisk, resolveModelProviderId, selectModelRoute } from './src/shared/core';
+import { getEmbeddedBuildInfo } from './src/shared/buildInfo';
 import { ARCHITECTURE_BLUEPRINT } from './src/shared/seed';
 import type {
   AgentProfile,
@@ -468,7 +471,7 @@ function syncStoreWithConfig(cfg: JarvisConfig): void {
     draft.routingConfig.ollamaUrl = cfg.ai.ollamaUrl;
     draft.routingConfig.selectionMode = cfg.ai.selectionMode ?? 'auto';
     draft.routingConfig.manualModelId = cfg.ai.manualModelId ?? '';
-    draft.routingConfig.manualProvider = cfg.ai.manualProvider ?? 'ollama';
+    draft.routingConfig.manualProvider = cfg.ai.manualProvider ?? null;
     draft.routingConfig.nvidiaBaseUrl = cfg.ai.nvidiaBaseUrl;
     draft.routingConfig.ollamaKeepAlive = cfg.ai.ollamaKeepAlive ?? '5m';
     draft.routingConfig.defaultContextWindow = cfg.ai.defaultContextWindow ?? 8192;
@@ -498,10 +501,16 @@ void configManager
 
 // --- Public Endpoints (Health, Auth Bootstrap/Login/Logout, Companion Pairing Redemption) ---
 app.get('/api/health', (_req, res) => {
+  const buildInfo = getEmbeddedBuildInfo();
   res.json({
     ok: true,
     status: 'ready',
     app: 'Jarvis',
+    version: buildInfo.version,
+    buildId: buildInfo.buildId,
+    builtAt: buildInfo.builtAt,
+    gitSha: buildInfo.gitSha,
+    runtimeMode: isProduction ? 'production' : 'development',
     pid: process.pid,
     uptimeSeconds: Math.round(process.uptime()),
     memoryEngine: 'sqlite-fts5',
@@ -803,6 +812,10 @@ app.put('/api/config', (req: AuthenticatedRequest, res) => {
     return;
   }
   const next = configManager.updateUserPreferences(validated.value.patch, validated.value.overrideKeys);
+  if (validated.value.patch.ai && 'nvidiaBaseUrl' in validated.value.patch.ai) {
+    getNvidiaAdapter().resetState();
+    agentModelRouter.clearCache();
+  }
   syncStoreWithConfig(next);
   store.addAudit('Settings', 'config_update', 1, 'allowed', 'Updated universal configuration profile.');
   syncClients();
@@ -945,6 +958,23 @@ app.put('/api/config/secrets', (req: AuthenticatedRequest, res) => {
     } else {
       res.status(400).json({ error: 'Secret value must be a string or null.' });
       return;
+    }
+    if (key === 'nvidiaApiKey' || key === 'openrouterApiKey') {
+      const targetProvider = key === 'nvidiaApiKey' ? 'nvidia' : 'openrouter';
+      if (targetProvider === 'nvidia') {
+        getNvidiaAdapter().resetState();
+      } else {
+        getOpenRouterAdapter().resetState();
+      }
+      store.update((draft) => {
+        for (const m of draft.models) {
+          if (m.provider === 'cloud' && m.providerId === targetProvider) {
+            m.lastError = null;
+          }
+        }
+      });
+      agentModelRouter.clearCache();
+      syncClients();
     }
     void configManager.refreshEnvironmentDetection();
     res.json({ secrets: configManager.secrets.listMetadata() });
@@ -1574,9 +1604,11 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
       });
       researchContextBlock = formatResearchBlockedContext(blockedReason);
     } else {
+      const freshness = inferSearchFreshness(trimmed);
       const report = await researchAgent.runResearch(trimmed, {
         maxSources: 3,
         fetchPages: true,
+        searchOptions: freshness ? { freshness } : undefined,
       });
       const failedEmpty = report.sources.length === 0 && report.unverified.length > 0;
       toolActions.push({
@@ -1691,7 +1723,7 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
         m.lastLatencyMs = aiResult.latencyMs;
         m.lastError = aiResult.error;
       }
-      if (aiResult.errorCode === 'connection_failed') {
+      if (aiResult.errorCode === 'connection_failed' && aiResult.providerId === 'ollama') {
         draft.routingConfig.lastOllamaStatus = 'offline';
         draft.routingConfig.lastOllamaError = aiResult.error;
       }
@@ -2104,7 +2136,14 @@ app.put('/api/models/config', (req: AuthenticatedRequest, res) => {
   }
   store.update((draft) => {
     draft.routingConfig = { ...draft.routingConfig, ...validated.value };
+    if (draft.routingConfig.nvidiaBaseUrl === '') {
+      draft.routingConfig.nvidiaBaseUrl = undefined;
+    }
   });
+
+  if ('nvidiaBaseUrl' in validated.value) {
+    getNvidiaAdapter().resetState();
+  }
 
   const overrideKeys: string[] = [];
   for (const k of Object.keys(validated.value)) {

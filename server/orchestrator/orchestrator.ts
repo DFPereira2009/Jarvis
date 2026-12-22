@@ -3,6 +3,7 @@ import type {
   AgentMessage,
   AgentMessageType,
   AgentProfile,
+  AiProviderId,
   ApprovalRequest,
   OpenJarvisState,
   OrchestratorPolicyConfig,
@@ -12,7 +13,7 @@ import type {
   PermissionLevel,
   ToolExecutionRecord,
 } from '../../src/shared/types';
-import { detectSensitiveData } from '../../src/shared/core';
+import { detectSensitiveData, resolveModelProviderId } from '../../src/shared/core';
 import { generateJarvisReply } from '../ai';
 import type { KnowledgeGraphStore } from '../memory/graph';
 import type { MemoryExtractionQueue } from '../memory/intelligence';
@@ -1862,6 +1863,16 @@ export class AgentOrchestrator {
           routeRes.consentDecision.mode === 'cloud'
             ? liveState.routingConfig.activeCloudModelId || routeRes.route.modelId
             : routeRes.route.modelId;
+        const selectedModelObj = liveState.models.find((m) => m.id === selectedModelId);
+        const selectedProviderId: AiProviderId =
+          routeRes.consentDecision.mode === 'cloud'
+            ? routeRes.route.provider === 'cloud' && routeRes.route.providerId
+              ? routeRes.route.providerId
+              : resolveModelProviderId(
+                  selectedModelObj ?? { id: selectedModelId, provider: 'cloud' },
+                  'openrouter'
+                )
+            : routeRes.route.providerId ?? 'ollama';
 
         const modelRes = await this.modelExecutor({
           state: liveState,
@@ -1869,6 +1880,7 @@ export class AgentOrchestrator {
           agent: stepAgent,
           useProvider:
             routeRes.consentDecision.mode === 'cloud' ? 'cloud' : routeRes.route.provider,
+          providerId: selectedProviderId,
           modelId: selectedModelId,
           extraContext: scopedContext,
           allowCloudFallback: routeRes.consentDecision.mode === 'cloud',

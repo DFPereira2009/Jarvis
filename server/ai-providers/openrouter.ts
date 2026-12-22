@@ -70,6 +70,13 @@ export class OpenRouterProviderAdapter implements AiProviderAdapter {
     return maskKeyHint(this.resolveKey());
   }
 
+  public resetState(): void {
+    this.lastCheckedAt = null;
+    this.lastError = null;
+    this.lastReachable = null;
+    this.cachedModels = [];
+  }
+
   public getSummary(): AiProviderSummary {
     return {
       id: 'openrouter',

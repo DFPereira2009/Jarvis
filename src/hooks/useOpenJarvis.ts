@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { BackendHealthInfo } from '../shared/buildInfo';
 import type { AuthStatusInfo, ClientConfigSnapshot, PrinterProtocolInfo } from '../shared/configTypes';
 import type {
   AiProviderSummary,
@@ -18,6 +19,7 @@ export function useOpenJarvis() {
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [state, setState] = useState<OpenJarvisState | null>(null);
   const [configSnapshot, setConfigSnapshot] = useState<ClientConfigSnapshot | null>(null);
+  const [backendHealth, setBackendHealth] = useState<BackendHealthInfo | null>(null);
   const [printerProtocols, setPrinterProtocols] = useState<PrinterProtocolInfo[]>([]);
   const [metrics, setMetrics] = useState<SystemMetrics | null>(null);
   const [printers, setPrinters] = useState<PrinterRuntimeSnapshot[]>([]);
@@ -82,9 +84,22 @@ export function useOpenJarvis() {
     }
   }, [clearProtectedState]);
 
+  const refreshHealth = useCallback(async (): Promise<BackendHealthInfo | null> => {
+    try {
+      const resp = await apiFetch('/api/health');
+      if (!resp.ok) return null;
+      const data = (await resp.json()) as BackendHealthInfo;
+      setBackendHealth(data);
+      return data;
+    } catch {
+      return null;
+    }
+  }, []);
+
   useEffect(() => {
     void refreshAuthStatus();
-  }, [refreshAuthStatus]);
+    void refreshHealth();
+  }, [refreshAuthStatus, refreshHealth]);
 
   useEffect(() => {
     return onUnauthorized((reason) => {
@@ -776,6 +791,8 @@ export function useOpenJarvis() {
     configSnapshot,
     setConfigSnapshot,
     refreshConfig: fetchConfig,
+    backendHealth,
+    refreshHealth,
     printerProtocols,
     metrics,
     printers,

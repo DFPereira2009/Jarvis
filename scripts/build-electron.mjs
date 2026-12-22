@@ -158,6 +158,32 @@ function assertCleanServerBundle() {
     );
   }
 
+  const buildMetaFile = path.join(ROOT_DIR, 'src', 'shared', 'build-info.generated.ts');
+  if (fs.existsSync(buildMetaFile)) {
+    const metaText = fs.readFileSync(buildMetaFile, 'utf-8');
+    const idMatch = metaText.match(/buildId:\s*['"]([^'"]+)['"]/);
+    if (idMatch) {
+      const expectedBuildId = idMatch[1];
+      if (!serverCode.includes(expectedBuildId)) {
+        throw new Error(
+          `Build parity error: dist-server/server.mjs does not contain expected buildId "${expectedBuildId}". Run "npm run build" cleanly.`
+        );
+      }
+      const distAssetsDir = path.join(DIST_DIR, 'assets');
+      if (fs.existsSync(distAssetsDir)) {
+        const jsFiles = fs.readdirSync(distAssetsDir).filter((f) => f.endsWith('.js'));
+        const foundInFrontend = jsFiles.some((file) =>
+          fs.readFileSync(path.join(distAssetsDir, file), 'utf-8').includes(expectedBuildId)
+        );
+        if (!foundInFrontend) {
+          throw new Error(
+            `Build parity error: dist/assets does not contain expected buildId "${expectedBuildId}". Frontend and backend bundles are out of sync; run "npm run build".`
+          );
+        }
+      }
+    }
+  }
+
   console.log(
     `==> Verified dist/index.html and dist-server/server.mjs (${sizeKb} KB, ${externalImports.size} staged runtime pkg(s))`
   );

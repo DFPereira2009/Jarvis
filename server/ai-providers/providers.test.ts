@@ -20,8 +20,10 @@ import { generateJarvisReply, generateOllamaCompletion } from '../ai';
 import { detectGpuInfo } from '../system/hardware-detection';
 import { ConfigManager } from '../config/config-manager';
 import { AgentModelRouter } from '../orchestrator/model-router';
+import { OrchestratorPlanner } from '../orchestrator/planner';
 import { CloudConsentManager } from '../security/consent';
-import { validateRoutingConfigPatch } from '../security/validation';
+import { validateConfigPatch, validateRoutingConfigPatch } from '../security/validation';
+import { compareBuildParity, getEmbeddedBuildInfo } from '../../src/shared/buildInfo';
 import { resolveModelProviderId, selectModelRoute } from '../../src/shared/core';
 import { createInitialState } from '../../src/shared/seed';
 
@@ -678,5 +680,196 @@ test('NVIDIA end-to-end generateJarvisReply supports key lookup, streaming, abor
     await srv.close();
   }
 });
+
+test('Phase 5: validateConfigPatch & validateRoutingConfigPatch stay synchronized, preserve blocked NVIDIA providerId, reset adapter state, and check build parity', async () => {
+  const validPatch = validateConfigPatch({
+    patch: {
+      ai: {
+        selectionMode: 'manual',
+        manualProvider: 'nvidia',
+        manualModelId: 'nvidia:meta/llama-3.1-70b-instruct',
+        nvidiaBaseUrl: 'https://integrate.api.nvidia.com/v1/',
+        ollamaKeepAlive: '10m',
+        defaultContextWindow: 16384,
+      },
+    },
+    overrideKeys: ['ai.selectionMode', 'ai.manualProvider', 'ai.nvidiaBaseUrl'],
+  });
+  assert.equal(validPatch.ok, true);
+  if (validPatch.ok) {
+    assert.equal(validPatch.value.patch.ai?.manualProvider, 'nvidia');
+    assert.equal(validPatch.value.patch.ai?.nvidiaBaseUrl, 'https://integrate.api.nvidia.com/v1');
+  }
+
+  const clearNvidiaUrl = validateRoutingConfigPatch({ nvidiaBaseUrl: '' });
+  assert.equal(clearNvidiaUrl.ok, true);
+  if (clearNvidiaUrl.ok) {
+    assert.equal(clearNvidiaUrl.value.nvidiaBaseUrl, '');
+  }
+
+  assert.equal(
+    validateConfigPatch({ patch: { ai: { manualProvider: 'unknown-vendor' } } }).ok,
+    false
+  );
+  assert.equal(
+    validateConfigPatch({ patch: { ai: { unexpectedKey: 1 } } }).ok,
+    false
+  );
+  assert.equal(
+    validateRoutingConfigPatch({ unexpectedKey: 1 }).ok,
+    false
+  );
+
+  // Blocked NVIDIA routes must preserve providerId: 'nvidia' rather than collapsing to generic 'cloud'
+  const state = createInitialState();
+  syncCloudProviderModelsIntoState(state, 'nvidia', [
+    {
+      id: 'nvidia:meta/llama-3.1-70b-instruct',
+      name: 'Llama 3.1 70B Instruct',
+      family: 'meta',
+      provider: 'cloud',
+      providerId: 'nvidia',
+      sizeGb: 0,
+      vramRequiredGb: 0,
+      ramRequiredGb: 0,
+      strengths: ['cloud', 'chat'],
+      quantization: 'API',
+      contextLength: 131072,
+      installed: true,
+      loaded: false,
+      status: 'ready',
+    },
+  ]);
+
+  const blockedPolicy = selectModelRoute(
+    'Analyze NVIDIA NIM response',
+    state.models,
+    {
+      ...state.routingConfig,
+      selectionMode: 'manual',
+      cloudEnabled: false,
+      manualProvider: 'nvidia',
+      manualModelId: 'nvidia:meta/llama-3.1-70b-instruct',
+    },
+    { consentGranted: false }
+  );
+  assert.equal(blockedPolicy.provider, 'blocked');
+  assert.equal(blockedPolicy.providerId, 'nvidia');
+
+  const missingManualModel = selectModelRoute(
+    'Missing model check',
+    state.models,
+    {
+      ...state.routingConfig,
+      selectionMode: 'manual',
+      cloudEnabled: true,
+      manualProvider: 'nvidia',
+      manualModelId: 'nvidia:does-not-exist/model',
+    },
+    { consentGranted: true }
+  );
+  assert.equal(missingManualModel.provider, 'blocked');
+  assert.equal(missingManualModel.providerId, 'nvidia');
+
+  // OrchestratorPlanner forwards providerId: 'nvidia' to modelExecutor
+  let capturedPlannerProviderId: string | undefined;
+  let capturedPlannerModelId: string | undefined;
+  const planner = new OrchestratorPlanner({
+    modelRouter: new AgentModelRouter({
+      consentManager: new CloudConsentManager(),
+      prober: async () => ({ reachable: false, endpoint: 'http://127.0.0.1:11434', models: [] }),
+    }),
+    modelExecutor: async (params) => {
+      capturedPlannerProviderId = params.providerId;
+      capturedPlannerModelId = params.modelId;
+      return {
+        ok: true,
+        executedBy: `${params.providerId}:${params.modelId}`,
+        text: JSON.stringify({
+          mode: 'single-agent',
+          complexity: 'moderate',
+          planReason: 'Use NVIDIA cloud route.',
+          steps: [
+            {
+              id: 'step-1',
+              agentId: 'agent-main',
+              title: 'Answer question',
+              objective: params.prompt,
+              expectedOutput: 'Verified reply',
+              dependsOn: [],
+              depth: 1,
+              toolRequests: [],
+            },
+          ],
+        }),
+      };
+    },
+  });
+
+  state.routingConfig.selectionMode = 'manual';
+  state.routingConfig.cloudEnabled = true;
+  state.routingConfig.requireSensitiveConsent = false;
+  state.routingConfig.manualProvider = 'nvidia';
+  state.routingConfig.manualModelId = 'nvidia:meta/llama-3.1-70b-instruct';
+  state.routingConfig.activeCloudModelId = 'nvidia:meta/llama-3.1-70b-instruct';
+
+  const planRes = await planner.planTask({
+    prompt: 'Design a reliable backup plan and test checklist for Jarvis.',
+    state,
+    coordinator: state.agents[0],
+    policy: {
+      maxDelegationDepth: 2,
+      maxConcurrentSubtasks: 3,
+      maxStepsPerTask: 6,
+      defaultStepTimeoutMs: 25000,
+      defaultMaxIterations: 4,
+      defaultMaxTokens: 1200,
+      allowRetryOnce: true,
+    },
+    principal: { role: 'owner', id: 'owner-1', label: 'Owner' },
+    emergencyStop: false,
+    externalIntegrationsAuthorized: true,
+    useLlmPlanner: true,
+    forceLlmPlanner: true,
+  });
+  assert.equal(planRes.ok, true);
+  assert.equal(capturedPlannerProviderId, 'nvidia');
+  assert.equal(capturedPlannerModelId, 'nvidia:meta/llama-3.1-70b-instruct');
+
+  // NvidiaProviderAdapter.resetState clears cached errors & reachability
+  const errSrv = await withMockHttpServer((_req, res) => {
+    res.statusCode = 401;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ error: { message: 'Invalid NVIDIA key' } }));
+  });
+  try {
+    const adapter = new NvidiaProviderAdapter({
+      getBaseUrl: () => errSrv.url,
+      getApiKey: () => 'nvapi-bad-key',
+    });
+    await adapter.discoverModels();
+    assert.ok(adapter.getLastError());
+    assert.equal(adapter.getLastReachable(), false);
+    adapter.resetState();
+    assert.equal(adapter.getLastError(), null);
+    assert.equal(adapter.getLastReachable(), null);
+  } finally {
+    await errSrv.close();
+  }
+
+  // Build parity comparison detects version & buildId drift cleanly
+  const embedded = getEmbeddedBuildInfo();
+  assert.equal(
+    compareBuildParity(embedded, { version: embedded.version, buildId: embedded.buildId }).matched,
+    true
+  );
+  const mismatch = compareBuildParity(embedded, {
+    version: embedded.version,
+    buildId: 'stale-other-build',
+  });
+  assert.equal(mismatch.matched, false);
+  assert.match(mismatch.reason || '', /mismatch/i);
+});
+
 
 

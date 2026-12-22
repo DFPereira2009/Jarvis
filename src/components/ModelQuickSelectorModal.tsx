@@ -80,7 +80,7 @@ export function ModelQuickSelectorModal({
   // Filter models
   const filteredModels = useMemo(() => {
     return state.models.filter((m) => {
-      const providerId: AiProviderId = m.providerId || (m.provider === 'ollama' ? 'ollama' : 'openrouter');
+      const providerId: AiProviderId = resolveModelProviderId(m);
       if (filterProvider !== 'all' && providerId !== filterProvider) {
         return false;
       }
@@ -102,7 +102,7 @@ export function ModelQuickSelectorModal({
   const providerCounts = useMemo(() => {
     const counts: Record<string, number> = { all: state.models.length, ollama: 0, openrouter: 0, nvidia: 0, gemini: 0 };
     for (const m of state.models) {
-      const p = m.providerId || (m.provider === 'ollama' ? 'ollama' : 'openrouter');
+      const p = resolveModelProviderId(m);
       if (counts[p] !== undefined) {
         counts[p] += 1;
       }
@@ -370,8 +370,7 @@ export function ModelQuickSelectorModal({
             </div>
           ) : (
             filteredModels.map((model) => {
-              const providerId: AiProviderId =
-                model.providerId || (model.provider === 'ollama' ? 'ollama' : 'openrouter');
+              const providerId: AiProviderId = resolveModelProviderId(model);
               const pInfo = PROVIDER_INFO[providerId] || PROVIDER_INFO.ollama;
               const ProviderIcon = pInfo.icon;
               const isCurrent = model.id === activeModelId;

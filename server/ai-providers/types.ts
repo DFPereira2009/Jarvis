@@ -65,6 +65,7 @@ export interface AiProviderAdapter {
   readonly kind: 'local' | 'cloud';
   readonly capabilities: ProviderCapabilities;
   getSummary(): AiProviderSummary;
+  resetState?(): void;
   testConnection(options?: { timeoutMs?: number }): Promise<ProviderTestResult>;
   discoverModels(options?: { timeoutMs?: number }): Promise<{
     ok: boolean;

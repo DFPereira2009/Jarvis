@@ -77,6 +77,7 @@ export default function App() {
     configSnapshot,
     setConfigSnapshot,
     refreshConfig,
+    backendHealth,
     printerProtocols,
     metrics,
     printers,
@@ -111,7 +112,7 @@ export default function App() {
   const { isDesktop, restartBackend } = useDesktopBridge(state);
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('hud');
-  const [settingsInitialTab, setSettingsInitialTab] = useState<'system' | 'updates' | undefined>(undefined);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<'system' | 'security' | 'updates' | undefined>(undefined);
   const [updateState, setUpdateState] = useState<AppUpdateState | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
   const mainRef = useRef<HTMLElement | null>(null);
@@ -667,7 +668,15 @@ export default function App() {
             onConfigRefresh={refreshConfig}
           />
         )}
-        {activeTab === 'research' && <ResearchView />}
+        {activeTab === 'research' && (
+          <ResearchView
+            externalIntegrationsAuthorized={Boolean(configSnapshot?.config.permissions.externalIntegrationsAuthorized)}
+            onOpenSettings={() => {
+              setSettingsInitialTab('security');
+              setActiveTab('settings');
+            }}
+          />
+        )}
         {activeTab === 'devices' && (
           <DevicesView
             state={state}
@@ -688,6 +697,7 @@ export default function App() {
             updateState={updateState}
             onUpdateStateChange={setUpdateState}
             initialSubTab={settingsInitialTab}
+            backendHealth={backendHealth}
           />
         )}
       </main>

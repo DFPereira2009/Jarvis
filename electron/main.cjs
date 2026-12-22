@@ -272,6 +272,7 @@ function ensureBackendManager() {
     devUrl: process.env.JARVIS_DEV_URL || undefined,
     desktopAuthToken: process.env.JARVIS_DESKTOP_BOOTSTRAP_TOKEN || undefined,
     devMode: isDevMode(),
+    expectedVersion: app.getVersion(),
     preferredPort: Number(process.env.JARVIS_DESKTOP_PORT || 3000),
     startupTimeoutMs: 30000,
   });
@@ -327,6 +328,16 @@ async function bootBackend() {
         error: null,
         url: info.url,
         port: info.port,
+        backendBuild: info.health
+          ? {
+              version: info.health.version || null,
+              buildId: info.health.buildId || null,
+              builtAt: info.health.builtAt || null,
+              gitSha: info.health.gitSha || null,
+              runtimeMode: info.health.runtimeMode || null,
+            }
+          : null,
+        buildMismatchWarning: manager.buildMismatchWarning || null,
         logs: manager.getLogsTail(12),
       });
 

@@ -1316,3 +1316,34 @@ test('release: downgrade guard and required updater artifact verification', asyn
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('build-parity: generate-build-info emits unique metadata and BackendManager detects version drift', async () => {
+  const buildMod = await import(pathToFileURL(path.join(ROOT_DIR, 'scripts', 'generate-build-info.mjs')).href);
+  const rootPkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf-8'));
+
+  const infoA = buildMod.generateBuildInfo({ writeFile: false });
+  const infoB = buildMod.generateBuildInfo({ writeFile: false });
+  assert.equal(infoA.version, rootPkg.version);
+  assert.ok(infoA.buildId && infoA.buildId.length >= 6);
+  assert.ok(infoB.buildId && infoB.buildId.length >= 6);
+  assert.notEqual(infoA.buildId, infoB.buildId);
+  assert.ok(!Number.isNaN(Date.parse(infoA.builtAt)));
+
+  const manager = new BackendManager({
+    expectedVersion: '9.9.9',
+    devMode: false,
+  });
+  const warn = manager.evaluateHealthParity({
+    ok: true,
+    status: 'ready',
+    version: infoA.version,
+    buildId: infoA.buildId,
+    builtAt: infoA.builtAt,
+    runtimeMode: 'production',
+  });
+  assert.match(warn, /differs from running backend/i);
+  assert.equal(manager.lastHealth.buildId, infoA.buildId);
+  assert.ok(manager.getLogsTail(5).some((line) => line.includes('[BUILD]') && line.includes(infoA.buildId)));
+  assert.ok(manager.getLogsTail(5).some((line) => line.includes('[BUILD_WARN]')));
+});
+

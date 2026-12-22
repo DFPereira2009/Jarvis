@@ -1,5 +1,6 @@
 import type {
   AgentProfile,
+  AiProviderId,
   OpenJarvisState,
   OrchestratorPolicyConfig,
   OrchestratorStep,
@@ -8,8 +9,10 @@ import type {
   PlannerMode,
   OrchestratorTaskComplexity,
 } from '../../src/shared/types';
+import { resolveModelProviderId } from '../../src/shared/core';
 import { generateJarvisReply } from '../ai';
 import { isPlainObject } from '../config/config-schema';
+import { classifyResearchNeed } from '../research/decision';
 import {
   evaluatePermission,
   isRegisteredCanonicalTool,
@@ -52,6 +55,7 @@ export type AgentModelExecutor = (params: {
   prompt: string;
   agent: AgentProfile;
   useProvider: 'ollama' | 'cloud' | 'blocked';
+  providerId?: AiProviderId;
   modelId: string;
   extraContext?: string;
   allowCloudFallback?: boolean;
@@ -628,7 +632,11 @@ export class OrchestratorPlanner {
     this.plannerTimeoutMs = options.plannerTimeoutMs ?? 5000;
   }
 
-  public inferDefaultToolRequests(agent: AgentProfile, prompt: string): PlannedToolRequest[] {
+  public inferDefaultToolRequests(
+    agent: AgentProfile,
+    prompt: string,
+    options?: { externalIntegrationsAuthorized?: boolean }
+  ): PlannedToolRequest[] {
     const out: PlannedToolRequest[] = [];
     const lower = prompt.toLowerCase();
     const allow = new Set(agent.tools);
@@ -662,9 +670,11 @@ export class OrchestratorPlanner {
       });
     }
 
+    const researchDecision = classifyResearchNeed(prompt);
     if (
+      options?.externalIntegrationsAuthorized !== false &&
       allow.has('web_research') &&
-      /\b(web|search online|latest|current version|internet|official docs|lookup)\b/i.test(lower)
+      researchDecision.needsWeb
     ) {
       out.push({
         tool: 'web_research',
@@ -681,11 +691,13 @@ export class OrchestratorPlanner {
     agents: AgentProfile[];
     coordinator: AgentProfile;
     policy: OrchestratorPolicyConfig;
+    externalIntegrationsAuthorized?: boolean;
   }): ExecutionPlanDraft {
     const prompt = params.prompt.trim();
     const lower = prompt.toLowerCase();
     const complexity = estimateTaskComplexity(prompt);
     const { agents, coordinator, policy } = params;
+    const toolOpts = { externalIntegrationsAuthorized: params.externalIntegrationsAuthorized };
 
     if (params.preferredAgentId && params.preferredAgentId !== coordinator.id) {
       const target = agents.find((a) => a.id === params.preferredAgentId) ?? coordinator;
@@ -702,7 +714,7 @@ export class OrchestratorPlanner {
             objective: prompt,
             expectedOutput: 'Concise specialist solution grounded in verified local context.',
             depth: 1,
-            toolRequests: this.inferDefaultToolRequests(target, prompt),
+            toolRequests: this.inferDefaultToolRequests(target, prompt, toolOpts),
           },
         ],
       };
@@ -722,7 +734,7 @@ export class OrchestratorPlanner {
             objective: prompt,
             expectedOutput: 'Direct, accurate answer in user preferred language.',
             depth: 1,
-            toolRequests: this.inferDefaultToolRequests(coordinator, prompt),
+            toolRequests: this.inferDefaultToolRequests(coordinator, prompt, toolOpts),
           },
         ],
       };
@@ -834,7 +846,7 @@ export class OrchestratorPlanner {
             objective: prompt,
             expectedOutput: 'Clear and verified response.',
             depth: 1,
-            toolRequests: this.inferDefaultToolRequests(coordinator, prompt),
+            toolRequests: this.inferDefaultToolRequests(coordinator, prompt, toolOpts),
           },
         ],
       };
@@ -855,7 +867,7 @@ export class OrchestratorPlanner {
             objective: prompt,
             expectedOutput: matchedDomains[0].expectedOutput,
             depth: 1,
-            toolRequests: this.inferDefaultToolRequests(specialist, prompt),
+            toolRequests: this.inferDefaultToolRequests(specialist, prompt, toolOpts),
           },
         ],
       };
@@ -872,7 +884,7 @@ export class OrchestratorPlanner {
         expectedOutput: d.expectedOutput,
         dependsOn: [],
         depth: 1,
-        toolRequests: this.inferDefaultToolRequests(specialist, prompt),
+        toolRequests: this.inferDefaultToolRequests(specialist, prompt, toolOpts),
       };
     });
 
@@ -1022,6 +1034,16 @@ export class OrchestratorPlanner {
             routeRes.consentDecision.mode === 'cloud'
               ? params.state.routingConfig.activeCloudModelId || routeRes.route.modelId
               : routeRes.route.modelId;
+          const selectedModelObj = params.state.models.find((m) => m.id === selectedModelId);
+          const selectedProviderId: AiProviderId =
+            routeRes.consentDecision.mode === 'cloud'
+              ? routeRes.route.provider === 'cloud' && routeRes.route.providerId
+                ? routeRes.route.providerId
+                : resolveModelProviderId(
+                    selectedModelObj ?? { id: selectedModelId, provider: 'cloud' },
+                    'openrouter'
+                  )
+              : routeRes.route.providerId ?? 'ollama';
 
           const plannerPrompt = `Decompose and route this Jarvis user request into a valid JSON execution DAG:\n"${params.prompt}"`;
           const llmRes = await this.modelExecutor({
@@ -1030,6 +1052,7 @@ export class OrchestratorPlanner {
             agent: params.coordinator,
             useProvider:
               routeRes.consentDecision.mode === 'cloud' ? 'cloud' : routeRes.route.provider,
+            providerId: selectedProviderId,
             modelId: selectedModelId,
             allowCloudFallback: routeRes.consentDecision.mode === 'cloud',
             signal: params.signal,
@@ -1090,6 +1113,7 @@ export class OrchestratorPlanner {
       agents: params.state.agents,
       coordinator: params.coordinator,
       policy: params.policy,
+      externalIntegrationsAuthorized: params.externalIntegrationsAuthorized,
     });
     const validatedHeuristic = validateOrchestratorPlan({
       draft: heuristicDraft,

@@ -12,6 +12,7 @@ import { formatRetrievedMemoryForPrompt, retrieveHybridMemories } from '../memor
 import { runOptimizerAction } from '../optimizer';
 import type { PrinterManager } from '../printers/manager';
 import type { ResearchAgentService } from '../research/agent';
+import { inferSearchFreshness } from '../research/decision';
 import type { ApprovalExecutionEngine } from '../security/approvals';
 import type { ExecutionControlManager } from '../security/execution-control';
 import { DATA_DIR, getRealSystemMetrics, type LocalStore } from '../store';
@@ -437,11 +438,13 @@ export function registerCanonicalToolHandlers(opts: RegisterCanonicalToolsOption
   toolRunner.registerHandler('web_research', async ({ args, signal }) => {
     const query = String(args.query || '');
     const maxSources = Number(args.maxSources || 3);
+    const freshness = inferSearchFreshness(query);
     const report = await raceWithAbort(
       researchAgent.runResearch(query, {
         forceWeb: true,
         maxSources,
         fetchPages: true,
+        searchOptions: freshness ? { freshness } : undefined,
         signal,
       }),
       signal,
@@ -669,18 +672,24 @@ export function registerCanonicalToolHandlers(opts: RegisterCanonicalToolsOption
   });
 
   automationEngine.registerHandler('web_research', async ({ node, signal }) => {
+    const autoQuery = node.detail || node.label;
+    const freshness = inferSearchFreshness(autoQuery);
     const report = await raceWithAbort(
-      researchAgent.runResearch(node.detail || node.label, {
+      researchAgent.runResearch(autoQuery, {
         maxSources: 2,
         fetchPages: true,
+        searchOptions: freshness ? { freshness } : undefined,
         signal,
       }),
       signal,
       'automation:web_research'
     );
+    const failedEmpty = report.sources.length === 0 && report.unverified.length > 0;
     return {
-      ok: true,
-      detail: `Retrieved ${report.sources.length} public web source(s) (${report.providersUsed.join(', ') || 'none'}).`,
+      ok: !failedEmpty,
+      detail: failedEmpty
+        ? `Web research returned 0 source(s): ${report.unverified[0]}`
+        : `Retrieved ${report.sources.length} public web source(s) (${report.providersUsed.join(', ') || 'none'}).`,
     };
   });
 

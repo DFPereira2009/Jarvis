@@ -40,6 +40,42 @@ export function isHostHardwareTelemetryQuery(query: string): boolean {
   return HARDWARE_NOUNS.test(q) && HOST_STATE_MARKERS.test(q);
 }
 
+export function isCurrentNewsQuery(query: string): boolean {
+  const q = query.trim();
+  if (!q || isHostHardwareTelemetryQuery(q)) return false;
+  return (
+    NEWS_QUERY_OVERRIDE.test(q) ||
+    /(?<![\p{L}\p{N}_])(today|hoje|yesterday|ontem|this week|esta semana|right now|agora)(?![\p{L}\p{N}_])/iu.test(
+      q
+    )
+  );
+}
+
+export function inferSearchFreshness(
+  query: string
+): 'oneDay' | 'oneWeek' | 'oneMonth' | undefined {
+  const q = query.trim();
+  if (!q || isHostHardwareTelemetryQuery(q)) return undefined;
+  if (
+    /(?<![\p{L}\p{N}_])(today|hoje|right now|agora|yesterday|ontem|breaking|headlines?|manchetes?|happened yesterday|aconteceu ontem|noticias de hoje|notícias de hoje|latest news|ultimas noticias|últimas notícias)(?![\p{L}\p{N}_])/iu.test(
+      q
+    )
+  ) {
+    return 'oneDay';
+  }
+  if (
+    /(?<![\p{L}\p{N}_])(this week|esta semana|recent|recently|novidades|atualidades|acontecimentos|news|noticia|notícia|noticias|notícias)(?![\p{L}\p{N}_])/iu.test(
+      q
+    )
+  ) {
+    return 'oneWeek';
+  }
+  if (CURRENT_TIME_MARKERS.test(q)) {
+    return 'oneMonth';
+  }
+  return undefined;
+}
+
 function buildSubQueries(query: string, mode: ResearchDecision['mode']): string[] {
   const cleaned = query.replace(/[?!.]+$/g, '').trim();
   if (!cleaned) return [];

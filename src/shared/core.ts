@@ -264,8 +264,16 @@ export function selectModelRoute(
         : config.activeLocalModelId);
 
     if (!manualId) {
+      const configuredProviderId: AiProviderId | undefined =
+        config.manualProvider === 'ollama' ||
+        config.manualProvider === 'openrouter' ||
+        config.manualProvider === 'nvidia' ||
+        config.manualProvider === 'gemini'
+          ? config.manualProvider
+          : undefined;
       return {
         provider: 'blocked',
+        ...(configuredProviderId ? { providerId: configuredProviderId } : {}),
         modelId: 'none',
         modelName: 'No manual model selected',
         complexity,
@@ -281,8 +289,27 @@ export function selectModelRoute(
 
     const manualModel = models.find((m) => m.id === manualId);
     if (!manualModel) {
+      const inferredProviderId: AiProviderId =
+        config.manualProvider === 'ollama' ||
+        config.manualProvider === 'openrouter' ||
+        config.manualProvider === 'nvidia' ||
+        config.manualProvider === 'gemini'
+          ? config.manualProvider
+          : resolveModelProviderId(
+              {
+                id: manualId,
+                provider:
+                  manualId.startsWith('nvidia:') ||
+                  manualId.startsWith('openrouter:') ||
+                  manualId.startsWith('gemini-')
+                    ? 'cloud'
+                    : 'ollama',
+              },
+              'ollama'
+            );
       return {
         provider: 'blocked',
+        providerId: inferredProviderId,
         modelId: manualId,
         modelName: manualId,
         complexity,
@@ -300,6 +327,7 @@ export function selectModelRoute(
       if (config.lastOllamaStatus === 'offline' || manualModel.availabilityStatus === 'offline') {
         return {
           provider: 'blocked',
+          providerId: 'ollama',
           modelId: manualModel.id,
           modelName: manualModel.name,
           complexity,
@@ -315,6 +343,7 @@ export function selectModelRoute(
       if (!manualModel.installed) {
         return {
           provider: 'blocked',
+          providerId: 'ollama',
           modelId: manualModel.id,
           modelName: manualModel.name,
           complexity,
@@ -350,9 +379,11 @@ export function selectModelRoute(
     }
 
     // Manual cloud model
+    const manualCloudProviderId = resolveModelProviderId(manualModel, 'openrouter');
     if (!config.cloudEnabled) {
       return {
         provider: 'blocked',
+        providerId: manualCloudProviderId,
         modelId: manualModel.id,
         modelName: manualModel.name,
         complexity,
@@ -369,6 +400,7 @@ export function selectModelRoute(
     if (config.requireSensitiveConsent && sensitiveDetected.length > 0 && !options.consentGranted) {
       return {
         provider: 'blocked',
+        providerId: manualCloudProviderId,
         modelId: manualModel.id,
         modelName: manualModel.name,
         complexity,
@@ -381,8 +413,6 @@ export function selectModelRoute(
         estimatedVramGb: 0,
       };
     }
-
-    const manualCloudProviderId = resolveModelProviderId(manualModel, 'openrouter');
     return {
       provider: 'cloud',
       providerId: manualCloudProviderId,
@@ -432,6 +462,7 @@ export function selectModelRoute(
     if (preferred.provider === 'cloud' && !config.cloudEnabled) {
       return {
         provider: 'blocked',
+        providerId: resolveModelProviderId(preferred, 'openrouter'),
         modelId: preferred.id,
         modelName: preferred.name,
         complexity,
@@ -513,9 +544,11 @@ export function selectModelRoute(
     };
   }
 
+  const cloudProviderId = resolveModelProviderId(cloudModel, 'openrouter');
   if (config.requireSensitiveConsent && sensitiveDetected.length > 0 && !options.consentGranted) {
     return {
       provider: 'blocked',
+      providerId: cloudProviderId,
       modelId: cloudModel.id,
       modelName: cloudModel.name,
       complexity,
@@ -529,7 +562,6 @@ export function selectModelRoute(
     };
   }
 
-  const cloudProviderId = resolveModelProviderId(cloudModel, 'openrouter');
   return {
     provider: 'cloud',
     providerId: cloudProviderId,

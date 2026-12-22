@@ -123,6 +123,10 @@ function migrateLegacyStoreState(state: OpenJarvisState): boolean {
         agent.tools = [...seedAgent.tools];
         changed = true;
       }
+      if (agent.id === 'agent-main' && !agent.tools.includes('web_research')) {
+        agent.tools = [...agent.tools, 'web_research'];
+        changed = true;
+      }
     }
   }
   for (const msg of state.messages) {

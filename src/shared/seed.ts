@@ -292,7 +292,7 @@ export function createInitialState(): OpenJarvisState {
         systemPrompt: 'Coordinate requests accurately. Answer simple queries directly and delegate only multi-domain or specialized tasks.',
         modelId: 'qwen2.5:7b-instruct-q4_K_M',
         maxPermissionLevel: 2,
-        tools: ['read_system_metrics', 'retrieve_memory', 'memory_save', 'create_task', 'create_note', 'notify_local', 'run_agent', 'run_automation'],
+        tools: ['read_system_metrics', 'retrieve_memory', 'web_research', 'memory_save', 'create_task', 'create_note', 'notify_local', 'run_agent', 'run_automation'],
         enabled: true,
         timeoutMs: 25000,
         maxIterations: 4,

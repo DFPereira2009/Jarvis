@@ -60,7 +60,15 @@ function tierBadgeClass(tier: ResearchSourceRecord['qualityTier']): string {
   }
 }
 
-export function ResearchView() {
+interface ResearchViewProps {
+  externalIntegrationsAuthorized?: boolean;
+  onOpenSettings?: () => void;
+}
+
+export function ResearchView({
+  externalIntegrationsAuthorized = true,
+  onOpenSettings,
+}: ResearchViewProps = {}) {
   const [query, setQuery] = useState('');
   const [projectKey, setProjectKey] = useState('');
   const [forceWeb, setForceWeb] = useState(false);
@@ -426,14 +434,26 @@ export function ResearchView() {
 
   const handleCheckProvider = async (id: SearchProviderId) => {
     setCheckingProvider(id);
+    setFeedback(null);
     try {
       const resp = await apiFetch(`/api/research/providers/${encodeURIComponent(id)}/check`, {
         method: 'POST',
       });
+      const data = await resp.json().catch(() => ({}));
       if (resp.ok) {
-        const updated = (await resp.json()) as SearchProviderConfig;
-        setProviders((prev) => prev.map((p) => (p.id === id ? updated : p)));
+        setProviders((prev) => prev.map((p) => (p.id === id ? (data as SearchProviderConfig) : p)));
+        setFeedback({ text: `Checked ${id} provider status.`, tone: 'ok' });
+      } else {
+        setFeedback({
+          text: String((data as { error?: string })?.error || `Health check blocked or failed (HTTP ${resp.status}).`),
+          tone: resp.status === 403 ? 'amber' : 'rose',
+        });
       }
+    } catch (err) {
+      setFeedback({
+        text: err instanceof Error ? err.message : 'Provider health check failed.',
+        tone: 'rose',
+      });
     } finally {
       setCheckingProvider(null);
     }
@@ -489,6 +509,33 @@ export function ResearchView() {
           Refresh
         </button>
       </div>
+
+      {!externalIntegrationsAuthorized && (
+        <GlassSurface
+          as="div"
+          tone="amber"
+          className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs"
+        >
+          <div className="flex items-start gap-2.5 text-amber-100">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+            <div>
+              <div className="font-semibold">External web research &amp; LangSearch are currently blocked by policy</div>
+              <p className="mt-0.5 text-amber-200/90">
+                Enable <span className="font-mono">External Web Research &amp; Integration Authorization</span> in Settings → Permissions before running live searches or provider connection tests.
+              </p>
+            </div>
+          </div>
+          {onOpenSettings && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="rounded-lg border border-amber-400/45 bg-amber-500/20 px-3 py-1.5 text-xs font-medium text-amber-100 hover:bg-amber-500/30 whitespace-nowrap"
+            >
+              Open Permissions Settings
+            </button>
+          )}
+        </GlassSurface>
+      )}
 
       {feedback && (
         <GlassSurface
