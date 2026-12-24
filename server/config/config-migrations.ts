@@ -4,6 +4,7 @@ import {
   isPlainObject,
   sanitizePort,
   sanitizeUrl,
+  validateBrowserSearchTemplate,
   type DeviceSpecificConfig,
   type JarvisConfig,
   type SupportedLanguage,
@@ -264,10 +265,12 @@ export function migrateConfig(raw: unknown): ConfigMigrationResult {
     },
     browser: {
       homeUrl: sanitizeUrl(rawBrowser.homeUrl, base.browser?.homeUrl ?? 'https://duckduckgo.com') || 'https://duckduckgo.com',
-      searchEngineUrl:
-        typeof rawBrowser.searchEngineUrl === 'string' && rawBrowser.searchEngineUrl.includes('{query}')
-          ? rawBrowser.searchEngineUrl.trim()
-          : (base.browser?.searchEngineUrl ?? 'https://duckduckgo.com/?q={query}'),
+      searchEngineUrl: (() => {
+        const tplCheck = validateBrowserSearchTemplate(rawBrowser.searchEngineUrl);
+        return tplCheck.ok
+          ? tplCheck.urlTemplate
+          : (base.browser?.searchEngineUrl ?? 'https://duckduckgo.com/?q={query}');
+      })(),
       persistSession: asBool(rawBrowser.persistSession, base.browser?.persistSession ?? true),
     },
     research: {

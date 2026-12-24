@@ -7,16 +7,20 @@ import {
   FolderOpen,
   Globe,
   KeyRound,
+  Pencil,
+  Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   ShieldCheck,
   Sparkles,
+  Trash2,
   Upload,
 } from 'lucide-react';
 import { ARCHITECTURE_BLUEPRINT } from '../shared/seed';
 import { compareBuildParity, getEmbeddedBuildInfo, type BackendHealthInfo } from '../shared/buildInfo';
 import type { ClientConfigSnapshot, SettingSourceStatus, SupportedLanguage } from '../shared/configTypes';
-import type { AppUpdateState, OpenJarvisState, PermissionLevel } from '../shared/types';
+import type { AppUpdateState, JarvisBrowserState, JarvisSearchEngine, OpenJarvisState, PermissionLevel } from '../shared/types';
 import { formatPermissionLabel } from '../shared/core';
 import { apiFetch } from '../utils/apiClient';
 import { UpdatesPanel } from './UpdatesPanel';
@@ -95,6 +99,44 @@ export function SettingsView({
   const [scanning, setScanning] = useState(false);
   const [secretInputs, setSecretInputs] = useState<Record<string, string>>({});
   const [importJson, setImportJson] = useState('');
+
+  // Live Electron desktop browser state for immediate search engine management
+  const desktopBridge = typeof window !== 'undefined' ? window.jarvisDesktop : undefined;
+  const hasDesktopBrowser = Boolean(
+    desktopBridge &&
+      typeof desktopBridge.browserGetState === 'function' &&
+      typeof desktopBridge.browserSetDefaultSearchEngine === 'function'
+  );
+  const [desktopBrowserState, setDesktopBrowserState] = useState<JarvisBrowserState | null>(null);
+  const [newEngineName, setNewEngineName] = useState('');
+  const [newEngineTemplate, setNewEngineTemplate] = useState('');
+  const [engineFormError, setEngineFormError] = useState<string | null>(null);
+  const [editingEngineId, setEditingEngineId] = useState<string | null>(null);
+  const [editEngineName, setEditEngineName] = useState('');
+  const [editEngineTemplate, setEditEngineTemplate] = useState('');
+  const [editEngineError, setEditEngineError] = useState<string | null>(null);
+  const [confirmRemoveCustom, setConfirmRemoveCustom] = useState(false);
+
+  React.useEffect(() => {
+    if (!hasDesktopBrowser || !desktopBridge?.browserGetState) return;
+    let active = true;
+    void desktopBridge
+      .browserGetState()
+      .then((next) => {
+        if (active && next) setDesktopBrowserState(next);
+      })
+      .catch(() => {});
+    const unsubscribe =
+      typeof desktopBridge.onBrowserStateChange === 'function'
+        ? desktopBridge.onBrowserStateChange((next) => {
+            if (active && next) setDesktopBrowserState(next);
+          })
+        : () => {};
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [desktopBridge, hasDesktopBrowser]);
 
   const cfg = configSnapshot?.config;
   const hw = configSnapshot?.hardware;
@@ -1085,10 +1127,15 @@ export function SettingsView({
                 <span>Home Page URL</span>
                 <input
                   type="url"
-                  defaultValue={cfg.browser?.homeUrl ?? 'https://duckduckgo.com'}
+                  defaultValue={desktopBrowserState?.homeUrl ?? cfg.browser?.homeUrl ?? 'https://duckduckgo.com'}
                   onBlur={(e) => {
                     const value = e.target.value.trim();
                     if (!value) return;
+                    if (hasDesktopBrowser && desktopBridge?.browserUpdateSettings) {
+                      void desktopBridge.browserUpdateSettings({ homeUrl: value }).then((res) => {
+                        if (!res.ok && res.error) setNotice({ text: res.error, tone: 'rose' });
+                      });
+                    }
                     void updateConfigPatch(
                       { browser: { ...(cfg.browser ?? { homeUrl: value, searchEngineUrl: 'https://duckduckgo.com/?q={query}', persistSession: true }), homeUrl: value } },
                       ['browser.homeUrl']
@@ -1098,18 +1145,23 @@ export function SettingsView({
                 />
               </label>
               <label className="block space-y-1 text-xs text-slate-400">
-                <span>Search Engine Template (use {'{query}'})</span>
+                <span>Fallback Search Template (use {'{query}'})</span>
                 <input
-                  type="url"
+                  type="text"
                   defaultValue={cfg.browser?.searchEngineUrl ?? 'https://duckduckgo.com/?q={query}'}
                   onBlur={(e) => {
                     const value = e.target.value.trim();
-                    if (!value.includes('{query}')) return;
+                    if (!value) return;
+                    if (!value.includes('{query}')) {
+                      setNotice({ text: 'Search template must include the {query} placeholder.', tone: 'rose' });
+                      return;
+                    }
                     void updateConfigPatch(
                       { browser: { ...(cfg.browser ?? { homeUrl: 'https://duckduckgo.com', searchEngineUrl: value, persistSession: true }), searchEngineUrl: value } },
                       ['browser.searchEngineUrl']
                     );
                   }}
+                  placeholder="https://duckduckgo.com/?q={query}"
                   className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-slate-100"
                 />
               </label>
@@ -1118,22 +1170,379 @@ export function SettingsView({
               <input
                 type="checkbox"
                 checked={cfg.browser?.persistSession ?? true}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const persistSession = e.target.checked;
+                  if (hasDesktopBrowser && desktopBridge?.browserUpdateSettings) {
+                    void desktopBridge.browserUpdateSettings({ persistSession });
+                  }
                   void updateConfigPatch(
                     {
                       browser: {
                         homeUrl: cfg.browser?.homeUrl ?? 'https://duckduckgo.com',
                         searchEngineUrl: cfg.browser?.searchEngineUrl ?? 'https://duckduckgo.com/?q={query}',
-                        persistSession: e.target.checked,
+                        persistSession,
                       },
                     },
                     ['browser.persistSession']
-                  )
-                }
+                  );
+                }}
                 className="h-4 w-4 accent-cyan-400"
               />
               <span>Restore open tabs across restarts (URLs and titles only)</span>
             </label>
+          </section>
+
+          <section className="space-y-4 rounded-xl border border-slate-800/80 bg-[#0B111C] p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Search className="h-4 w-4 text-cyan-400" />
+                <h2 className="font-display text-base font-semibold text-slate-100">
+                  Search Engines
+                </h2>
+              </div>
+              {hasDesktopBrowser && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void desktopBridge?.browserRestoreDefaultSearchEngines?.({ removeCustom: false }).then((res) => {
+                      if (res.ok) {
+                        setNotice({
+                          text: 'Restored DuckDuckGo as the default search engine. Custom engines were kept.',
+                          tone: 'ok',
+                        });
+                      } else if (res.error) {
+                        setNotice({ text: res.error, tone: 'rose' });
+                      }
+                    });
+                  }}
+                  className="rounded-lg border border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-800"
+                >
+                  Restore built-in defaults
+                </button>
+              )}
+            </div>
+
+            {!hasDesktopBrowser ? (
+              <p className="rounded-lg border border-slate-800 bg-slate-900/60 p-3 text-xs text-slate-400">
+                Full multi-engine management (Google, Bing, DuckDuckGo, Brave Search, Startpage, and custom engines) runs inside the <strong>Jarvis Desktop app</strong>. Use the Fallback Search Template field above in web preview mode.
+              </p>
+            ) : (
+              (() => {
+                const engines: JarvisSearchEngine[] = desktopBrowserState?.searchEngines ?? [];
+                const defaultId = desktopBrowserState?.defaultSearchEngineId ?? 'duckduckgo';
+                const builtIns = engines.filter((e) => e.isBuiltIn);
+                const customs = engines.filter((e) => !e.isBuiltIn);
+
+                return (
+                  <div className="space-y-4">
+                    <label className="block max-w-sm space-y-1 text-xs text-slate-400">
+                      <span>Default Search Engine</span>
+                      <select
+                        value={defaultId}
+                        onChange={(e) => {
+                          const nextId = e.target.value;
+                          void desktopBridge?.browserSetDefaultSearchEngine?.(nextId).then((res) => {
+                            if (res.ok) {
+                              setNotice({ text: 'Default search engine updated immediately.', tone: 'ok' });
+                            } else if (res.error) {
+                              setNotice({ text: res.error, tone: 'rose' });
+                            }
+                          });
+                        }}
+                        className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-100"
+                      >
+                        {engines.map((engine) => (
+                          <option key={engine.id} value={engine.id}>
+                            {engine.name}{engine.isBuiltIn ? '' : ' (Custom)'}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <div className="space-y-2">
+                      <h3 className="text-xs font-semibold uppercase tracking-[0.06em] text-slate-400">
+                        Built-in Engines
+                      </h3>
+                      <div className="divide-y divide-slate-800/80 rounded-lg border border-slate-800">
+                        {builtIns.map((engine) => {
+                          const isDefault = engine.id === defaultId;
+                          return (
+                            <div key={engine.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 text-xs">
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-2">
+                                  <span className="font-medium text-slate-100">{engine.name}</span>
+                                  {isDefault && (
+                                    <span className="rounded border border-cyan-500/40 bg-cyan-500/15 px-1.5 py-0.5 text-[10px] text-cyan-200">
+                                      Default
+                                    </span>
+                                  )}
+                                  <span className="text-[10px] text-slate-500">Built-in</span>
+                                </div>
+                                <div className="mt-0.5 truncate font-mono text-[10px] text-slate-400">
+                                  {engine.urlTemplate}
+                                </div>
+                              </div>
+                              {!isDefault && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void desktopBridge?.browserSetDefaultSearchEngine?.(engine.id);
+                                  }}
+                                  className="rounded-lg border border-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-800"
+                                >
+                                  Set default
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <h3 className="text-xs font-semibold uppercase tracking-[0.06em] text-slate-400">
+                          Custom Engines ({customs.length})
+                        </h3>
+                        {customs.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmRemoveCustom((prev) => !prev)}
+                            className="text-[11px] text-rose-300 hover:underline"
+                          >
+                            {confirmRemoveCustom ? 'Cancel reset custom' : 'Restore & remove all custom…'}
+                          </button>
+                        )}
+                      </div>
+
+                      {confirmRemoveCustom && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-200">
+                          <span>Confirm removing all {customs.length} custom search engine(s) and resetting default to DuckDuckGo?</span>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setConfirmRemoveCustom(false)}
+                              className="rounded border border-slate-600 px-2 py-1 text-[11px] text-slate-200"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void desktopBridge
+                                  ?.browserRestoreDefaultSearchEngines?.({ removeCustom: true, confirmed: true })
+                                  .then((res) => {
+                                    setConfirmRemoveCustom(false);
+                                    if (res.ok) {
+                                      setNotice({ text: 'Removed custom engines and restored DuckDuckGo default.', tone: 'ok' });
+                                    } else if (res.error) {
+                                      setNotice({ text: res.error, tone: 'rose' });
+                                    }
+                                  });
+                              }}
+                              className="rounded bg-rose-500 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-400"
+                            >
+                              Confirm remove all
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {customs.length === 0 ? (
+                        <div className="rounded-lg border border-dashed border-slate-800 px-3 py-4 text-center text-xs text-slate-500">
+                          No custom search engines added yet.
+                        </div>
+                      ) : (
+                        <div className="divide-y divide-slate-800/80 rounded-lg border border-slate-800">
+                          {customs.map((engine) => {
+                            const isDefault = engine.id === defaultId;
+                            const isEditing = editingEngineId === engine.id;
+                            return (
+                              <div key={engine.id} className="space-y-2 px-3 py-2.5 text-xs">
+                                {isEditing ? (
+                                  <div className="space-y-2">
+                                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                                      <input
+                                        type="text"
+                                        value={editEngineName}
+                                        onChange={(e) => setEditEngineName(e.target.value)}
+                                        placeholder="Display name"
+                                        aria-label="Edit custom engine name"
+                                        className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100"
+                                      />
+                                      <input
+                                        type="text"
+                                        value={editEngineTemplate}
+                                        onChange={(e) => setEditEngineTemplate(e.target.value)}
+                                        placeholder="https://example.com/search?q={query}"
+                                        aria-label="Edit custom engine URL template"
+                                        className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-xs text-slate-100"
+                                      />
+                                    </div>
+                                    {editEngineError && (
+                                      <div className="text-[11px] text-rose-300">{editEngineError}</div>
+                                    )}
+                                    <div className="flex items-center gap-2">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setEditEngineError(null);
+                                          void desktopBridge
+                                            ?.browserUpdateSearchEngine?.(engine.id, {
+                                              name: editEngineName,
+                                              urlTemplate: editEngineTemplate,
+                                            })
+                                            .then((res) => {
+                                              if (res.ok) {
+                                                setEditingEngineId(null);
+                                                setNotice({ text: 'Custom search engine updated.', tone: 'ok' });
+                                              } else {
+                                                setEditEngineError(res.error || 'Could not update search engine.');
+                                              }
+                                            });
+                                        }}
+                                        className="rounded-lg bg-cyan-500 px-3 py-1 text-[11px] font-semibold text-slate-950 hover:bg-cyan-400"
+                                      >
+                                        Save
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setEditingEngineId(null);
+                                          setEditEngineError(null);
+                                        }}
+                                        className="rounded-lg border border-slate-700 px-2.5 py-1 text-[11px] text-slate-300"
+                                      >
+                                        Cancel
+                                      </button>
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="min-w-0 flex-1">
+                                      <div className="flex items-center gap-2">
+                                        <span className="font-medium text-slate-100">{engine.name}</span>
+                                        {isDefault && (
+                                          <span className="rounded border border-cyan-500/40 bg-cyan-500/15 px-1.5 py-0.5 text-[10px] text-cyan-200">
+                                            Default
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="mt-0.5 truncate font-mono text-[10px] text-slate-400">
+                                        {engine.urlTemplate}
+                                      </div>
+                                    </div>
+                                    <div className="flex items-center gap-1.5">
+                                      {!isDefault && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            void desktopBridge?.browserSetDefaultSearchEngine?.(engine.id);
+                                          }}
+                                          className="rounded-lg border border-slate-700 px-2 py-1 text-[11px] text-slate-200 hover:bg-slate-800"
+                                        >
+                                          Set default
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setEditingEngineId(engine.id);
+                                          setEditEngineName(engine.name);
+                                          setEditEngineTemplate(engine.urlTemplate);
+                                          setEditEngineError(null);
+                                        }}
+                                        aria-label={`Edit ${engine.name}`}
+                                        className="rounded-lg border border-slate-700 p-1.5 text-slate-300 hover:bg-slate-800"
+                                      >
+                                        <Pencil className="h-3.5 w-3.5" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          void desktopBridge?.browserDeleteSearchEngine?.(engine.id).then((res) => {
+                                            if (res.ok) {
+                                              setNotice({ text: `Deleted custom search engine "${engine.name}".`, tone: 'ok' });
+                                            } else if (res.error) {
+                                              setNotice({ text: res.error, tone: 'rose' });
+                                            }
+                                          });
+                                        }}
+                                        aria-label={`Delete ${engine.name}`}
+                                        className="rounded-lg border border-slate-700 p-1.5 text-slate-400 hover:border-rose-500/40 hover:text-rose-300"
+                                      >
+                                        <Trash2 className="h-3.5 w-3.5" />
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        setEngineFormError(null);
+                        void desktopBridge
+                          ?.browserAddSearchEngine?.({
+                            name: newEngineName,
+                            urlTemplate: newEngineTemplate,
+                          })
+                          .then((res) => {
+                            if (res.ok) {
+                              setNewEngineName('');
+                              setNewEngineTemplate('');
+                              setNotice({ text: `Added custom search engine "${res.engine?.name ?? ''}".`, tone: 'ok' });
+                            } else {
+                              setEngineFormError(res.error || 'Invalid custom search engine.');
+                            }
+                          });
+                      }}
+                      className="space-y-2.5 rounded-lg border border-slate-800 bg-slate-900/50 p-3.5"
+                    >
+                      <div className="text-xs font-medium text-slate-200">Add Custom Search Engine</div>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <input
+                          type="text"
+                          value={newEngineName}
+                          onChange={(e) => setNewEngineName(e.target.value)}
+                          placeholder="Display name (e.g. Kagi, Marginalia)"
+                          aria-label="New custom search engine name"
+                          className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100"
+                        />
+                        <input
+                          type="text"
+                          value={newEngineTemplate}
+                          onChange={(e) => setNewEngineTemplate(e.target.value)}
+                          placeholder="https://example.com/search?q={query}"
+                          aria-label="New custom search engine URL template"
+                          className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100"
+                        />
+                      </div>
+                      <p className="text-[11px] text-slate-500">
+                        Use <code className="font-mono text-slate-300">{'{query}'}</code> in the URL path or query string. Only public <code className="font-mono text-slate-300">http://</code> or <code className="font-mono text-slate-300">https://</code> URLs without credentials are allowed.
+                      </p>
+                      {engineFormError && (
+                        <div className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                          {engineFormError}
+                        </div>
+                      )}
+                      <button
+                        type="submit"
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        <span>Add engine</span>
+                      </button>
+                    </form>
+                  </div>
+                );
+              })()
+            )}
           </section>
 
           <section className="space-y-4 rounded-xl border border-slate-800/80 bg-[#0B111C] p-5">

@@ -1,6 +1,7 @@
-import type { AiErrorCode, AiProviderId, AiProviderSummary, AiStructuredError, ModelInfo } from '../../src/shared/types';
+import type { AiErrorCode, AiProviderSummary, ModelInfo } from '../../src/shared/types';
 import {
   classifyOpenAiCompatibleHttpError,
+  classifyProviderStatusFromErrorCode,
   createLinkedTimeoutController,
   createStructuredError,
   maskKeyHint,
@@ -16,6 +17,76 @@ export const NVIDIA_DEFAULT_BASE_URL = 'https://integrate.api.nvidia.com/v1';
 export interface NvidiaAdapterOptions {
   getApiKey: () => string | null;
   getBaseUrl: () => string;
+}
+
+interface NvidiaModelCatalogEntry {
+  id: string;
+  name?: string;
+  object?: string;
+  owned_by?: string;
+  context_length?: number;
+  supported_endpoints?: string[];
+  type?: string;
+  capabilities?: { chat?: boolean };
+  output_modalities?: string[];
+}
+
+const NON_CHAT_TYPE_RE =
+  /^(embedding|embeddings|rerank|reranker|image|diffusion|audio|tts|asr|speech|ocr|detection|segmentation|moderation|guard|reward|parse)$/i;
+
+const NON_CHAT_ID_FALLBACK_RE =
+  /(^|[/\-_.])(embed|embedding|embeddings|nv-embed|nv-embedqa|rerank|reranker|nv-rerankqa|retriever|stable-diffusion|sdxl|sd3|flux|diffusers|dinov2|yolov\d*|yolox|ocrnet|paddleocr|whisper|parakeet|canary|fastpitch|tacotron|tts|asr|stt|reward|nemotron-parse|llama-guard|content-safety|shield|alphafold|esmfold|diffdock|molmim|genmol|rfdiffusion|proteinmpnn|fourcastnet|corrdiff|stormcast|cosmos)($|[/\-_.])/i;
+
+function classifyNvidiaChatModel(item: NvidiaModelCatalogEntry): {
+  isChat: boolean;
+  reason: string;
+} {
+  // 1. Prefer explicit endpoint metadata when supplied by the API catalog
+  if (Array.isArray(item.supported_endpoints) && item.supported_endpoints.length > 0) {
+    const normalized = item.supported_endpoints.map((ep) => String(ep).toLowerCase().trim());
+    const supportsChat = normalized.some(
+      (ep) => ep === '/v1/chat/completions' || ep === 'chat/completions' || ep.endsWith('/chat/completions')
+    );
+    return supportsChat
+      ? { isChat: true, reason: 'Cloud inference via NVIDIA NIM (verified /v1/chat/completions)' }
+      : { isChat: false, reason: 'Endpoint metadata excludes /v1/chat/completions' };
+  }
+
+  // 2. Check explicit model type metadata
+  if (typeof item.type === 'string' && item.type.trim()) {
+    const t = item.type.trim();
+    if (NON_CHAT_TYPE_RE.test(t)) {
+      return { isChat: false, reason: `Non-chat model type: ${t}` };
+    }
+    if (/^(chat|llm|text-generation|vlm|multimodal)$/i.test(t)) {
+      return { isChat: true, reason: `Cloud inference via NVIDIA NIM (type: ${t})` };
+    }
+  }
+
+  // 3. Check explicit capabilities flag
+  if (item.capabilities && typeof item.capabilities.chat === 'boolean') {
+    return item.capabilities.chat
+      ? { isChat: true, reason: 'Cloud inference via NVIDIA NIM (capabilities.chat=true)' }
+      : { isChat: false, reason: 'capabilities.chat=false' };
+  }
+
+  // 4. Check explicit output modalities
+  if (Array.isArray(item.output_modalities) && item.output_modalities.length > 0) {
+    const hasTextOutput = item.output_modalities.some((m) => String(m).toLowerCase() === 'text');
+    if (!hasTextOutput) {
+      return { isChat: false, reason: 'Model does not declare text output modality' };
+    }
+  }
+
+  // 5. Conservative fallback when /v1/models omits metadata: exclude only clearly non-chat families
+  if (NON_CHAT_ID_FALLBACK_RE.test(item.id)) {
+    return { isChat: false, reason: 'Filtered non-chat model family (no endpoint metadata returned)' };
+  }
+
+  return {
+    isChat: true,
+    reason: 'Cloud inference via NVIDIA NIM (no endpoint metadata returned)',
+  };
 }
 
 export class NvidiaProviderAdapter implements AiProviderAdapter {
@@ -35,6 +106,7 @@ export class NvidiaProviderAdapter implements AiProviderAdapter {
   private readonly getBaseUrlFn: () => string;
   private lastCheckedAt: string | null = null;
   private lastError: string | null = null;
+  private lastErrorCode: AiErrorCode | null = null;
   private lastReachable: boolean | null = null;
   private cachedModels: ModelInfo[] = [];
 
@@ -65,6 +137,10 @@ export class NvidiaProviderAdapter implements AiProviderAdapter {
     return this.lastError;
   }
 
+  public getLastErrorCode(): AiErrorCode | null {
+    return this.lastErrorCode;
+  }
+
   public getKeyHint(): string | null {
     return maskKeyHint(this.resolveKey());
   }
@@ -72,18 +148,30 @@ export class NvidiaProviderAdapter implements AiProviderAdapter {
   public resetState(): void {
     this.lastCheckedAt = null;
     this.lastError = null;
+    this.lastErrorCode = null;
     this.lastReachable = null;
     this.cachedModels = [];
   }
 
   public getSummary(): AiProviderSummary {
+    const configured = this.isConfigured();
+    let status: AiProviderSummary['status'];
+    if (!configured) {
+      status = 'unconfigured';
+    } else if (this.lastReachable === true) {
+      status = 'ready';
+    } else if (this.lastReachable === false) {
+      status = classifyProviderStatusFromErrorCode(this.lastErrorCode);
+    } else {
+      status = 'configured_untested';
+    }
     return {
       id: 'nvidia',
       name: this.name,
       kind: this.kind,
-      configured: this.isConfigured(),
-      reachable: this.lastReachable,
-      status: this.isConfigured() ? (this.lastReachable === false ? 'degraded' : 'ready') : 'unconfigured',
+      configured,
+      reachable: configured ? this.lastReachable : null,
+      status,
       endpoint: this.getBaseUrl(),
       modelsCount: this.cachedModels.length,
       keyHint: this.getKeyHint(),
@@ -97,17 +185,26 @@ export class NvidiaProviderAdapter implements AiProviderAdapter {
     const startedAt = Date.now();
     const apiKey = this.resolveKey();
     if (!apiKey) {
+      this.lastError = 'NVIDIA API key is not configured.';
+      this.lastErrorCode = 'missing_key';
       return {
         ok: false,
         providerId: 'nvidia',
         latencyMs: 0,
         modelsCount: 0,
-        error: 'NVIDIA API key not configured.',
-        errorCode: 'auth_failed',
+        error: 'NVIDIA API key is not configured.',
+        errorCode: 'missing_key',
+        structuredError: createStructuredError({
+          category: 'authentication',
+          errorCode: 'missing_key',
+          provider: 'nvidia',
+          message: 'NVIDIA API key is not configured.',
+          retryable: false,
+        }),
       };
     }
     const timeoutMs = options.timeoutMs ?? 10000;
-    const { controller, cancelTimer } = createLinkedTimeoutController(timeoutMs);
+    const { controller, cancelTimer, didTimeout } = createLinkedTimeoutController(timeoutMs);
     try {
       const resp = await fetch(`${this.getBaseUrl().replace(/\/+$/, '')}/models`, {
         method: 'GET',
@@ -124,6 +221,7 @@ export class NvidiaProviderAdapter implements AiProviderAdapter {
         const classified = classifyOpenAiCompatibleHttpError(resp.status, bodyText, 'nvidia');
         this.lastReachable = false;
         this.lastError = classified.error;
+        this.lastErrorCode = classified.errorCode;
         this.lastCheckedAt = new Date().toISOString();
         return {
           ok: false,
@@ -132,31 +230,46 @@ export class NvidiaProviderAdapter implements AiProviderAdapter {
           modelsCount: 0,
           error: classified.error,
           errorCode: classified.errorCode,
+          structuredError: createStructuredError({
+            category: classified.category,
+            errorCode: classified.errorCode,
+            provider: 'nvidia',
+            httpStatus: resp.status,
+            message: classified.error,
+            retryable: classified.retryable,
+          }),
         };
       }
-      const data = (await resp.json()) as { data?: Array<{ id: string; name?: string; context_length?: number }> };
+      const data = (await resp.json()) as { data?: NvidiaModelCatalogEntry[] };
       const rawList = Array.isArray(data.data) ? data.data : [];
-      const models: ModelInfo[] = rawList.map((item) => ({
-        id: `nvidia:${item.id}`,
-        name: item.name || item.id,
-        family: item.id.split('/')[0] || 'NVIDIA',
-        provider: 'cloud',
-        providerId: 'nvidia',
-        source: 'cloud',
-        installed: true,
-        loaded: true,
-        status: 'ready',
-        contextLength: item.context_length || 131072,
-        sizeGb: 0,
-        vramRequiredGb: 0,
-        ramRequiredGb: 0,
-        strengths: ['cloud', 'chat'],
-        quantization: 'API',
-        compatReasons: ['Cloud inference via NVIDIA NIM'],
-      }));
+      const models: ModelInfo[] = [];
+      for (const item of rawList) {
+        if (!item || typeof item.id !== 'string' || !item.id.trim()) continue;
+        const classification = classifyNvidiaChatModel(item);
+        if (!classification.isChat) continue;
+        models.push({
+          id: `nvidia:${item.id}`,
+          name: item.name || item.id,
+          family: item.owned_by || item.id.split('/')[0] || 'NVIDIA',
+          provider: 'cloud',
+          providerId: 'nvidia',
+          source: 'cloud',
+          installed: true,
+          loaded: true,
+          status: 'ready',
+          contextLength: item.context_length || 131072,
+          sizeGb: 0,
+          vramRequiredGb: 0,
+          ramRequiredGb: 0,
+          strengths: ['cloud', 'chat'],
+          quantization: 'API',
+          compatReasons: [classification.reason],
+        });
+      }
       this.cachedModels = models;
       this.lastReachable = true;
       this.lastError = null;
+      this.lastErrorCode = null;
       this.lastCheckedAt = new Date().toISOString();
       return {
         ok: true,
@@ -169,16 +282,32 @@ export class NvidiaProviderAdapter implements AiProviderAdapter {
     } catch (err) {
       cancelTimer();
       const latencyMs = Date.now() - startedAt;
+      const timedOut = didTimeout();
+      const errorCode: AiErrorCode = timedOut ? 'timeout' : 'connection_failed';
+      const category = timedOut ? 'timeout' : 'connectivity';
+      const message = timedOut
+        ? 'NVIDIA NIM connection test timed out.'
+        : err instanceof Error
+          ? err.message
+          : 'Connection failed';
       this.lastReachable = false;
-      this.lastError = err instanceof Error ? err.message : 'Connection failed';
+      this.lastError = message;
+      this.lastErrorCode = errorCode;
       this.lastCheckedAt = new Date().toISOString();
       return {
         ok: false,
         providerId: 'nvidia',
         latencyMs,
         modelsCount: 0,
-        error: this.lastError,
-        errorCode: 'connection_failed',
+        error: message,
+        errorCode,
+        structuredError: createStructuredError({
+          category,
+          errorCode,
+          provider: 'nvidia',
+          message,
+          retryable: true,
+        }),
       };
     }
   }
@@ -188,10 +317,17 @@ export class NvidiaProviderAdapter implements AiProviderAdapter {
     models: ModelInfo[];
     error?: string;
     errorCode?: AiErrorCode;
+    structuredError?: ReturnType<typeof createStructuredError>;
   }> {
     const test = await this.testConnection(options);
     if (!test.ok) {
-      return { ok: false, models: [], error: test.error, errorCode: test.errorCode };
+      return {
+        ok: false,
+        models: [],
+        error: test.error,
+        errorCode: test.errorCode,
+        structuredError: test.structuredError,
+      };
     }
     return { ok: true, models: test.models ?? this.cachedModels };
   }
@@ -200,18 +336,20 @@ export class NvidiaProviderAdapter implements AiProviderAdapter {
     const startedAt = Date.now();
     const apiKey = this.resolveKey();
     if (!apiKey) {
+      this.lastError = 'NVIDIA API key is not configured.';
+      this.lastErrorCode = 'missing_key';
       return {
         ok: false,
         providerId: 'nvidia',
         requestedModelId: request.modelId,
-        error: 'NVIDIA API key not configured.',
-        errorCode: 'auth_failed',
+        error: 'NVIDIA API key is not configured.',
+        errorCode: 'missing_key',
         structuredError: createStructuredError({
           category: 'authentication',
-          errorCode: 'auth_failed',
+          errorCode: 'missing_key',
           provider: 'nvidia',
           modelId: request.modelId,
-          message: 'NVIDIA API key not configured.',
+          message: 'NVIDIA API key is not configured.',
           retryable: false,
         }),
         retryable: false,
@@ -221,9 +359,9 @@ export class NvidiaProviderAdapter implements AiProviderAdapter {
 
     const rawSlug = request.modelId.startsWith('nvidia:') ? request.modelId.slice('nvidia:'.length) : request.modelId;
     const timeoutMs = request.timeoutMs ?? 60000;
-    const { controller, cancelTimer } = createLinkedTimeoutController(timeoutMs);
+    const { controller, cancelTimer, didTimeout } = createLinkedTimeoutController(timeoutMs);
 
-    const onExternalAbort = () => controller.abort();
+    const onExternalAbort = () => controller.abort('cancelled');
     if (request.signal) {
       if (request.signal.aborted) {
         cancelTimer();
@@ -231,17 +369,17 @@ export class NvidiaProviderAdapter implements AiProviderAdapter {
           ok: false,
           providerId: 'nvidia',
           requestedModelId: request.modelId,
-          error: 'Request aborted.',
+          error: 'Request cancelled.',
           errorCode: 'aborted',
           structuredError: createStructuredError({
             category: 'aborted',
             errorCode: 'aborted',
             provider: 'nvidia',
             modelId: request.modelId,
-            message: 'Request aborted.',
-            retryable: true,
+            message: 'Request cancelled.',
+            retryable: false,
           }),
-          retryable: true,
+          retryable: false,
           latencyMs: 0,
         };
       }
@@ -280,6 +418,17 @@ export class NvidiaProviderAdapter implements AiProviderAdapter {
         cancelTimer();
         const bodyText = await resp.text().catch(() => '');
         const classified = classifyOpenAiCompatibleHttpError(resp.status, bodyText, 'nvidia');
+        if (
+          classified.errorCode === 'auth_failed' ||
+          classified.errorCode === 'rate_limit' ||
+          classified.errorCode === 'timeout' ||
+          resp.status >= 500
+        ) {
+          this.lastReachable = false;
+          this.lastError = classified.error;
+          this.lastErrorCode = classified.errorCode;
+          this.lastCheckedAt = new Date().toISOString();
+        }
         return {
           ok: false,
           providerId: 'nvidia',
@@ -288,7 +437,7 @@ export class NvidiaProviderAdapter implements AiProviderAdapter {
           error: classified.error,
           errorCode: classified.errorCode,
           structuredError: createStructuredError({
-            category: classified.errorCode === 'auth_failed' ? 'authentication' : 'provider',
+            category: classified.category,
             errorCode: classified.errorCode,
             provider: 'nvidia',
             modelId: rawSlug,
@@ -303,14 +452,23 @@ export class NvidiaProviderAdapter implements AiProviderAdapter {
 
       const streamResult = await readOpenAiCompatibleChatResponse({
         body: resp.body,
+        contentType: resp.headers.get('content-type'),
         isStream: Boolean(request.stream),
         onToken: request.onToken,
         signal: controller.signal,
+        externalSignal: request.signal,
+        didTimeout,
       });
       cancelTimer();
       const latencyMs = Date.now() - startedAt;
 
       if (!streamResult.ok) {
+        if (streamResult.errorCode === 'timeout' || streamResult.errorCode === 'connection_failed') {
+          this.lastReachable = false;
+          this.lastError = streamResult.error;
+          this.lastErrorCode = streamResult.errorCode;
+          this.lastCheckedAt = new Date().toISOString();
+        }
         return {
           ok: false,
           providerId: 'nvidia',
@@ -319,17 +477,22 @@ export class NvidiaProviderAdapter implements AiProviderAdapter {
           error: streamResult.error,
           errorCode: streamResult.errorCode,
           structuredError: createStructuredError({
-            category: 'provider',
+            category: streamResult.category,
             errorCode: streamResult.errorCode,
             provider: 'nvidia',
             modelId: rawSlug,
             message: streamResult.error,
-            retryable: true,
+            retryable: streamResult.retryable,
           }),
-          retryable: true,
+          retryable: streamResult.retryable,
           latencyMs,
         };
       }
+
+      this.lastReachable = true;
+      this.lastError = null;
+      this.lastErrorCode = null;
+      this.lastCheckedAt = new Date().toISOString();
 
       return {
         ok: true,
@@ -343,23 +506,74 @@ export class NvidiaProviderAdapter implements AiProviderAdapter {
     } catch (err) {
       cancelTimer();
       const latencyMs = Date.now() - startedAt;
+      const timedOut = didTimeout();
+      if (timedOut) {
+        const message = 'NVIDIA NIM request timed out.';
+        this.lastReachable = false;
+        this.lastError = message;
+        this.lastErrorCode = 'timeout';
+        this.lastCheckedAt = new Date().toISOString();
+        return {
+          ok: false,
+          providerId: 'nvidia',
+          requestedModelId: request.modelId,
+          actualModelId: rawSlug,
+          error: message,
+          errorCode: 'timeout',
+          structuredError: createStructuredError({
+            category: 'timeout',
+            errorCode: 'timeout',
+            provider: 'nvidia',
+            modelId: rawSlug,
+            message,
+            retryable: true,
+          }),
+          retryable: true,
+          latencyMs,
+        };
+      }
       const isAbort =
-        controller.signal.aborted ||
         Boolean(request.signal?.aborted) ||
+        controller.signal.aborted ||
         (err instanceof Error && err.name === 'AbortError');
+      if (isAbort) {
+        return {
+          ok: false,
+          providerId: 'nvidia',
+          requestedModelId: request.modelId,
+          actualModelId: rawSlug,
+          error: 'Request cancelled.',
+          errorCode: 'aborted',
+          structuredError: createStructuredError({
+            category: 'aborted',
+            errorCode: 'aborted',
+            provider: 'nvidia',
+            modelId: rawSlug,
+            message: 'Request cancelled.',
+            retryable: false,
+          }),
+          retryable: false,
+          latencyMs,
+        };
+      }
+      const message = err instanceof Error ? err.message : 'NVIDIA completion failed.';
+      this.lastReachable = false;
+      this.lastError = message;
+      this.lastErrorCode = 'connection_failed';
+      this.lastCheckedAt = new Date().toISOString();
       return {
         ok: false,
         providerId: 'nvidia',
         requestedModelId: request.modelId,
         actualModelId: rawSlug,
-        error: isAbort ? 'Request cancelled.' : err instanceof Error ? err.message : 'NVIDIA completion failed.',
-        errorCode: isAbort ? 'aborted' : 'connection_failed',
+        error: message,
+        errorCode: 'connection_failed',
         structuredError: createStructuredError({
-          category: isAbort ? 'aborted' : 'connectivity',
-          errorCode: isAbort ? 'aborted' : 'connection_failed',
+          category: 'connectivity',
+          errorCode: 'connection_failed',
           provider: 'nvidia',
           modelId: rawSlug,
-          message: err instanceof Error ? err.message : 'Completion failed',
+          message,
           retryable: true,
         }),
         retryable: true,

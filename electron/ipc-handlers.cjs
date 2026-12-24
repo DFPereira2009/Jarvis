@@ -12,6 +12,8 @@ const {
   DEFAULT_PREFS,
   isTrustedGitHubHttpsUrl,
 } = require('./updater.cjs');
+const { DEFAULT_OLLAMA_ENDPOINT, normalizeOllamaEndpoint } = require('./ollama-runtime.cjs');
+const { DEFAULT_SEARCH_ENGINE_ID, BUILT_IN_SEARCH_ENGINES, validateSearchUrlTemplate } = require('./browser-manager.cjs');
 
 const VALID_WINDOW_ACTIONS = new Set(['minimize', 'maximize', 'restore', 'close']);
 
@@ -75,6 +77,7 @@ function createIpcHandlers(deps) {
     getAudioMixer,
     getUpdater,
     getBrowserManager,
+    getOllamaRuntime,
     openExternalReleaseUrl,
   } = deps;
 
@@ -340,10 +343,13 @@ function createIpcHandlers(deps) {
           tabs: [],
           bookmarks: [],
           history: [],
+          searchHistory: [],
           downloads: [],
           visible: false,
           homeUrl: 'https://duckduckgo.com',
+          defaultSearchEngineId: DEFAULT_SEARCH_ENGINE_ID,
           searchEngineUrl: 'https://duckduckgo.com/?q={query}',
+          searchEngines: BUILT_IN_SEARCH_ENGINES.map((engine) => ({ ...engine })),
         };
       }
       return browser.getState();
@@ -386,12 +392,131 @@ function createIpcHandlers(deps) {
       return browser.selectTab(tabId);
     },
 
-    'jarvis:browser-navigate': async (event, rawInput, tabId) => {
+    'jarvis:browser-navigate': async (event, rawInput, tabId, rawOptions) => {
       assertTrusted(event);
       const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
       if (!browser) return { ok: false, error: 'Browser manager unavailable.' };
       if (typeof rawInput !== 'string') return { ok: false, error: 'Invalid URL or query.' };
-      return browser.navigate(rawInput, typeof tabId === 'string' ? tabId : undefined);
+      const options =
+        rawOptions && typeof rawOptions === 'object' && !Array.isArray(rawOptions) && typeof rawOptions.engineId === 'string'
+          ? { engineId: rawOptions.engineId }
+          : undefined;
+      return browser.navigate(rawInput, typeof tabId === 'string' ? tabId : undefined, options);
+    },
+
+    'jarvis:browser-search': async (event, rawQuery, rawOptions) => {
+      assertTrusted(event);
+      const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
+      if (!browser) return { ok: false, error: 'Browser manager unavailable.' };
+      if (typeof rawQuery !== 'string' || !rawQuery.trim()) {
+        return { ok: false, error: 'Search query cannot be empty.' };
+      }
+      const options = {};
+      if (rawOptions && typeof rawOptions === 'object' && !Array.isArray(rawOptions)) {
+        if (typeof rawOptions.engineId === 'string' && rawOptions.engineId.trim()) {
+          options.engineId = rawOptions.engineId.trim();
+        }
+        if (typeof rawOptions.tabId === 'string' && rawOptions.tabId.trim()) {
+          options.tabId = rawOptions.tabId.trim();
+        }
+      }
+      return browser.search(rawQuery, options);
+    },
+
+    'jarvis:browser-set-default-search-engine': async (event, engineId) => {
+      assertTrusted(event);
+      const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
+      if (!browser) return { ok: false, error: 'Browser manager unavailable.' };
+      if (typeof engineId !== 'string' || !engineId.trim()) {
+        return { ok: false, error: 'Invalid search engine ID.' };
+      }
+      return browser.setDefaultSearchEngine(engineId.trim());
+    },
+
+    'jarvis:browser-add-search-engine': async (event, rawPayload) => {
+      assertTrusted(event);
+      const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
+      if (!browser) return { ok: false, error: 'Browser manager unavailable.' };
+      if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
+        return { ok: false, error: 'Invalid custom search engine payload.' };
+      }
+      if (typeof rawPayload.name !== 'string' || typeof rawPayload.urlTemplate !== 'string') {
+        return { ok: false, error: 'Display name and URL template are required.' };
+      }
+      return browser.addCustomSearchEngine({
+        name: rawPayload.name,
+        urlTemplate: rawPayload.urlTemplate,
+      });
+    },
+
+    'jarvis:browser-update-search-engine': async (event, engineId, rawPayload) => {
+      assertTrusted(event);
+      const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
+      if (!browser) return { ok: false, error: 'Browser manager unavailable.' };
+      if (typeof engineId !== 'string' || !engineId.trim()) {
+        return { ok: false, error: 'Invalid search engine ID.' };
+      }
+      if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
+        return { ok: false, error: 'Invalid custom search engine payload.' };
+      }
+      const patch = {};
+      if (rawPayload.name !== undefined) {
+        if (typeof rawPayload.name !== 'string') return { ok: false, error: 'Display name must be a string.' };
+        patch.name = rawPayload.name;
+      }
+      if (rawPayload.urlTemplate !== undefined) {
+        if (typeof rawPayload.urlTemplate !== 'string') return { ok: false, error: 'URL template must be a string.' };
+        patch.urlTemplate = rawPayload.urlTemplate;
+      }
+      return browser.updateCustomSearchEngine(engineId.trim(), patch);
+    },
+
+    'jarvis:browser-delete-search-engine': async (event, engineId) => {
+      assertTrusted(event);
+      const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
+      if (!browser) return { ok: false, error: 'Browser manager unavailable.' };
+      if (typeof engineId !== 'string' || !engineId.trim()) {
+        return { ok: false, error: 'Invalid search engine ID.' };
+      }
+      return browser.deleteCustomSearchEngine(engineId.trim());
+    },
+
+    'jarvis:browser-restore-default-search-engines': async (event, rawOptions) => {
+      assertTrusted(event);
+      const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
+      if (!browser) return { ok: false, error: 'Browser manager unavailable.' };
+      const options =
+        rawOptions && typeof rawOptions === 'object' && !Array.isArray(rawOptions)
+          ? { removeCustom: rawOptions.removeCustom === true, confirmed: rawOptions.confirmed === true }
+          : {};
+      return browser.restoreDefaultSearchEngines(options);
+    },
+
+    'jarvis:browser-repeat-search': async (event, entryId, tabId) => {
+      assertTrusted(event);
+      const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
+      if (!browser) return { ok: false, error: 'Browser manager unavailable.' };
+      if (typeof entryId !== 'string' || !entryId.trim()) {
+        return { ok: false, error: 'Invalid search history entry ID.' };
+      }
+      return browser.repeatSearch(entryId.trim(), typeof tabId === 'string' ? tabId : undefined);
+    },
+
+    'jarvis:browser-remove-search-history': async (event, entryId) => {
+      assertTrusted(event);
+      const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
+      if (!browser) return { ok: false, error: 'Browser manager unavailable.' };
+      if (typeof entryId !== 'string' || !entryId.trim()) {
+        return { ok: false, error: 'Invalid search history entry ID.' };
+      }
+      return browser.removeSearchHistoryEntry(entryId.trim());
+    },
+
+    'jarvis:browser-clear-search-history': async (event) => {
+      assertTrusted(event);
+      const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
+      if (!browser) return { ok: false, error: 'Browser manager unavailable.' };
+      return browser.clearSearchHistory();
     },
 
     'jarvis:browser-go-back': async (event, tabId) => {
@@ -444,11 +569,15 @@ function createIpcHandlers(deps) {
       return browser.clearHistory();
     },
 
-    'jarvis:browser-clear-session-data': async (event) => {
+    'jarvis:browser-clear-session-data': async (event, rawOptions) => {
       assertTrusted(event);
       const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
       if (!browser) return { ok: false, error: 'Browser manager unavailable.' };
-      return browser.clearSessionData();
+      const options =
+        rawOptions && typeof rawOptions === 'object' && !Array.isArray(rawOptions)
+          ? { clearSearchHistory: rawOptions.clearSearchHistory === true }
+          : undefined;
+      return browser.clearSessionData(options);
     },
 
     'jarvis:browser-extract-active-page': async (event) => {
@@ -465,7 +594,79 @@ function createIpcHandlers(deps) {
       if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
         return { ok: false, error: 'Invalid browser settings payload.' };
       }
+      if (patch.searchEngineUrl !== undefined) {
+        const tplCheck = validateSearchUrlTemplate(patch.searchEngineUrl);
+        if (!tplCheck.ok) {
+          return { ok: false, error: `Invalid search engine URL: ${tplCheck.error}` };
+        }
+      }
       return browser.updateSettings(patch);
+    },
+
+    'jarvis:ollama-get-state': async (event) => {
+      assertTrusted(event);
+      const runtime = typeof getOllamaRuntime === 'function' ? getOllamaRuntime() : null;
+      if (!runtime) {
+        return {
+          status: 'not_installed',
+          endpoint: DEFAULT_OLLAMA_ENDPOINT,
+          isLoopback: true,
+          binaryInstalled: false,
+          binaryPath: null,
+          modelsDir: '',
+          ownership: 'none',
+          managedPid: null,
+          version: null,
+          models: [],
+          modelsCount: 0,
+          error: 'Ollama runtime manager is unavailable.',
+          guidance: 'Restart Jarvis Desktop to initialize local Ollama management.',
+          lastCheckedAt: null,
+          lastStartedAt: null,
+          logs: [],
+        };
+      }
+      return runtime.getState();
+    },
+
+    'jarvis:ollama-ensure-running': async (event) => {
+      assertTrusted(event);
+      const runtime = typeof getOllamaRuntime === 'function' ? getOllamaRuntime() : null;
+      if (!runtime) {
+        return { ok: false, error: 'Ollama runtime manager is unavailable.' };
+      }
+      return runtime.ensureRunning();
+    },
+
+    'jarvis:ollama-refresh-models': async (event) => {
+      assertTrusted(event);
+      const runtime = typeof getOllamaRuntime === 'function' ? getOllamaRuntime() : null;
+      if (!runtime) {
+        return { ok: false, error: 'Ollama runtime manager is unavailable.', models: [] };
+      }
+      return runtime.refreshModels();
+    },
+
+    'jarvis:ollama-stop-owned': async (event) => {
+      assertTrusted(event);
+      const runtime = typeof getOllamaRuntime === 'function' ? getOllamaRuntime() : null;
+      if (!runtime) {
+        return { ok: false, error: 'Ollama runtime manager is unavailable.' };
+      }
+      return runtime.stop();
+    },
+
+    'jarvis:ollama-set-endpoint': async (event, rawEndpoint) => {
+      assertTrusted(event);
+      const normalized = normalizeOllamaEndpoint(rawEndpoint);
+      if (!normalized.ok) {
+        return { ok: false, error: normalized.error };
+      }
+      const runtime = typeof getOllamaRuntime === 'function' ? getOllamaRuntime() : null;
+      if (!runtime) {
+        return { ok: false, error: 'Ollama runtime manager is unavailable.' };
+      }
+      return runtime.setEndpoint(normalized.endpoint);
     },
   };
 }

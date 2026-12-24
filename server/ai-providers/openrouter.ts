@@ -1,6 +1,7 @@
-import type { AiErrorCode, AiProviderId, AiProviderSummary, AiStructuredError, ModelInfo } from '../../src/shared/types';
+import type { AiErrorCode, AiProviderSummary, ModelInfo } from '../../src/shared/types';
 import {
   classifyOpenAiCompatibleHttpError,
+  classifyProviderStatusFromErrorCode,
   createLinkedTimeoutController,
   createStructuredError,
   maskKeyHint,
@@ -39,6 +40,7 @@ export class OpenRouterProviderAdapter implements AiProviderAdapter {
   private readonly appTitle: string;
   private lastCheckedAt: string | null = null;
   private lastError: string | null = null;
+  private lastErrorCode: AiErrorCode | null = null;
   private lastReachable: boolean | null = null;
   private cachedModels: ModelInfo[] = [];
 
@@ -66,6 +68,10 @@ export class OpenRouterProviderAdapter implements AiProviderAdapter {
     return this.lastError;
   }
 
+  public getLastErrorCode(): AiErrorCode | null {
+    return this.lastErrorCode;
+  }
+
   public getKeyHint(): string | null {
     return maskKeyHint(this.resolveKey());
   }
@@ -73,18 +79,30 @@ export class OpenRouterProviderAdapter implements AiProviderAdapter {
   public resetState(): void {
     this.lastCheckedAt = null;
     this.lastError = null;
+    this.lastErrorCode = null;
     this.lastReachable = null;
     this.cachedModels = [];
   }
 
   public getSummary(): AiProviderSummary {
+    const configured = this.isConfigured();
+    let status: AiProviderSummary['status'];
+    if (!configured) {
+      status = 'unconfigured';
+    } else if (this.lastReachable === true) {
+      status = 'ready';
+    } else if (this.lastReachable === false) {
+      status = classifyProviderStatusFromErrorCode(this.lastErrorCode);
+    } else {
+      status = 'configured_untested';
+    }
     return {
       id: 'openrouter',
       name: this.name,
       kind: this.kind,
-      configured: this.isConfigured(),
-      reachable: this.lastReachable,
-      status: this.isConfigured() ? (this.lastReachable === false ? 'degraded' : 'ready') : 'unconfigured',
+      configured,
+      reachable: configured ? this.lastReachable : null,
+      status,
       endpoint: this.baseUrl,
       modelsCount: this.cachedModels.length,
       keyHint: this.getKeyHint(),
@@ -98,17 +116,26 @@ export class OpenRouterProviderAdapter implements AiProviderAdapter {
     const startedAt = Date.now();
     const apiKey = this.resolveKey();
     if (!apiKey) {
+      this.lastError = 'OpenRouter API key is not configured.';
+      this.lastErrorCode = 'missing_key';
       return {
         ok: false,
         providerId: 'openrouter',
         latencyMs: 0,
         modelsCount: 0,
-        error: 'OpenRouter API key not configured.',
-        errorCode: 'auth_failed',
+        error: 'OpenRouter API key is not configured.',
+        errorCode: 'missing_key',
+        structuredError: createStructuredError({
+          category: 'authentication',
+          errorCode: 'missing_key',
+          provider: 'openrouter',
+          message: 'OpenRouter API key is not configured.',
+          retryable: false,
+        }),
       };
     }
     const timeoutMs = options.timeoutMs ?? 10000;
-    const { controller, cancelTimer } = createLinkedTimeoutController(timeoutMs);
+    const { controller, cancelTimer, didTimeout } = createLinkedTimeoutController(timeoutMs);
     try {
       const resp = await fetch(`${this.baseUrl}/auth/key`, {
         method: 'GET',
@@ -127,6 +154,7 @@ export class OpenRouterProviderAdapter implements AiProviderAdapter {
         const classified = classifyOpenAiCompatibleHttpError(resp.status, bodyText, 'openrouter');
         this.lastReachable = false;
         this.lastError = classified.error;
+        this.lastErrorCode = classified.errorCode;
         this.lastCheckedAt = new Date().toISOString();
         return {
           ok: false,
@@ -135,10 +163,19 @@ export class OpenRouterProviderAdapter implements AiProviderAdapter {
           modelsCount: 0,
           error: classified.error,
           errorCode: classified.errorCode,
+          structuredError: createStructuredError({
+            category: classified.category,
+            errorCode: classified.errorCode,
+            provider: 'openrouter',
+            httpStatus: resp.status,
+            message: classified.error,
+            retryable: classified.retryable,
+          }),
         };
       }
       this.lastReachable = true;
       this.lastError = null;
+      this.lastErrorCode = null;
       this.lastCheckedAt = new Date().toISOString();
       const discovery = await this.discoverModels({ timeoutMs: Math.max(3000, timeoutMs - latencyMs) });
       return {
@@ -152,16 +189,32 @@ export class OpenRouterProviderAdapter implements AiProviderAdapter {
     } catch (err) {
       cancelTimer();
       const latencyMs = Date.now() - startedAt;
+      const timedOut = didTimeout();
+      const errorCode: AiErrorCode = timedOut ? 'timeout' : 'connection_failed';
+      const category = timedOut ? 'timeout' : 'connectivity';
+      const message = timedOut
+        ? 'OpenRouter connection test timed out.'
+        : err instanceof Error
+          ? err.message
+          : 'Connection failed';
       this.lastReachable = false;
-      this.lastError = err instanceof Error ? err.message : 'Connection failed';
+      this.lastError = message;
+      this.lastErrorCode = errorCode;
       this.lastCheckedAt = new Date().toISOString();
       return {
         ok: false,
         providerId: 'openrouter',
         latencyMs,
         modelsCount: 0,
-        error: this.lastError,
-        errorCode: 'connection_failed',
+        error: message,
+        errorCode,
+        structuredError: createStructuredError({
+          category,
+          errorCode,
+          provider: 'openrouter',
+          message,
+          retryable: true,
+        }),
       };
     }
   }
@@ -171,10 +224,10 @@ export class OpenRouterProviderAdapter implements AiProviderAdapter {
     models: ModelInfo[];
     error?: string;
     errorCode?: AiErrorCode;
+    structuredError?: ReturnType<typeof createStructuredError>;
   }> {
-    const startedAt = Date.now();
     const timeoutMs = options.timeoutMs ?? 12000;
-    const { controller, cancelTimer } = createLinkedTimeoutController(timeoutMs);
+    const { controller, cancelTimer, didTimeout } = createLinkedTimeoutController(timeoutMs);
     try {
       const resp = await fetch(`${this.baseUrl}/models`, {
         method: 'GET',
@@ -187,7 +240,22 @@ export class OpenRouterProviderAdapter implements AiProviderAdapter {
       });
       cancelTimer();
       if (!resp.ok) {
-        return { ok: false, models: [], error: `Failed to fetch models: HTTP ${resp.status}`, errorCode: 'provider_error' };
+        const bodyText = await resp.text().catch(() => '');
+        const classified = classifyOpenAiCompatibleHttpError(resp.status, bodyText, 'openrouter');
+        return {
+          ok: false,
+          models: [],
+          error: classified.error,
+          errorCode: classified.errorCode,
+          structuredError: createStructuredError({
+            category: classified.category,
+            errorCode: classified.errorCode,
+            provider: 'openrouter',
+            httpStatus: resp.status,
+            message: classified.error,
+            retryable: classified.retryable,
+          }),
+        };
       }
       const data = (await resp.json()) as {
         data?: Array<{
@@ -198,38 +266,55 @@ export class OpenRouterProviderAdapter implements AiProviderAdapter {
         }>;
       };
       const rawList = Array.isArray(data.data) ? data.data : [];
-      const models: ModelInfo[] = rawList.map((item) => {
-        const promptCostPerM = item.pricing?.prompt ? Number(item.pricing.prompt) * 1_000_000 : NaN;
-        const pricingLabel = !isNaN(promptCostPerM) ? `$${promptCostPerM.toFixed(2)} / M tok` : undefined;
-        return {
-          id: `openrouter:${item.id}`,
-          name: item.name || item.id,
-          family: item.id.split('/')[0] || 'OpenRouter',
-          provider: 'cloud',
-          providerId: 'openrouter',
-          source: 'cloud',
-          installed: true,
-          loaded: true,
-          status: 'ready',
-          contextLength: item.context_length || 65536,
-          sizeGb: 0,
-          vramRequiredGb: 0,
-          ramRequiredGb: 0,
-          strengths: ['cloud', 'chat'],
-          quantization: 'API',
-          pricingLabel,
-          compatReasons: ['OpenRouter Cloud Router'],
-        };
-      });
+      const models: ModelInfo[] = rawList
+        .filter((item) => item && typeof item.id === 'string' && item.id.trim().length > 0)
+        .map((item) => {
+          const promptCostPerM = item.pricing?.prompt ? Number(item.pricing.prompt) * 1_000_000 : NaN;
+          const pricingLabel = !isNaN(promptCostPerM) ? `$${promptCostPerM.toFixed(2)} / M tok` : undefined;
+          return {
+            id: `openrouter:${item.id}`,
+            name: item.name || item.id,
+            family: item.id.split('/')[0] || 'OpenRouter',
+            provider: 'cloud',
+            providerId: 'openrouter',
+            source: 'cloud',
+            installed: true,
+            loaded: true,
+            status: 'ready',
+            contextLength: item.context_length || 65536,
+            sizeGb: 0,
+            vramRequiredGb: 0,
+            ramRequiredGb: 0,
+            strengths: ['cloud', 'chat'],
+            quantization: 'API',
+            pricingLabel,
+            compatReasons: ['OpenRouter Cloud Router'],
+          };
+        });
       this.cachedModels = models;
       return { ok: true, models };
     } catch (err) {
       cancelTimer();
+      const timedOut = didTimeout();
+      const errorCode: AiErrorCode = timedOut ? 'timeout' : 'connection_failed';
+      const category = timedOut ? 'timeout' : 'connectivity';
+      const message = timedOut
+        ? 'OpenRouter model discovery timed out.'
+        : err instanceof Error
+          ? err.message
+          : 'Model discovery failed';
       return {
         ok: false,
         models: this.cachedModels,
-        error: err instanceof Error ? err.message : 'Model discovery failed',
-        errorCode: 'connection_failed',
+        error: message,
+        errorCode,
+        structuredError: createStructuredError({
+          category,
+          errorCode,
+          provider: 'openrouter',
+          message,
+          retryable: true,
+        }),
       };
     }
   }
@@ -238,18 +323,20 @@ export class OpenRouterProviderAdapter implements AiProviderAdapter {
     const startedAt = Date.now();
     const apiKey = this.resolveKey();
     if (!apiKey) {
+      this.lastError = 'OpenRouter API key is not configured.';
+      this.lastErrorCode = 'missing_key';
       return {
         ok: false,
         providerId: 'openrouter',
         requestedModelId: request.modelId,
-        error: 'OpenRouter API key not configured.',
-        errorCode: 'auth_failed',
+        error: 'OpenRouter API key is not configured.',
+        errorCode: 'missing_key',
         structuredError: createStructuredError({
           category: 'authentication',
-          errorCode: 'auth_failed',
+          errorCode: 'missing_key',
           provider: 'openrouter',
           modelId: request.modelId,
-          message: 'OpenRouter API key not configured.',
+          message: 'OpenRouter API key is not configured.',
           retryable: false,
         }),
         retryable: false,
@@ -259,9 +346,9 @@ export class OpenRouterProviderAdapter implements AiProviderAdapter {
 
     const rawSlug = request.modelId.startsWith('openrouter:') ? request.modelId.slice('openrouter:'.length) : request.modelId;
     const timeoutMs = request.timeoutMs ?? 60000;
-    const { controller, cancelTimer } = createLinkedTimeoutController(timeoutMs);
+    const { controller, cancelTimer, didTimeout } = createLinkedTimeoutController(timeoutMs);
 
-    const onExternalAbort = () => controller.abort();
+    const onExternalAbort = () => controller.abort('cancelled');
     if (request.signal) {
       if (request.signal.aborted) {
         cancelTimer();
@@ -269,17 +356,17 @@ export class OpenRouterProviderAdapter implements AiProviderAdapter {
           ok: false,
           providerId: 'openrouter',
           requestedModelId: request.modelId,
-          error: 'Request aborted.',
+          error: 'Request cancelled.',
           errorCode: 'aborted',
           structuredError: createStructuredError({
             category: 'aborted',
             errorCode: 'aborted',
             provider: 'openrouter',
             modelId: request.modelId,
-            message: 'Request aborted.',
-            retryable: true,
+            message: 'Request cancelled.',
+            retryable: false,
           }),
-          retryable: true,
+          retryable: false,
           latencyMs: 0,
         };
       }
@@ -320,6 +407,17 @@ export class OpenRouterProviderAdapter implements AiProviderAdapter {
         cancelTimer();
         const bodyText = await resp.text().catch(() => '');
         const classified = classifyOpenAiCompatibleHttpError(resp.status, bodyText, 'openrouter');
+        if (
+          classified.errorCode === 'auth_failed' ||
+          classified.errorCode === 'rate_limit' ||
+          classified.errorCode === 'timeout' ||
+          resp.status >= 500
+        ) {
+          this.lastReachable = false;
+          this.lastError = classified.error;
+          this.lastErrorCode = classified.errorCode;
+          this.lastCheckedAt = new Date().toISOString();
+        }
         return {
           ok: false,
           providerId: 'openrouter',
@@ -328,7 +426,7 @@ export class OpenRouterProviderAdapter implements AiProviderAdapter {
           error: classified.error,
           errorCode: classified.errorCode,
           structuredError: createStructuredError({
-            category: classified.errorCode === 'auth_failed' ? 'authentication' : 'provider',
+            category: classified.category,
             errorCode: classified.errorCode,
             provider: 'openrouter',
             modelId: rawSlug,
@@ -343,14 +441,23 @@ export class OpenRouterProviderAdapter implements AiProviderAdapter {
 
       const streamResult = await readOpenAiCompatibleChatResponse({
         body: resp.body,
+        contentType: resp.headers.get('content-type'),
         isStream: Boolean(request.stream),
         onToken: request.onToken,
         signal: controller.signal,
+        externalSignal: request.signal,
+        didTimeout,
       });
       cancelTimer();
       const latencyMs = Date.now() - startedAt;
 
       if (!streamResult.ok) {
+        if (streamResult.errorCode === 'timeout' || streamResult.errorCode === 'connection_failed') {
+          this.lastReachable = false;
+          this.lastError = streamResult.error;
+          this.lastErrorCode = streamResult.errorCode;
+          this.lastCheckedAt = new Date().toISOString();
+        }
         return {
           ok: false,
           providerId: 'openrouter',
@@ -359,17 +466,22 @@ export class OpenRouterProviderAdapter implements AiProviderAdapter {
           error: streamResult.error,
           errorCode: streamResult.errorCode,
           structuredError: createStructuredError({
-            category: 'provider',
+            category: streamResult.category,
             errorCode: streamResult.errorCode,
             provider: 'openrouter',
             modelId: rawSlug,
             message: streamResult.error,
-            retryable: true,
+            retryable: streamResult.retryable,
           }),
-          retryable: true,
+          retryable: streamResult.retryable,
           latencyMs,
         };
       }
+
+      this.lastReachable = true;
+      this.lastError = null;
+      this.lastErrorCode = null;
+      this.lastCheckedAt = new Date().toISOString();
 
       return {
         ok: true,
@@ -383,23 +495,74 @@ export class OpenRouterProviderAdapter implements AiProviderAdapter {
     } catch (err) {
       cancelTimer();
       const latencyMs = Date.now() - startedAt;
+      const timedOut = didTimeout();
+      if (timedOut) {
+        const message = 'OpenRouter request timed out.';
+        this.lastReachable = false;
+        this.lastError = message;
+        this.lastErrorCode = 'timeout';
+        this.lastCheckedAt = new Date().toISOString();
+        return {
+          ok: false,
+          providerId: 'openrouter',
+          requestedModelId: request.modelId,
+          actualModelId: rawSlug,
+          error: message,
+          errorCode: 'timeout',
+          structuredError: createStructuredError({
+            category: 'timeout',
+            errorCode: 'timeout',
+            provider: 'openrouter',
+            modelId: rawSlug,
+            message,
+            retryable: true,
+          }),
+          retryable: true,
+          latencyMs,
+        };
+      }
       const isAbort =
-        controller.signal.aborted ||
         Boolean(request.signal?.aborted) ||
+        controller.signal.aborted ||
         (err instanceof Error && err.name === 'AbortError');
+      if (isAbort) {
+        return {
+          ok: false,
+          providerId: 'openrouter',
+          requestedModelId: request.modelId,
+          actualModelId: rawSlug,
+          error: 'Request cancelled.',
+          errorCode: 'aborted',
+          structuredError: createStructuredError({
+            category: 'aborted',
+            errorCode: 'aborted',
+            provider: 'openrouter',
+            modelId: rawSlug,
+            message: 'Request cancelled.',
+            retryable: false,
+          }),
+          retryable: false,
+          latencyMs,
+        };
+      }
+      const message = err instanceof Error ? err.message : 'OpenRouter completion failed.';
+      this.lastReachable = false;
+      this.lastError = message;
+      this.lastErrorCode = 'connection_failed';
+      this.lastCheckedAt = new Date().toISOString();
       return {
         ok: false,
         providerId: 'openrouter',
         requestedModelId: request.modelId,
         actualModelId: rawSlug,
-        error: isAbort ? 'Request cancelled.' : err instanceof Error ? err.message : 'OpenRouter completion failed.',
-        errorCode: isAbort ? 'aborted' : 'connection_failed',
+        error: message,
+        errorCode: 'connection_failed',
         structuredError: createStructuredError({
-          category: isAbort ? 'aborted' : 'connectivity',
-          errorCode: isAbort ? 'aborted' : 'connection_failed',
+          category: 'connectivity',
+          errorCode: 'connection_failed',
           provider: 'openrouter',
           modelId: rawSlug,
-          message: err instanceof Error ? err.message : 'Completion failed',
+          message,
           retryable: true,
         }),
         retryable: true,

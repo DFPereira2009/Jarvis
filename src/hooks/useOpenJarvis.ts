@@ -47,8 +47,14 @@ export function useOpenJarvis() {
   const inFlightSendRef = useRef(false);
   const requestSeqRef = useRef(0);
   const wsRef = useRef<WebSocket | null>(null);
+  const routingConfigRef = useRef<AiRoutingConfig | undefined>(undefined);
+  const lastOllamaReadyEndpointRef = useRef<string | null>(null);
 
   const isAuthenticated = Boolean(authStatus?.authenticated);
+
+  useEffect(() => {
+    routingConfigRef.current = state?.routingConfig;
+  }, [state?.routingConfig]);
 
   const clearProtectedState = useCallback(() => {
     setState(null);
@@ -173,6 +179,56 @@ export function useOpenJarvis() {
     }, 5000);
     return () => window.clearInterval(timer);
   }, [isAuthenticated, fetchState, fetchProtocols, fetchMetrics]);
+
+  // Sync discovered local Ollama models into backend state when Electron's background runtime becomes ready
+  useEffect(() => {
+    if (!isAuthenticated) {
+      lastOllamaReadyEndpointRef.current = null;
+      return;
+    }
+    const bridge = typeof window !== 'undefined' ? window.jarvisDesktop : undefined;
+    if (!bridge?.onOllamaStateChange) return;
+
+    const syncReadyEndpoint = (endpoint: string) => {
+      if (!endpoint || lastOllamaReadyEndpointRef.current === endpoint) return;
+      lastOllamaReadyEndpointRef.current = endpoint;
+      void apiFetch('/api/models/ollama/probe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: endpoint }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d: { state?: OpenJarvisState } | null) => {
+          if (d?.state) setState(d.state);
+        })
+        .catch(() => {
+          lastOllamaReadyEndpointRef.current = null;
+        });
+    };
+
+    const unsubscribe = bridge.onOllamaStateChange((rt) => {
+      if (rt?.status === 'ready' && rt.endpoint) {
+        syncReadyEndpoint(rt.endpoint);
+      } else if (rt?.status !== 'ready') {
+        lastOllamaReadyEndpointRef.current = null;
+      }
+    });
+
+    if (bridge.ollamaGetState) {
+      void bridge
+        .ollamaGetState()
+        .then((rt) => {
+          if (rt?.status === 'ready' && rt.endpoint) {
+            syncReadyEndpoint(rt.endpoint);
+          }
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      unsubscribe?.();
+    };
+  }, [isAuthenticated]);
 
   useEffect(() => {
     if (!isAuthenticated) {
@@ -368,6 +424,37 @@ export function useOpenJarvis() {
       setError(null);
       setLastChatError(null);
       try {
+        // Prevent the first local request from racing against Electron's background Ollama startup
+        const bridge = typeof window !== 'undefined' ? window.jarvisDesktop : undefined;
+        const routing = routingConfigRef.current;
+        const targetsLocal =
+          !routing ||
+          (routing.selectionMode === 'manual'
+            ? routing.manualProvider === 'ollama'
+            : !routing.cloudEnabled || routing.preferLocal);
+        if (targetsLocal && bridge?.ollamaGetState && bridge?.ollamaEnsureRunning) {
+          try {
+            const rt = await bridge.ollamaGetState();
+            if (rt && (rt.status === 'starting' || rt.status === 'installed_stopped')) {
+              const ensured = await bridge.ollamaEnsureRunning();
+              if (ensured.ok && ensured.state?.endpoint) {
+                await apiFetch('/api/models/ollama/probe', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ url: ensured.state.endpoint }),
+                })
+                  .then((r) => (r.ok ? r.json() : null))
+                  .then((d: { state?: OpenJarvisState } | null) => {
+                    if (d?.state) setState(d.state);
+                  })
+                  .catch(() => {});
+              }
+            }
+          } catch {
+            // Never silently fall back to cloud; let the backend report the real local runtime state
+          }
+        }
+
         const resp = await apiFetch('/api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },

@@ -11,7 +11,7 @@ import type {
   TaskItem,
   VoiceSettings,
 } from '../../src/shared/types';
-import { isPlainObject, sanitizePort, sanitizeUrl, type JarvisConfig } from '../config/config-schema';
+import { isPlainObject, sanitizePort, sanitizeUrl, validateBrowserSearchTemplate, type JarvisConfig } from '../config/config-schema';
 
 export type ValidationResult<T> = { ok: true; value: T } | { ok: false; error: string };
 
@@ -244,13 +244,11 @@ export function validateConfigPatch(rawBody: unknown): ValidationResult<{
       if (!cleaned) return { ok: false, error: 'browser.homeUrl must be a valid http:// or https:// URL.' };
     }
     if ('searchEngineUrl' in obj.value) {
-      if (typeof obj.value.searchEngineUrl !== 'string' || !obj.value.searchEngineUrl.includes('{query}')) {
-        return { ok: false, error: 'browser.searchEngineUrl must contain {query}.' };
+      const tplCheck = validateBrowserSearchTemplate(obj.value.searchEngineUrl);
+      if (!tplCheck.ok) {
+        return { ok: false, error: `browser.searchEngineUrl: ${tplCheck.error}` };
       }
-      const probeUrl = sanitizeUrl(obj.value.searchEngineUrl.replace('{query}', 'test'), '');
-      if (!probeUrl) {
-        return { ok: false, error: 'browser.searchEngineUrl must be a valid http:// or https:// URL template.' };
-      }
+      obj.value.searchEngineUrl = tplCheck.urlTemplate;
     }
     if ('persistSession' in obj.value && typeof obj.value.persistSession !== 'boolean') {
       return { ok: false, error: 'browser.persistSession must be a boolean.' };

@@ -126,33 +126,19 @@ export function listProviderSummaries(params: {
   };
 
   const openRouterModels = state.models.filter((m) => m.provider === 'cloud' && m.providerId === 'openrouter');
+  const openRouterBase = openRouterAdapter.getSummary();
   const openRouterSummary: AiProviderSummary = {
-    id: 'openrouter',
+    ...openRouterBase,
     name: 'OpenRouter (Cloud)',
-    kind: 'cloud',
-    configured: openRouterAdapter.isConfigured(),
-    reachable: openRouterAdapter.getLastReachable(),
-    status: openRouterAdapter.isConfigured() ? (openRouterAdapter.getLastReachable() === false ? 'degraded' : 'ready') : 'unconfigured',
-    endpoint: 'https://openrouter.ai/api/v1',
-    modelsCount: openRouterModels.length,
-    keyHint: openRouterAdapter.getKeyHint(),
-    capabilities: openRouterAdapter.capabilities,
-    lastError: openRouterAdapter.getLastError(),
+    modelsCount: openRouterModels.length || openRouterBase.modelsCount,
   };
 
   const nvidiaModels = state.models.filter((m) => m.provider === 'cloud' && m.providerId === 'nvidia');
+  const nvidiaBase = nvidiaAdapter.getSummary();
   const nvidiaSummary: AiProviderSummary = {
-    id: 'nvidia',
+    ...nvidiaBase,
     name: 'NVIDIA NIM (Cloud/LAN)',
-    kind: 'cloud',
-    configured: nvidiaAdapter.isConfigured(),
-    reachable: nvidiaAdapter.getLastReachable(),
-    status: nvidiaAdapter.isConfigured() ? (nvidiaAdapter.getLastReachable() === false ? 'degraded' : 'ready') : 'unconfigured',
-    endpoint: nvidiaAdapter.getBaseUrl(),
-    modelsCount: nvidiaModels.length,
-    keyHint: nvidiaAdapter.getKeyHint(),
-    capabilities: nvidiaAdapter.capabilities,
-    lastError: nvidiaAdapter.getLastError(),
+    modelsCount: nvidiaModels.length || nvidiaBase.modelsCount,
   };
 
   const geminiModels = state.models.filter((m) => m.provider === 'cloud' && m.id.startsWith('gemini-'));
@@ -161,8 +147,8 @@ export function listProviderSummaries(params: {
     name: 'Google Gemini',
     kind: 'cloud',
     configured: geminiConfigured,
-    reachable: geminiConfigured ? true : null,
-    status: geminiConfigured ? 'ready' : 'unconfigured',
+    reachable: null,
+    status: geminiConfigured ? 'configured_untested' : 'unconfigured',
     endpoint: 'https://generativelanguage.googleapis.com',
     modelsCount: geminiModels.length,
     keyHint: geminiKeyHint,

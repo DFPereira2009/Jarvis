@@ -6,12 +6,53 @@ const path = require('node:path');
 
 const BROWSER_PARTITION = 'persist:jarvis-browser';
 const DEFAULT_HOME_URL = 'https://duckduckgo.com';
+const DEFAULT_SEARCH_ENGINE_ID = 'duckduckgo';
 const DEFAULT_SEARCH_ENGINE_URL = 'https://duckduckgo.com/?q={query}';
+const BUILT_IN_SEARCH_ENGINES = Object.freeze([
+  Object.freeze({
+    id: 'duckduckgo',
+    name: 'DuckDuckGo',
+    urlTemplate: 'https://duckduckgo.com/?q={query}',
+    isBuiltIn: true,
+  }),
+  Object.freeze({
+    id: 'google',
+    name: 'Google',
+    urlTemplate: 'https://www.google.com/search?q={query}',
+    isBuiltIn: true,
+  }),
+  Object.freeze({
+    id: 'bing',
+    name: 'Bing',
+    urlTemplate: 'https://www.bing.com/search?q={query}',
+    isBuiltIn: true,
+  }),
+  Object.freeze({
+    id: 'brave',
+    name: 'Brave Search',
+    urlTemplate: 'https://search.brave.com/search?q={query}',
+    isBuiltIn: true,
+  }),
+  Object.freeze({
+    id: 'startpage',
+    name: 'Startpage',
+    urlTemplate: 'https://www.startpage.com/sp/search?query={query}',
+    isBuiltIn: true,
+  }),
+]);
+const BUILT_IN_SEARCH_ENGINE_MAP = new Map(BUILT_IN_SEARCH_ENGINES.map((engine) => [engine.id, engine]));
 const MAX_TABS = 16;
 const MAX_HISTORY_ITEMS = 200;
+const MAX_SEARCH_HISTORY_ITEMS = 300;
+const MAX_SEARCH_QUERY_LENGTH = 500;
+const MAX_SEARCH_ENGINE_NAME_LENGTH = 60;
+const MAX_SEARCH_TEMPLATE_LENGTH = 500;
+const MAX_CUSTOM_SEARCH_ENGINES = 50;
+const DUPLICATE_SEARCH_WINDOW_MS = 2000;
 const MAX_DOWNLOAD_ITEMS = 100;
 const MAX_BOOKMARKS = 200;
 const MAX_EXTRACTED_TEXT_CHARS = 12_000;
+const QUERY_SENTINEL = 'JARVISQUERYTOKEN';
 
 const ALLOWED_SCHEMES = new Set(['http:', 'https:']);
 const BLOCKED_HOSTNAMES = new Set([
@@ -125,34 +166,184 @@ function validateBrowserNavigationUrl(rawUrl, options = {}) {
   return { ok: true, url: parsed.href, isBlank: false };
 }
 
-function resolveAddressInput(rawInput, searchEngineUrl = DEFAULT_SEARCH_ENGINE_URL) {
+function sanitizeControlChars(raw, maxLength) {
+  return String(raw || '')
+    .replace(/[\u0000-\u001F\u007F]/g, '')
+    .trim()
+    .slice(0, maxLength);
+}
+
+function sanitizeSearchQuery(rawQuery) {
+  return sanitizeControlChars(rawQuery, MAX_SEARCH_QUERY_LENGTH);
+}
+
+function sanitizeSearchEngineName(rawName) {
+  return sanitizeControlChars(rawName, MAX_SEARCH_ENGINE_NAME_LENGTH);
+}
+
+function encodeSearchQuery(rawQuery) {
+  const clean = sanitizeSearchQuery(rawQuery);
+  return encodeURIComponent(clean).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+function validateSearchUrlTemplate(rawTemplate) {
+  if (typeof rawTemplate !== 'string') {
+    return { ok: false, error: 'Search URL template must be a string.' };
+  }
+  if (/[\u0000-\u001F\u007F]/.test(rawTemplate)) {
+    return { ok: false, error: 'Search URL template must not contain control characters.' };
+  }
+  const trimmed = rawTemplate.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Search URL template cannot be empty.' };
+  }
+  if (trimmed.length > MAX_SEARCH_TEMPLATE_LENGTH) {
+    return { ok: false, error: `Search URL template must be ${MAX_SEARCH_TEMPLATE_LENGTH} characters or fewer.` };
+  }
+  if (!trimmed.includes('{query}')) {
+    return { ok: false, error: 'Search URL template must include the {query} placeholder.' };
+  }
+
+  // Reject placeholders placed in the protocol, credentials, hostname, or port before URL parsing
+  const schemeSep = trimmed.indexOf('://');
+  if (schemeSep === -1) {
+    const schemeOnly = trimmed.slice(0, trimmed.indexOf(':') + 1);
+    if (schemeOnly && !/^https?:$/i.test(schemeOnly)) {
+      return {
+        ok: false,
+        error: `Blocked protocol "${schemeOnly}". Only http:// and https:// search URL templates are allowed.`,
+      };
+    }
+    return { ok: false, error: 'Search URL template must start with http:// or https://.' };
+  }
+
+  const rawScheme = trimmed.slice(0, schemeSep + 1).toLowerCase();
+  if (rawScheme.includes('{query}')) {
+    return { ok: false, error: 'The {query} placeholder is not allowed in the URL protocol.' };
+  }
+  if (!ALLOWED_SCHEMES.has(rawScheme)) {
+    return {
+      ok: false,
+      error: `Blocked protocol "${rawScheme}". Only http:// and https:// search URL templates are allowed.`,
+    };
+  }
+
+  const afterScheme = trimmed.slice(schemeSep + 3);
+  const authorityEndIdx = afterScheme.search(/[/?#]/);
+  const rawAuthority = authorityEndIdx === -1 ? afterScheme : afterScheme.slice(0, authorityEndIdx);
+  if (rawAuthority.includes('@')) {
+    return { ok: false, error: 'Search URL templates containing embedded credentials are blocked.' };
+  }
+  if (rawAuthority.includes('{query}')) {
+    return { ok: false, error: 'The {query} placeholder is only allowed in the URL path or query string, not the host or port.' };
+  }
+
+  const substituted = trimmed.replace(/\{query\}/g, () => QUERY_SENTINEL);
+  let parsed;
+  try {
+    parsed = new URL(substituted);
+  } catch {
+    return { ok: false, error: 'Invalid search URL template format.' };
+  }
+
+  if (!ALLOWED_SCHEMES.has(parsed.protocol)) {
+    return {
+      ok: false,
+      error: `Blocked protocol "${parsed.protocol}". Only http:// and https:// search URL templates are allowed.`,
+    };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: 'Search URL templates containing embedded credentials are blocked.' };
+  }
+  if (
+    parsed.protocol.includes(QUERY_SENTINEL.toLowerCase()) ||
+    parsed.hostname.toLowerCase().includes(QUERY_SENTINEL.toLowerCase()) ||
+    parsed.port.includes(QUERY_SENTINEL)
+  ) {
+    return { ok: false, error: 'The {query} placeholder is not allowed in the URL protocol, hostname, or port.' };
+  }
+  if (parsed.hash.includes(QUERY_SENTINEL)) {
+    return { ok: false, error: 'The {query} placeholder is only allowed in the URL path or query string, not the fragment.' };
+  }
+  if (!parsed.pathname.includes(QUERY_SENTINEL) && !parsed.search.includes(QUERY_SENTINEL)) {
+    return { ok: false, error: 'The {query} placeholder must appear in the URL path or query string.' };
+  }
+
+  const finalCheck = validateBrowserNavigationUrl(substituted, { allowBlank: false });
+  if (!finalCheck.ok) {
+    return { ok: false, error: finalCheck.error };
+  }
+  return { ok: true, urlTemplate: trimmed };
+}
+
+function buildSearchUrl(template, rawQuery) {
+  const cleanQuery = sanitizeSearchQuery(rawQuery);
+  if (!cleanQuery) {
+    return { ok: false, error: 'Search query cannot be empty.' };
+  }
+  const tplCheck = validateSearchUrlTemplate(template);
+  if (!tplCheck.ok) {
+    return { ok: false, error: tplCheck.error };
+  }
+  const encoded = encodeSearchQuery(cleanQuery);
+  // Use a replacer function so "$&", "$1", "$$" in user queries are never interpreted as patterns
+  const target = tplCheck.urlTemplate.replace(/\{query\}/g, () => encoded);
+  const urlCheck = validateBrowserNavigationUrl(target, { allowBlank: false });
+  if (!urlCheck.ok) {
+    return { ok: false, error: urlCheck.error };
+  }
+  return { ok: true, url: urlCheck.url, query: cleanQuery };
+}
+
+function resolveAddressInput(rawInput, searchEngineOrUrl = DEFAULT_SEARCH_ENGINE_URL) {
   const input = String(rawInput || '').trim();
-  if (!input) return validateBrowserNavigationUrl('about:blank');
-  if (input === 'about:blank') return { ok: true, url: 'about:blank', isBlank: true };
+  if (!input) {
+    return { ...validateBrowserNavigationUrl('about:blank'), isSearch: false };
+  }
+  if (input === 'about:blank') {
+    return { ok: true, url: 'about:blank', isBlank: true, isSearch: false };
+  }
 
   // Explicit scheme: validate strictly (never silently fall back to search for blocked schemes like file: or javascript:)
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(input)) {
-    return validateBrowserNavigationUrl(input);
+    return { ...validateBrowserNavigationUrl(input), isSearch: false };
   }
 
   // Domain-like input without spaces (e.g., "example.com" or "docs.python.org/3/")
   if (!/\s/.test(input) && input.includes('.') && !input.startsWith('.')) {
     const candidate = `https://${input}`;
     const check = validateBrowserNavigationUrl(candidate);
-    if (check.ok) return check;
-    // Explicitly block local/private hostnames like 127.0.0.1 or localhost
-    return check;
+    // Explicitly return validation result (blocks local/private hostnames like 127.0.0.1 or localhost)
+    return { ...check, isSearch: false };
   }
 
   // Otherwise treat as a search query
-  const template =
-    typeof searchEngineUrl === 'string' &&
-    searchEngineUrl.includes('{query}') &&
-    validateBrowserNavigationUrl(searchEngineUrl.replace('{query}', 'test'), { allowBlank: false }).ok
-      ? searchEngineUrl
-      : DEFAULT_SEARCH_ENGINE_URL;
-  const target = template.replace('{query}', encodeURIComponent(input));
-  return validateBrowserNavigationUrl(target, { allowBlank: false });
+  const engineObj =
+    searchEngineOrUrl && typeof searchEngineOrUrl === 'object'
+      ? searchEngineOrUrl
+      : null;
+  const candidateTemplate = engineObj ? engineObj.urlTemplate : searchEngineOrUrl;
+  const tplCheck = validateSearchUrlTemplate(candidateTemplate);
+  const template = tplCheck.ok ? tplCheck.urlTemplate : DEFAULT_SEARCH_ENGINE_URL;
+  const usedFallback = !tplCheck.ok;
+  const resolvedEngineId = usedFallback
+    ? DEFAULT_SEARCH_ENGINE_ID
+    : (engineObj?.id || BUILT_IN_SEARCH_ENGINES.find((e) => e.urlTemplate === template)?.id || 'custom');
+  const resolvedEngineName = usedFallback
+    ? 'DuckDuckGo'
+    : (engineObj?.name || BUILT_IN_SEARCH_ENGINES.find((e) => e.urlTemplate === template)?.name || 'Custom Search');
+
+  const built = buildSearchUrl(template, input);
+  if (!built.ok) return { ...built, isSearch: true };
+  return {
+    ok: true,
+    url: built.url,
+    isBlank: false,
+    isSearch: true,
+    query: built.query,
+    engineId: resolvedEngineId,
+    engineName: resolvedEngineName,
+  };
 }
 
 function sanitizeDownloadFilename(rawName) {
@@ -227,10 +418,13 @@ class JarvisBrowserManager extends EventEmitter {
     this.activeTabId = null;
 
     this.homeUrl = DEFAULT_HOME_URL;
+    this.defaultSearchEngineId = DEFAULT_SEARCH_ENGINE_ID;
     this.searchEngineUrl = DEFAULT_SEARCH_ENGINE_URL;
+    this.customSearchEngines = [];
     this.persistSession = true;
     this.bookmarks = [];
     this.history = [];
+    this.searchHistory = [];
     this.downloads = [];
     this.restoredTabs = [];
 
@@ -241,6 +435,32 @@ class JarvisBrowserManager extends EventEmitter {
     return Boolean(this.electron && typeof this.electron.WebContentsView === 'function' && this.electron.session);
   }
 
+  getSearchEngines() {
+    return [
+      ...BUILT_IN_SEARCH_ENGINES.map((engine) => ({ ...engine })),
+      ...this.customSearchEngines.map((engine) => ({ ...engine })),
+    ];
+  }
+
+  getSearchEngineById(engineId) {
+    if (typeof engineId !== 'string' || !engineId.trim()) return null;
+    const id = engineId.trim();
+    const builtIn = BUILT_IN_SEARCH_ENGINE_MAP.get(id);
+    if (builtIn) return { ...builtIn };
+    const custom = this.customSearchEngines.find((engine) => engine.id === id);
+    return custom ? { ...custom } : null;
+  }
+
+  getActiveSearchEngine(engineIdOverride) {
+    if (engineIdOverride) {
+      const overridden = this.getSearchEngineById(engineIdOverride);
+      if (overridden) return overridden;
+    }
+    const activeDefault = this.getSearchEngineById(this.defaultSearchEngineId);
+    if (activeDefault) return activeDefault;
+    return { ...BUILT_IN_SEARCH_ENGINE_MAP.get(DEFAULT_SEARCH_ENGINE_ID) };
+  }
+
   loadPersistedState() {
     const saved = readJsonSafe(this.stateFilePath, null);
     if (!saved || typeof saved !== 'object') return;
@@ -248,10 +468,82 @@ class JarvisBrowserManager extends EventEmitter {
       const check = validateBrowserNavigationUrl(saved.homeUrl, { allowBlank: false });
       if (check.ok) this.homeUrl = check.url;
     }
-    if (typeof saved.searchEngineUrl === 'string' && saved.searchEngineUrl.includes('{query}')) {
-      const check = validateBrowserNavigationUrl(saved.searchEngineUrl.replace('{query}', 'test'), { allowBlank: false });
-      if (check.ok) this.searchEngineUrl = saved.searchEngineUrl;
+
+    // Load & strictly re-validate custom search engines (built-ins are always derived from constants)
+    if (Array.isArray(saved.customSearchEngines)) {
+      const seenIds = new Set(BUILT_IN_SEARCH_ENGINE_MAP.keys());
+      const validCustom = [];
+      for (const rawEngine of saved.customSearchEngines) {
+        if (validCustom.length >= MAX_CUSTOM_SEARCH_ENGINES) break;
+        if (!rawEngine || typeof rawEngine !== 'object') continue;
+        const id = typeof rawEngine.id === 'string' ? rawEngine.id.trim() : '';
+        if (!id || seenIds.has(id) || id.length > 80 || /[\u0000-\u001F\u007F]/.test(id)) continue;
+        const name = sanitizeSearchEngineName(rawEngine.name);
+        if (!name) continue;
+        const tplCheck = validateSearchUrlTemplate(rawEngine.urlTemplate);
+        if (!tplCheck.ok) continue;
+        seenIds.add(id);
+        validCustom.push({
+          id,
+          name,
+          urlTemplate: tplCheck.urlTemplate,
+          isBuiltIn: false,
+          createdAt: typeof rawEngine.createdAt === 'string' ? rawEngine.createdAt : new Date().toISOString(),
+          updatedAt: typeof rawEngine.updatedAt === 'string' ? rawEngine.updatedAt : new Date().toISOString(),
+        });
+      }
+      this.customSearchEngines = validCustom;
     }
+
+    // Resolve defaultSearchEngineId with backward-compatible migration from legacy searchEngineUrl
+    if (typeof saved.defaultSearchEngineId === 'string' && this.getSearchEngineById(saved.defaultSearchEngineId)) {
+      const engine = this.getSearchEngineById(saved.defaultSearchEngineId);
+      this.defaultSearchEngineId = engine.id;
+      this.searchEngineUrl = engine.urlTemplate;
+    } else if (typeof saved.searchEngineUrl === 'string' && saved.searchEngineUrl.trim()) {
+      const legacyUrl = saved.searchEngineUrl.trim();
+      const matchedBuiltIn = BUILT_IN_SEARCH_ENGINES.find((e) => e.urlTemplate === legacyUrl);
+      const matchedCustom = this.customSearchEngines.find((e) => e.urlTemplate === legacyUrl);
+      if (matchedBuiltIn) {
+        this.defaultSearchEngineId = matchedBuiltIn.id;
+        this.searchEngineUrl = matchedBuiltIn.urlTemplate;
+      } else if (matchedCustom) {
+        this.defaultSearchEngineId = matchedCustom.id;
+        this.searchEngineUrl = matchedCustom.urlTemplate;
+      } else {
+        const tplCheck = validateSearchUrlTemplate(legacyUrl);
+        if (tplCheck.ok && this.customSearchEngines.length < MAX_CUSTOM_SEARCH_ENGINES) {
+          let hostLabel = 'Custom Search';
+          try {
+            hostLabel = new URL(tplCheck.urlTemplate.replace(/\{query\}/g, () => QUERY_SENTINEL)).hostname.replace(/^www\./i, '');
+          } catch {
+            // keep default label
+          }
+          const migratedId = this.customSearchEngines.some((e) => e.id === 'custom-migrated')
+            ? `custom-${crypto.randomUUID().slice(0, 8)}`
+            : 'custom-migrated';
+          const now = new Date().toISOString();
+          const migratedEngine = {
+            id: migratedId,
+            name: sanitizeSearchEngineName(`Custom (${hostLabel})`) || 'Custom Search',
+            urlTemplate: tplCheck.urlTemplate,
+            isBuiltIn: false,
+            createdAt: now,
+            updatedAt: now,
+          };
+          this.customSearchEngines.push(migratedEngine);
+          this.defaultSearchEngineId = migratedEngine.id;
+          this.searchEngineUrl = migratedEngine.urlTemplate;
+        } else {
+          this.defaultSearchEngineId = DEFAULT_SEARCH_ENGINE_ID;
+          this.searchEngineUrl = DEFAULT_SEARCH_ENGINE_URL;
+        }
+      }
+    } else {
+      this.defaultSearchEngineId = DEFAULT_SEARCH_ENGINE_ID;
+      this.searchEngineUrl = DEFAULT_SEARCH_ENGINE_URL;
+    }
+
     if (typeof saved.persistSession === 'boolean') {
       this.persistSession = saved.persistSession;
     }
@@ -275,6 +567,24 @@ class JarvisBrowserManager extends EventEmitter {
           url: String(h.url),
           title: String(h.title || h.url).slice(0, 200),
           visitedAt: String(h.visitedAt || new Date().toISOString()),
+        }));
+    }
+    if (Array.isArray(saved.searchHistory)) {
+      this.searchHistory = saved.searchHistory
+        .filter((s) => {
+          if (!s || typeof s !== 'object') return false;
+          if (typeof s.query !== 'string' || !sanitizeSearchQuery(s.query)) return false;
+          if (typeof s.url !== 'string' || !validateBrowserNavigationUrl(s.url, { allowBlank: false }).ok) return false;
+          return true;
+        })
+        .slice(0, MAX_SEARCH_HISTORY_ITEMS)
+        .map((s) => ({
+          id: String(s.id || `sh-${crypto.randomUUID().slice(0, 8)}`),
+          query: sanitizeSearchQuery(s.query),
+          engineId: sanitizeControlChars(s.engineId || DEFAULT_SEARCH_ENGINE_ID, 80) || DEFAULT_SEARCH_ENGINE_ID,
+          engineName: sanitizeSearchEngineName(s.engineName || 'Search') || 'Search',
+          url: String(s.url),
+          searchedAt: String(s.searchedAt || new Date().toISOString()),
         }));
     }
     if (Array.isArray(saved.downloads)) {
@@ -301,12 +611,16 @@ class JarvisBrowserManager extends EventEmitter {
 
   savePersistedState() {
     try {
+      const activeEngine = this.getActiveSearchEngine();
       const payload = {
         homeUrl: this.homeUrl,
-        searchEngineUrl: this.searchEngineUrl,
+        defaultSearchEngineId: activeEngine.id,
+        searchEngineUrl: activeEngine.urlTemplate,
+        customSearchEngines: this.customSearchEngines.slice(0, MAX_CUSTOM_SEARCH_ENGINES),
         persistSession: this.persistSession,
         bookmarks: this.bookmarks.slice(0, MAX_BOOKMARKS),
         history: this.history.slice(0, MAX_HISTORY_ITEMS),
+        searchHistory: this.searchHistory.slice(0, MAX_SEARCH_HISTORY_ITEMS),
         downloads: this.downloads.slice(0, MAX_DOWNLOAD_ITEMS),
         tabs: this.persistSession
           ? this.tabOrder
@@ -322,6 +636,7 @@ class JarvisBrowserManager extends EventEmitter {
   }
 
   getState() {
+    const activeEngine = this.getActiveSearchEngine();
     return {
       supported: this.isSupported(),
       partition: BROWSER_PARTITION,
@@ -329,10 +644,13 @@ class JarvisBrowserManager extends EventEmitter {
       tabs: this.tabOrder.map((id) => this.tabMeta.get(id)).filter(Boolean),
       bookmarks: this.bookmarks,
       history: this.history,
+      searchHistory: this.searchHistory,
       downloads: this.downloads,
       visible: this.visible,
       homeUrl: this.homeUrl,
-      searchEngineUrl: this.searchEngineUrl,
+      defaultSearchEngineId: activeEngine.id,
+      searchEngineUrl: activeEngine.urlTemplate,
+      searchEngines: this.getSearchEngines(),
     };
   }
 
@@ -503,11 +821,186 @@ class JarvisBrowserManager extends EventEmitter {
     this.savePersistedState();
   }
 
+  recordSearchHistory({ query, engineId, engineName, url }) {
+    const cleanQuery = sanitizeSearchQuery(query);
+    if (!cleanQuery) return null;
+    const urlCheck = validateBrowserNavigationUrl(url, { allowBlank: false });
+    if (!urlCheck.ok) return null;
+    const cleanEngineId = sanitizeControlChars(engineId || DEFAULT_SEARCH_ENGINE_ID, 80) || DEFAULT_SEARCH_ENGINE_ID;
+    const cleanEngineName = sanitizeSearchEngineName(engineName || 'Search') || 'Search';
+    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+
+    const head = this.searchHistory[0];
+    if (head && head.query === cleanQuery && head.engineId === cleanEngineId) {
+      const headMs = Date.parse(head.searchedAt);
+      if (Number.isFinite(headMs) && nowMs - headMs <= DUPLICATE_SEARCH_WINDOW_MS) {
+        head.searchedAt = nowIso;
+        head.url = urlCheck.url;
+        head.engineName = cleanEngineName;
+        this.savePersistedState();
+        return head;
+      }
+    }
+
+    const entry = {
+      id: `sh-${crypto.randomUUID().slice(0, 8)}`,
+      query: cleanQuery,
+      engineId: cleanEngineId,
+      engineName: cleanEngineName,
+      url: urlCheck.url,
+      searchedAt: nowIso,
+    };
+    this.searchHistory.unshift(entry);
+    this.searchHistory = this.searchHistory.slice(0, MAX_SEARCH_HISTORY_ITEMS);
+    this.savePersistedState();
+    return entry;
+  }
+
+  removeSearchHistoryEntry(entryId) {
+    if (typeof entryId !== 'string' || !entryId.trim()) {
+      return { ok: false, error: 'Invalid search history entry ID.' };
+    }
+    const before = this.searchHistory.length;
+    this.searchHistory = this.searchHistory.filter((entry) => entry.id !== entryId.trim());
+    if (this.searchHistory.length === before) {
+      return { ok: false, error: 'Search history entry not found.' };
+    }
+    this.savePersistedState();
+    this.emitState();
+    return { ok: true, state: this.getState() };
+  }
+
+  clearSearchHistory() {
+    this.searchHistory = [];
+    this.savePersistedState();
+    this.emitState();
+    return { ok: true, state: this.getState() };
+  }
+
+  setDefaultSearchEngine(engineId) {
+    const engine = this.getSearchEngineById(engineId);
+    if (!engine) {
+      return { ok: false, error: 'Search engine not found.' };
+    }
+    this.defaultSearchEngineId = engine.id;
+    this.searchEngineUrl = engine.urlTemplate;
+    this.savePersistedState();
+    this.emitState();
+    return { ok: true, engine, state: this.getState() };
+  }
+
+  addCustomSearchEngine(payload = {}) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return { ok: false, error: 'Custom search engine payload must be an object.' };
+    }
+    if (this.customSearchEngines.length >= MAX_CUSTOM_SEARCH_ENGINES) {
+      return { ok: false, error: `Maximum of ${MAX_CUSTOM_SEARCH_ENGINES} custom search engines reached.` };
+    }
+    const name = sanitizeSearchEngineName(payload.name);
+    if (!name) {
+      return { ok: false, error: 'Search engine display name is required.' };
+    }
+    const tplCheck = validateSearchUrlTemplate(payload.urlTemplate);
+    if (!tplCheck.ok) {
+      return { ok: false, error: tplCheck.error };
+    }
+    const now = new Date().toISOString();
+    const engine = {
+      id: `custom-${crypto.randomUUID().slice(0, 8)}`,
+      name,
+      urlTemplate: tplCheck.urlTemplate,
+      isBuiltIn: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.customSearchEngines.push(engine);
+    this.savePersistedState();
+    this.emitState();
+    return { ok: true, engine, state: this.getState() };
+  }
+
+  updateCustomSearchEngine(engineId, payload = {}) {
+    if (typeof engineId !== 'string' || !engineId.trim()) {
+      return { ok: false, error: 'Invalid search engine ID.' };
+    }
+    const id = engineId.trim();
+    if (BUILT_IN_SEARCH_ENGINE_MAP.has(id)) {
+      return { ok: false, error: 'Built-in search engines cannot be edited.' };
+    }
+    const idx = this.customSearchEngines.findIndex((e) => e.id === id);
+    if (idx === -1) {
+      return { ok: false, error: 'Custom search engine not found.' };
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return { ok: false, error: 'Custom search engine payload must be an object.' };
+    }
+    const nextName = payload.name !== undefined ? sanitizeSearchEngineName(payload.name) : this.customSearchEngines[idx].name;
+    if (!nextName) {
+      return { ok: false, error: 'Search engine display name is required.' };
+    }
+    let nextTemplate = this.customSearchEngines[idx].urlTemplate;
+    if (payload.urlTemplate !== undefined) {
+      const tplCheck = validateSearchUrlTemplate(payload.urlTemplate);
+      if (!tplCheck.ok) {
+        return { ok: false, error: tplCheck.error };
+      }
+      nextTemplate = tplCheck.urlTemplate;
+    }
+    const updated = {
+      ...this.customSearchEngines[idx],
+      name: nextName,
+      urlTemplate: nextTemplate,
+      isBuiltIn: false,
+      updatedAt: new Date().toISOString(),
+    };
+    this.customSearchEngines[idx] = updated;
+    if (this.defaultSearchEngineId === id) {
+      this.searchEngineUrl = updated.urlTemplate;
+    }
+    this.savePersistedState();
+    this.emitState();
+    return { ok: true, engine: updated, state: this.getState() };
+  }
+
+  deleteCustomSearchEngine(engineId) {
+    if (typeof engineId !== 'string' || !engineId.trim()) {
+      return { ok: false, error: 'Invalid search engine ID.' };
+    }
+    const id = engineId.trim();
+    if (BUILT_IN_SEARCH_ENGINE_MAP.has(id)) {
+      return { ok: false, error: 'Built-in search engines cannot be deleted.' };
+    }
+    const idx = this.customSearchEngines.findIndex((e) => e.id === id);
+    if (idx === -1) {
+      return { ok: false, error: 'Custom search engine not found.' };
+    }
+    this.customSearchEngines.splice(idx, 1);
+    if (this.defaultSearchEngineId === id) {
+      this.defaultSearchEngineId = DEFAULT_SEARCH_ENGINE_ID;
+      this.searchEngineUrl = DEFAULT_SEARCH_ENGINE_URL;
+    }
+    this.savePersistedState();
+    this.emitState();
+    return { ok: true, state: this.getState() };
+  }
+
+  restoreDefaultSearchEngines(options = {}) {
+    this.defaultSearchEngineId = DEFAULT_SEARCH_ENGINE_ID;
+    this.searchEngineUrl = DEFAULT_SEARCH_ENGINE_URL;
+    if (options && options.removeCustom === true && options.confirmed === true) {
+      this.customSearchEngines = [];
+    }
+    this.savePersistedState();
+    this.emitState();
+    return { ok: true, state: this.getState() };
+  }
+
   createTab(rawUrl = this.homeUrl, activate = true) {
     if (this.tabOrder.length >= MAX_TABS) {
       return { ok: false, error: `Maximum of ${MAX_TABS} open tabs reached.` };
     }
-    const target = resolveAddressInput(rawUrl || this.homeUrl, this.searchEngineUrl);
+    const target = resolveAddressInput(rawUrl || this.homeUrl, this.getActiveSearchEngine());
     if (!target.ok) {
       return { ok: false, error: target.error };
     }
@@ -704,13 +1197,16 @@ class JarvisBrowserManager extends EventEmitter {
     return { ok: true, tabId, state: this.getState() };
   }
 
-  navigate(rawInput, tabId = this.activeTabId) {
-    const target = resolveAddressInput(rawInput, this.searchEngineUrl);
-    if (!target.ok) {
-      return { ok: false, error: target.error };
-    }
+  _applyResolvedNavigation(target, tabId) {
     if (!tabId || !this.tabMeta.has(tabId)) {
-      return this.createTab(target.url, true);
+      const created = this.createTab(target.url, true);
+      if (!created.ok) return created;
+      return {
+        ...created,
+        search: target.isSearch
+          ? { query: target.query, engineId: target.engineId, engineName: target.engineName, url: target.url }
+          : undefined,
+      };
     }
     const meta = this.tabMeta.get(tabId);
     meta.url = target.url;
@@ -730,7 +1226,89 @@ class JarvisBrowserManager extends EventEmitter {
     }
     this.savePersistedState();
     this.emitState();
-    return { ok: true, tabId, state: this.getState() };
+    return {
+      ok: true,
+      tabId,
+      state: this.getState(),
+      search: target.isSearch
+        ? { query: target.query, engineId: target.engineId, engineName: target.engineName, url: target.url }
+        : undefined,
+    };
+  }
+
+  search(rawQuery, options = {}) {
+    const cleanQuery = sanitizeSearchQuery(rawQuery);
+    if (!cleanQuery) {
+      return { ok: false, error: 'Search query cannot be empty.' };
+    }
+    const engineIdOverride =
+      options && typeof options.engineId === 'string' && options.engineId.trim()
+        ? options.engineId.trim()
+        : undefined;
+    if (engineIdOverride && !this.getSearchEngineById(engineIdOverride)) {
+      return { ok: false, error: 'Selected search engine was not found.' };
+    }
+    const engine = this.getActiveSearchEngine(engineIdOverride);
+    const built = buildSearchUrl(engine.urlTemplate, cleanQuery);
+    if (!built.ok) {
+      return { ok: false, error: built.error };
+    }
+    const target = {
+      ok: true,
+      url: built.url,
+      isBlank: false,
+      isSearch: true,
+      query: built.query,
+      engineId: engine.id,
+      engineName: engine.name,
+    };
+    this.recordSearchHistory({
+      query: target.query,
+      engineId: target.engineId,
+      engineName: target.engineName,
+      url: target.url,
+    });
+    const tabId = options && typeof options.tabId === 'string' ? options.tabId : this.activeTabId;
+    return this._applyResolvedNavigation(target, tabId);
+  }
+
+  repeatSearch(entryId, tabId = this.activeTabId) {
+    if (typeof entryId !== 'string' || !entryId.trim()) {
+      return { ok: false, error: 'Invalid search history entry ID.' };
+    }
+    const entry = this.searchHistory.find((item) => item.id === entryId.trim());
+    if (!entry) {
+      return { ok: false, error: 'Search history entry not found.' };
+    }
+    // Use original engine if it still exists; otherwise fall back to current default without mutating it
+    const engineIdToUse = this.getSearchEngineById(entry.engineId)
+      ? entry.engineId
+      : this.defaultSearchEngineId;
+    return this.search(entry.query, { engineId: engineIdToUse, tabId });
+  }
+
+  navigate(rawInput, tabId = this.activeTabId, options = {}) {
+    const engineIdOverride =
+      options && typeof options.engineId === 'string' && options.engineId.trim()
+        ? options.engineId.trim()
+        : undefined;
+    if (engineIdOverride && !this.getSearchEngineById(engineIdOverride)) {
+      return { ok: false, error: 'Selected search engine was not found.' };
+    }
+    const activeEngine = this.getActiveSearchEngine(engineIdOverride);
+    const target = resolveAddressInput(rawInput, activeEngine);
+    if (!target.ok) {
+      return { ok: false, error: target.error };
+    }
+    if (target.isSearch) {
+      this.recordSearchHistory({
+        query: target.query,
+        engineId: target.engineId,
+        engineName: target.engineName,
+        url: target.url,
+      });
+    }
+    return this._applyResolvedNavigation(target, tabId);
   }
 
   goBack(tabId = this.activeTabId) {
@@ -791,7 +1369,7 @@ class JarvisBrowserManager extends EventEmitter {
     return { ok: true, state: this.getState() };
   }
 
-  async clearSessionData() {
+  async clearSessionData(options = {}) {
     if (this.isSupported()) {
       const browserSession = this.electron.session.fromPartition(BROWSER_PARTITION);
       await browserSession.clearStorageData({
@@ -799,7 +1377,11 @@ class JarvisBrowserManager extends EventEmitter {
       });
       await browserSession.clearCache();
     }
+    // Always clears visited-page history; dedicated search history is cleared only when explicitly requested
     this.history = [];
+    if (options && options.clearSearchHistory === true) {
+      this.searchHistory = [];
+    }
     this.savePersistedState();
     this.emitState();
     return { ok: true, state: this.getState() };
@@ -811,13 +1393,45 @@ class JarvisBrowserManager extends EventEmitter {
       if (!check.ok) return { ok: false, error: `Invalid home URL: ${check.error}` };
       this.homeUrl = check.url;
     }
-    if (patch.searchEngineUrl !== undefined) {
-      if (typeof patch.searchEngineUrl !== 'string' || !patch.searchEngineUrl.includes('{query}')) {
-        return { ok: false, error: 'Search engine URL must contain {query}.' };
+    if (patch.defaultSearchEngineId !== undefined) {
+      const engine = this.getSearchEngineById(patch.defaultSearchEngineId);
+      if (!engine) return { ok: false, error: 'Search engine not found.' };
+      this.defaultSearchEngineId = engine.id;
+      this.searchEngineUrl = engine.urlTemplate;
+    } else if (patch.searchEngineUrl !== undefined) {
+      const tplCheck = validateSearchUrlTemplate(patch.searchEngineUrl);
+      if (!tplCheck.ok) return { ok: false, error: `Invalid search engine URL: ${tplCheck.error}` };
+      const matchedBuiltIn = BUILT_IN_SEARCH_ENGINES.find((e) => e.urlTemplate === tplCheck.urlTemplate);
+      const matchedCustom = this.customSearchEngines.find((e) => e.urlTemplate === tplCheck.urlTemplate);
+      if (matchedBuiltIn) {
+        this.defaultSearchEngineId = matchedBuiltIn.id;
+        this.searchEngineUrl = matchedBuiltIn.urlTemplate;
+      } else if (matchedCustom) {
+        this.defaultSearchEngineId = matchedCustom.id;
+        this.searchEngineUrl = matchedCustom.urlTemplate;
+      } else {
+        if (this.customSearchEngines.length >= MAX_CUSTOM_SEARCH_ENGINES) {
+          return { ok: false, error: `Maximum of ${MAX_CUSTOM_SEARCH_ENGINES} custom search engines reached.` };
+        }
+        let hostLabel = 'Custom Search';
+        try {
+          hostLabel = new URL(tplCheck.urlTemplate.replace(/\{query\}/g, () => QUERY_SENTINEL)).hostname.replace(/^www\./i, '');
+        } catch {
+          // keep default
+        }
+        const now = new Date().toISOString();
+        const created = {
+          id: `custom-${crypto.randomUUID().slice(0, 8)}`,
+          name: sanitizeSearchEngineName(`Custom (${hostLabel})`) || 'Custom Search',
+          urlTemplate: tplCheck.urlTemplate,
+          isBuiltIn: false,
+          createdAt: now,
+          updatedAt: now,
+        };
+        this.customSearchEngines.push(created);
+        this.defaultSearchEngineId = created.id;
+        this.searchEngineUrl = created.urlTemplate;
       }
-      const check = validateBrowserNavigationUrl(patch.searchEngineUrl.replace('{query}', 'test'), { allowBlank: false });
-      if (!check.ok) return { ok: false, error: `Invalid search engine URL: ${check.error}` };
-      this.searchEngineUrl = patch.searchEngineUrl;
     }
     if (typeof patch.persistSession === 'boolean') {
       this.persistSession = patch.persistSession;
@@ -875,10 +1489,22 @@ class JarvisBrowserManager extends EventEmitter {
 module.exports = {
   BROWSER_PARTITION,
   DEFAULT_HOME_URL,
+  DEFAULT_SEARCH_ENGINE_ID,
   DEFAULT_SEARCH_ENGINE_URL,
+  BUILT_IN_SEARCH_ENGINES,
+  MAX_CUSTOM_SEARCH_ENGINES,
+  MAX_SEARCH_HISTORY_ITEMS,
+  MAX_SEARCH_QUERY_LENGTH,
+  MAX_SEARCH_ENGINE_NAME_LENGTH,
+  MAX_SEARCH_TEMPLATE_LENGTH,
   MAX_EXTRACTED_TEXT_CHARS,
   isBlockedBrowserHostname,
   validateBrowserNavigationUrl,
+  validateSearchUrlTemplate,
+  encodeSearchQuery,
+  buildSearchUrl,
+  sanitizeSearchQuery,
+  sanitizeSearchEngineName,
   resolveAddressInput,
   sanitizeDownloadFilename,
   sanitizePageContent,

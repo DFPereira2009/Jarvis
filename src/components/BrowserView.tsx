@@ -5,6 +5,7 @@ import {
   ArrowRight,
   Bookmark,
   BookmarkCheck,
+  ChevronDown,
   Clock,
   Download,
   ExternalLink,
@@ -14,6 +15,8 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
+  Settings,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -23,12 +26,21 @@ import type {
   JarvisBrowserBookmark,
   JarvisBrowserHistoryEntry,
   JarvisBrowserPageContent,
+  JarvisBrowserSearchHistoryEntry,
   JarvisBrowserState,
+  JarvisSearchEngine,
 } from '../shared/types';
 import { apiFetch } from '../utils/apiClient';
 
 const WEB_BOOKMARKS_KEY = 'jarvis.browser.web.bookmarks';
 const WEB_HISTORY_KEY = 'jarvis.browser.web.history';
+const FALLBACK_BUILT_IN_ENGINES: JarvisSearchEngine[] = [
+  { id: 'duckduckgo', name: 'DuckDuckGo', urlTemplate: 'https://duckduckgo.com/?q={query}', isBuiltIn: true },
+  { id: 'google', name: 'Google', urlTemplate: 'https://www.google.com/search?q={query}', isBuiltIn: true },
+  { id: 'bing', name: 'Bing', urlTemplate: 'https://www.bing.com/search?q={query}', isBuiltIn: true },
+  { id: 'brave', name: 'Brave Search', urlTemplate: 'https://search.brave.com/search?q={query}', isBuiltIn: true },
+  { id: 'startpage', name: 'Startpage', urlTemplate: 'https://www.startpage.com/sp/search?query={query}', isBuiltIn: true },
+];
 
 export interface ActiveAiContextSummary {
   provider: 'ollama' | 'cloud';
@@ -45,9 +57,25 @@ interface BrowserViewProps {
   activeAiInfo: ActiveAiContextSummary;
   onAskJarvisWithPage: (payload: { url: string; title: string; text: string; truncated: boolean }) => void;
   onOpenSecuritySettings: () => void;
+  onOpenBrowserSettings?: () => void;
 }
 
-type DrawerTab = 'bookmarks' | 'history' | 'downloads';
+type DrawerTab = 'bookmarks' | 'history' | 'searches' | 'downloads';
+
+function formatShortTimestamp(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return '';
+  try {
+    return new Date(ms).toLocaleString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
 
 function loadWebList<T>(key: string): T[] {
   try {
@@ -72,11 +100,11 @@ export function BrowserView({
   pendingUrl = null,
   onConsumePendingUrl,
   defaultHomeUrl = 'https://duckduckgo.com',
-  defaultSearchEngineUrl = 'https://duckduckgo.com/?q={query}',
   externalIntegrationsAuthorized,
   activeAiInfo,
   onAskJarvisWithPage,
   onOpenSecuritySettings,
+  onOpenBrowserSettings,
 }: BrowserViewProps) {
   const bridge = typeof window !== 'undefined' ? window.jarvisDesktop : undefined;
   const isNativeBrowser = Boolean(
@@ -90,6 +118,10 @@ export function BrowserView({
   const [nativeState, setNativeState] = useState<JarvisBrowserState | null>(null);
   const [addressDraft, setAddressDraft] = useState('');
   const [drawerTab, setDrawerTab] = useState<DrawerTab | null>(null);
+  const [engineMenuOpen, setEngineMenuOpen] = useState(false);
+  const [oneOffEngineId, setOneOffEngineId] = useState<string | null>(null);
+  const [searchFilterText, setSearchFilterText] = useState('');
+  const [searchFilterEngineId, setSearchFilterEngineId] = useState<string>('all');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
 
@@ -120,7 +152,31 @@ export function BrowserView({
     return nativeState.tabs.find((t) => t.id === nativeState.activeTabId) ?? nativeState.tabs[0] ?? null;
   }, [nativeState]);
 
-  const isOverlayOpen = Boolean(drawerTab || askConsentOpen);
+  const searchEngines = useMemo<JarvisSearchEngine[]>(() => {
+    if (isNativeBrowser && nativeState?.searchEngines?.length) {
+      return nativeState.searchEngines;
+    }
+    return FALLBACK_BUILT_IN_ENGINES;
+  }, [isNativeBrowser, nativeState?.searchEngines]);
+
+  const defaultEngine = useMemo<JarvisSearchEngine>(() => {
+    const id = nativeState?.defaultSearchEngineId ?? 'duckduckgo';
+    return searchEngines.find((e) => e.id === id) ?? searchEngines[0] ?? FALLBACK_BUILT_IN_ENGINES[0];
+  }, [nativeState?.defaultSearchEngineId, searchEngines]);
+
+  const effectiveEngine = useMemo<JarvisSearchEngine>(() => {
+    if (oneOffEngineId) {
+      const matched = searchEngines.find((e) => e.id === oneOffEngineId);
+      if (matched) return matched;
+    }
+    return defaultEngine;
+  }, [defaultEngine, oneOffEngineId, searchEngines]);
+
+  const effectiveHomeUrl = nativeState?.homeUrl || defaultHomeUrl;
+  const looksLikeFullUrl = /^https?:\/\//i.test(addressDraft.trim());
+
+  // Include engineMenuOpen so the native WebContentsView pauses behind the engine selector popover
+  const isOverlayOpen = Boolean(drawerTab || askConsentOpen || engineMenuOpen);
 
   const syncBounds = useCallback(() => {
     if (!isNativeBrowser || !bridge?.browserSetBounds || !viewportRef.current) return;
@@ -133,7 +189,7 @@ export function BrowserView({
     });
   }, [bridge, isNativeBrowser]);
 
-  // Mount & sync native WebContentsView lifecycle
+  // Mount & sync native WebContentsView lifecycle — NEVER overwrite persisted settings on mount
   useEffect(() => {
     if (!isNativeBrowser || !bridge?.browserGetState || !bridge.browserSetVisible) return;
     let active = true;
@@ -153,19 +209,12 @@ export function BrowserView({
           })
         : () => {};
 
-    if (bridge.browserUpdateSettings) {
-      void bridge.browserUpdateSettings({
-        homeUrl: defaultHomeUrl,
-        searchEngineUrl: defaultSearchEngineUrl,
-      });
-    }
-
     return () => {
       active = false;
       unsubscribe();
       void bridge.browserSetVisible?.(false);
     };
-  }, [bridge, defaultHomeUrl, defaultSearchEngineUrl, isNativeBrowser]);
+  }, [bridge, isNativeBrowser]);
 
   // Hide native WebContentsView whenever an in-app drawer or consent modal is open so it cannot cover React overlays
   useEffect(() => {
@@ -272,9 +321,20 @@ export function BrowserView({
     if (!input) return;
     setErrorMsg(null);
     setNoticeMsg(null);
+    setEngineMenuOpen(false);
     if (isNativeBrowser && bridge?.browserNavigate) {
-      const res = await bridge.browserNavigate(input, activeTab?.id);
-      if (!res.ok) setErrorMsg(res.error || 'Navigation blocked.');
+      const overrideId = oneOffEngineId ?? undefined;
+      const res = await bridge.browserNavigate(
+        input,
+        activeTab?.id,
+        overrideId ? { engineId: overrideId } : undefined
+      );
+      if (!res.ok) {
+        setErrorMsg(res.error || 'Navigation blocked.');
+      } else if (res.search && overrideId) {
+        // Clear one-off selection after it has been used once so default remains unchanged
+        setOneOffEngineId(null);
+      }
     } else {
       await handleWebRead(input);
     }
@@ -338,7 +398,33 @@ export function BrowserView({
 
   const bookmarksList = isNativeBrowser ? nativeState?.bookmarks ?? [] : webBookmarks;
   const historyList = isNativeBrowser ? nativeState?.history ?? [] : webHistory;
+  const searchHistoryList = useMemo<JarvisBrowserSearchHistoryEntry[]>(() => {
+    return isNativeBrowser ? nativeState?.searchHistory ?? [] : [];
+  }, [isNativeBrowser, nativeState?.searchHistory]);
   const downloadsList = isNativeBrowser ? nativeState?.downloads ?? [] : [];
+
+  const searchFilterEngines = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const e of searchEngines) {
+      map.set(e.id, e.name);
+    }
+    for (const s of searchHistoryList) {
+      if (!map.has(s.engineId)) map.set(s.engineId, s.engineName);
+    }
+    return Array.from(map.entries()).map(([id, name]) => ({ id, name }));
+  }, [searchEngines, searchHistoryList]);
+
+  const filteredSearchHistory = useMemo(() => {
+    const needle = searchFilterText.trim().toLowerCase();
+    return searchHistoryList.filter((entry) => {
+      if (searchFilterEngineId !== 'all' && entry.engineId !== searchFilterEngineId) return false;
+      if (!needle) return true;
+      return (
+        entry.query.toLowerCase().includes(needle) ||
+        entry.engineName.toLowerCase().includes(needle)
+      );
+    });
+  }, [searchFilterEngineId, searchFilterText, searchHistoryList]);
 
   return (
     <div className="flex h-[calc(100vh-5.5rem)] min-h-[520px] flex-col rounded-xl border border-slate-300/60 bg-white/70 overflow-hidden dark:border-sky-200/12 dark:bg-slate-950/75">
@@ -381,7 +467,7 @@ export function BrowserView({
           })}
           <button
             type="button"
-            onClick={() => void bridge?.browserCreateTab?.(defaultHomeUrl, true)}
+            onClick={() => void bridge?.browserCreateTab?.(effectiveHomeUrl, true)}
             aria-label="New tab"
             title="New tab"
             className="mb-1 ml-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-200/80 dark:text-slate-300 dark:hover:bg-slate-800"
@@ -427,7 +513,7 @@ export function BrowserView({
             </button>
             <button
               type="button"
-              onClick={() => void bridge?.browserNavigate?.(defaultHomeUrl, activeTab?.id)}
+              onClick={() => void bridge?.browserNavigate?.(effectiveHomeUrl, activeTab?.id)}
               aria-label="Home"
               className="rounded-lg p-1.5 text-slate-700 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
             >
@@ -436,16 +522,140 @@ export function BrowserView({
           </div>
         )}
 
-        <form onSubmit={(e) => void handleSubmitAddress(e)} className="relative flex min-w-[200px] flex-1 items-center">
-          <Lock className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-slate-400" />
-          <input
-            type="text"
-            value={addressDraft}
-            onChange={(e) => setAddressDraft(e.target.value)}
-            placeholder={isNativeBrowser ? 'Search or enter https:// URL...' : 'Enter public https:// URL to read safely...'}
-            aria-label="Address bar"
-            className="w-full rounded-lg border border-slate-300/80 bg-slate-50 py-1.5 pl-8 pr-3 font-mono text-xs text-slate-900 focus:border-sky-400 focus:bg-white focus:outline-none dark:border-sky-200/15 dark:bg-slate-900 dark:text-slate-100"
-          />
+        <form onSubmit={(e) => void handleSubmitAddress(e)} className="relative flex min-w-[200px] flex-1 items-center gap-1.5">
+          {isNativeBrowser && (
+            <div className="relative shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setDrawerTab(null);
+                  setEngineMenuOpen((open) => !open);
+                }}
+                aria-label={`Search engine: ${effectiveEngine.name}`}
+                aria-expanded={engineMenuOpen}
+                title={
+                  oneOffEngineId
+                    ? `One-off search engine: ${effectiveEngine.name} (default: ${defaultEngine.name})`
+                    : `Search engine: ${effectiveEngine.name}`
+                }
+                className={`inline-flex h-8 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-colors ${
+                  oneOffEngineId
+                    ? 'border-sky-500/50 bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                    : 'border-slate-300/80 bg-slate-50 text-slate-700 hover:bg-slate-200/60 dark:border-sky-200/15 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
+                }`}
+              >
+                <Search className="h-3 w-3 shrink-0" />
+                <span className="max-w-[92px] truncate">{effectiveEngine.name}</span>
+                <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
+              </button>
+
+              {engineMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="Choose search engine"
+                  className="absolute left-0 top-full z-40 mt-1.5 w-64 rounded-xl border border-slate-300/80 bg-white p-1.5 shadow-xl dark:border-sky-200/15 dark:bg-slate-950"
+                >
+                  <div className="flex items-center justify-between px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.08em] text-slate-500">
+                    <span>Search engine</span>
+                    {oneOffEngineId && (
+                      <button
+                        type="button"
+                        onClick={() => setOneOffEngineId(null)}
+                        className="text-sky-600 hover:underline dark:text-sky-400"
+                      >
+                        Reset
+                      </button>
+                    )}
+                  </div>
+                  <div className="max-h-56 space-y-0.5 overflow-y-auto py-0.5">
+                    {searchEngines.map((engine) => {
+                      const isDefault = engine.id === defaultEngine.id;
+                      const isSelected = engine.id === effectiveEngine.id;
+                      return (
+                        <div
+                          key={engine.id}
+                          className={`flex items-center justify-between gap-1 rounded-lg px-2 py-1.5 text-xs ${
+                            isSelected
+                              ? 'bg-sky-500/15 text-sky-900 dark:text-sky-200'
+                              : 'text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-900'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setOneOffEngineId(isDefault ? null : engine.id);
+                              setEngineMenuOpen(false);
+                            }}
+                            className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                          >
+                            <span className="truncate font-medium">{engine.name}</span>
+                            {isDefault && (
+                              <span className="shrink-0 text-[10px] text-slate-500 dark:text-slate-400">
+                                (Default)
+                              </span>
+                            )}
+                          </button>
+                          {!isDefault && bridge?.browserSetDefaultSearchEngine && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void bridge.browserSetDefaultSearchEngine?.(engine.id).then((res) => {
+                                  if (!res.ok && res.error) setErrorMsg(res.error);
+                                  else setOneOffEngineId(null);
+                                  setEngineMenuOpen(false);
+                                });
+                              }}
+                              className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium text-sky-600 hover:bg-sky-500/15 dark:text-sky-400"
+                            >
+                              Set default
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div className="mt-1 border-t border-slate-200/80 pt-1 dark:border-slate-800">
+                    <div className="px-2 pb-1 text-[10px] text-slate-500">
+                      Clicking an engine uses it for the next search only.
+                    </div>
+                    {onOpenBrowserSettings && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEngineMenuOpen(false);
+                          onOpenBrowserSettings();
+                        }}
+                        className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-xs text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-900"
+                      >
+                        <Settings className="h-3.5 w-3.5" />
+                        <span>Manage search engines…</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="relative flex flex-1 items-center">
+            {(!isNativeBrowser || looksLikeFullUrl) && (
+              <Lock className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-slate-400" />
+            )}
+            <input
+              type="text"
+              value={addressDraft}
+              onChange={(e) => setAddressDraft(e.target.value)}
+              placeholder={
+                isNativeBrowser
+                  ? `Search ${effectiveEngine.name} or enter https:// URL...`
+                  : 'Enter public https:// URL to read safely...'
+              }
+              aria-label="Address bar"
+              className={`w-full rounded-lg border border-slate-300/80 bg-slate-50 py-1.5 pr-3 font-mono text-xs text-slate-900 focus:border-sky-400 focus:bg-white focus:outline-none dark:border-sky-200/15 dark:bg-slate-900 dark:text-slate-100 ${
+                !isNativeBrowser || looksLikeFullUrl ? 'pl-8' : 'pl-3'
+              }`}
+            />
+          </div>
         </form>
 
         <div className="flex items-center gap-1">
@@ -464,7 +674,10 @@ export function BrowserView({
           </button>
           <button
             type="button"
-            onClick={() => setDrawerTab(drawerTab === 'bookmarks' ? null : 'bookmarks')}
+            onClick={() => {
+              setEngineMenuOpen(false);
+              setDrawerTab(drawerTab === 'bookmarks' ? null : 'bookmarks');
+            }}
             aria-label="Bookmarks"
             title="Bookmarks"
             className={`rounded-lg px-2 py-1.5 text-xs font-medium transition-colors ${
@@ -477,9 +690,28 @@ export function BrowserView({
           </button>
           <button
             type="button"
-            onClick={() => setDrawerTab(drawerTab === 'history' ? null : 'history')}
+            onClick={() => {
+              setEngineMenuOpen(false);
+              setDrawerTab(drawerTab === 'searches' ? null : 'searches');
+            }}
+            aria-label="Search history"
+            title="Search history"
+            className={`rounded-lg p-1.5 transition-colors ${
+              drawerTab === 'searches'
+                ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                : 'text-slate-600 hover:bg-slate-200/70 dark:text-slate-400 dark:hover:bg-slate-800'
+            }`}
+          >
+            <Search className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setEngineMenuOpen(false);
+              setDrawerTab(drawerTab === 'history' ? null : 'history');
+            }}
             aria-label="History"
-            title="History"
+            title="Browsing history"
             className={`rounded-lg p-1.5 transition-colors ${
               drawerTab === 'history'
                 ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
@@ -491,7 +723,10 @@ export function BrowserView({
           {isNativeBrowser && (
             <button
               type="button"
-              onClick={() => setDrawerTab(drawerTab === 'downloads' ? null : 'downloads')}
+              onClick={() => {
+                setEngineMenuOpen(false);
+                setDrawerTab(drawerTab === 'downloads' ? null : 'downloads');
+              }}
               aria-label="Downloads"
               title="Downloads"
               className={`rounded-lg p-1.5 transition-colors ${
@@ -505,7 +740,10 @@ export function BrowserView({
           )}
           <button
             type="button"
-            onClick={() => void handleOpenAskJarvis()}
+            onClick={() => {
+              setEngineMenuOpen(false);
+              void handleOpenAskJarvis();
+            }}
             className="ml-1 inline-flex items-center gap-1.5 rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-sky-400"
           >
             <Sparkles className="h-3.5 w-3.5" />
@@ -632,7 +870,7 @@ export function BrowserView({
             <div className="flex h-full w-full max-w-md flex-col border-l border-slate-300/70 bg-white shadow-xl dark:border-sky-200/15 dark:bg-slate-950">
               <div className="flex items-center justify-between border-b border-slate-300/60 px-4 py-3 dark:border-sky-200/10">
                 <div className="flex items-center gap-3 text-xs font-semibold uppercase tracking-[0.08em] text-slate-700 dark:text-slate-200">
-                  <span>{drawerTab}</span>
+                  <span>{drawerTab === 'searches' ? 'Search History' : drawerTab === 'history' ? 'Browsing History' : drawerTab}</span>
                 </div>
                 <button
                   type="button"
@@ -689,6 +927,125 @@ export function BrowserView({
                     ))
                   ))}
 
+                {drawerTab === 'searches' && (
+                  <>
+                    {!isNativeBrowser ? (
+                      <div className="rounded-lg border border-slate-300/60 bg-slate-50 p-4 text-xs text-slate-600 dark:border-sky-200/10 dark:bg-slate-900/60 dark:text-slate-300">
+                        Dedicated multi-engine search history is available in the <strong>Jarvis Desktop app</strong>, where searches run inside the isolated WebContentsView without unguarded iframes.
+                      </div>
+                    ) : (
+                      <>
+                        <div className="flex flex-col gap-2 pb-1">
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              value={searchFilterText}
+                              onChange={(e) => setSearchFilterText(e.target.value)}
+                              placeholder="Filter searches..."
+                              aria-label="Filter search history"
+                              className="min-w-0 flex-1 rounded-lg border border-slate-300/80 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-sky-400 focus:outline-none dark:border-sky-200/15 dark:bg-slate-900 dark:text-slate-100"
+                            />
+                            <select
+                              value={searchFilterEngineId}
+                              onChange={(e) => setSearchFilterEngineId(e.target.value)}
+                              aria-label="Filter by search engine"
+                              className="rounded-lg border border-slate-300/80 bg-slate-50 px-2 py-1.5 text-xs text-slate-900 focus:border-sky-400 focus:outline-none dark:border-sky-200/15 dark:bg-slate-900 dark:text-slate-100"
+                            >
+                              <option value="all">All engines</option>
+                              {searchFilterEngines.map((eng) => (
+                                <option key={eng.id} value={eng.id}>
+                                  {eng.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          {searchHistoryList.length > 0 && (
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="text-slate-500">
+                                {filteredSearchHistory.length} of {searchHistoryList.length} searches
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void bridge?.browserClearSearchHistory?.();
+                                }}
+                                className="font-medium text-rose-600 hover:underline dark:text-rose-300"
+                              >
+                                Clear search history
+                              </button>
+                            </div>
+                          )}
+                        </div>
+
+                        {filteredSearchHistory.length === 0 ? (
+                          <div className="py-8 text-center text-xs text-slate-500">
+                            {searchHistoryList.length === 0
+                              ? 'Search history is empty. Explicit searches from the address bar appear here.'
+                              : 'No searches match the current filter.'}
+                          </div>
+                        ) : (
+                          filteredSearchHistory.map((entry) => (
+                            <div
+                              key={entry.id}
+                              className="flex items-start justify-between gap-2 rounded-lg border border-slate-300/60 px-3 py-2 text-xs dark:border-sky-200/10"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setDrawerTab(null);
+                                  void bridge?.browserRepeatSearch?.(entry.id, activeTab?.id).then((res) => {
+                                    if (!res.ok && res.error) setErrorMsg(res.error);
+                                  });
+                                }}
+                                className="min-w-0 flex-1 text-left"
+                                title={`Repeat search on ${entry.engineName}`}
+                              >
+                                <div className="truncate font-medium text-slate-900 dark:text-slate-100">
+                                  {entry.query}
+                                </div>
+                                <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-slate-500">
+                                  <span className="font-medium text-sky-700 dark:text-sky-300">
+                                    {entry.engineName}
+                                  </span>
+                                  <span>·</span>
+                                  <span>{formatShortTimestamp(entry.searchedAt)}</span>
+                                </div>
+                              </button>
+                              <div className="flex shrink-0 items-center gap-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setDrawerTab(null);
+                                    void bridge?.browserRepeatSearch?.(entry.id, activeTab?.id).then((res) => {
+                                      if (!res.ok && res.error) setErrorMsg(res.error);
+                                    });
+                                  }}
+                                  aria-label={`Repeat search ${entry.query}`}
+                                  title="Repeat search"
+                                  className="p-1 text-slate-400 hover:text-sky-500"
+                                >
+                                  <RotateCcw className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void bridge?.browserRemoveSearchHistory?.(entry.id);
+                                  }}
+                                  aria-label={`Delete search ${entry.query}`}
+                                  title="Delete search"
+                                  className="p-1 text-slate-400 hover:text-rose-500"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          ))
+                        )}
+                      </>
+                    )}
+                  </>
+                )}
+
                 {drawerTab === 'history' && (
                   <>
                     {historyList.length > 0 && (
@@ -705,7 +1062,7 @@ export function BrowserView({
                           }}
                           className="text-xs font-medium text-rose-600 hover:underline dark:text-rose-300"
                         >
-                          Clear history
+                          Clear browsing history
                         </button>
                       </div>
                     )}
@@ -762,14 +1119,17 @@ export function BrowserView({
                   <button
                     type="button"
                     onClick={() => {
-                      void bridge?.browserClearSessionData?.().then(() => {
-                        setNoticeMsg('Cleared isolated browser cookies, cache, storage, and history.');
+                      void bridge?.browserClearSessionData?.({ clearSearchHistory: false }).then(() => {
+                        setNoticeMsg('Cleared isolated browser cookies, cache, storage, and visited-page history. Search history and search engines were preserved.');
                       });
                     }}
                     className="w-full rounded-lg border border-rose-500/35 px-3 py-2 text-xs font-medium text-rose-700 hover:bg-rose-500/10 dark:text-rose-300"
                   >
                     Clear Browser Cookies &amp; Session Data
                   </button>
+                  <p className="mt-1.5 text-center text-[10px] text-slate-500">
+                    Clears cookies, cache, storage, and page history. Use the Searches tab to clear search history separately.
+                  </p>
                 </div>
               )}
             </div>

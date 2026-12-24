@@ -392,8 +392,9 @@ test('OpenRouter & NVIDIA report served model identity, zero local VRAM, ready u
       baseUrl: srv.url + '/api/v1',
       getApiKey: () => 'valid-key',
     });
-    // Configured before probing should report ready (not falsely degraded)
-    assert.equal(adapter.getSummary().status, 'ready');
+    // Configured before probing must report configured_untested (neither falsely ready nor degraded)
+    assert.equal(adapter.getSummary().status, 'configured_untested');
+    assert.equal(adapter.getSummary().reachable, null);
 
     const disc = await adapter.discoverModels();
     assert.equal(disc.ok, true);

@@ -20,6 +20,7 @@ const { registerIpcHandlers } = require('./ipc-handlers.cjs');
 const { AudioMixerManager } = require('./audio-mixer.cjs');
 const { UpdaterService, isTrustedGitHubHttpsUrl } = require('./updater.cjs');
 const { JarvisBrowserManager } = require('./browser-manager.cjs');
+const { OllamaRuntimeManager, DEFAULT_OLLAMA_ENDPOINT } = require('./ollama-runtime.cjs');
 
 const ELECTRON_DIR = __dirname;
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -30,6 +31,7 @@ let backendManager = null;
 let audioMixer = null;
 let updaterService = null;
 let browserManager = null;
+let ollamaRuntime = null;
 let isQuitting = false;
 let cleanupFinished = false;
 let startupLockPromise = null;
@@ -389,6 +391,23 @@ async function bootBackend() {
         }
         await mainWindow.loadURL(info.url);
       }
+      if (ollamaRuntime && info.url) {
+        const configuredEndpoint = readConfiguredOllamaUrl(getDataDir());
+        if (configuredEndpoint) {
+          ollamaRuntime.setEndpoint(configuredEndpoint);
+        }
+        // Start silently in the background without blocking window load; sync models once ready
+        void ollamaRuntime
+          .ensureRunning()
+          .then((res) => {
+            if (res && res.ok && backendManager?.activeUrl) {
+              return syncOllamaModelsWithBackend(backendManager.activeUrl, configuredEndpoint || ollamaRuntime.endpoint);
+            }
+            return null;
+          })
+          .catch(() => {});
+      }
+
       return { ok: true, url: info.url };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -408,6 +427,60 @@ async function bootBackend() {
   })();
 
   return startupLockPromise;
+}
+
+function readConfiguredOllamaUrl(dataDir) {
+  const candidates = [
+    path.join(dataDir, 'config', 'jarvis.config.json'),
+    path.join(dataDir, 'jarvis.config.json'),
+  ];
+  for (const filePath of candidates) {
+    try {
+      if (!fs.existsSync(filePath)) continue;
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+      const candidate = parsed?.ai?.ollamaUrl;
+      if (typeof candidate === 'string' && candidate.trim()) {
+        return candidate.trim();
+      }
+    } catch {
+      // Ignore unreadable/malformed config and fall back to default endpoint
+    }
+  }
+  return DEFAULT_OLLAMA_ENDPOINT;
+}
+
+function syncOllamaModelsWithBackend(backendUrl, ollamaEndpoint) {
+  return new Promise((resolve) => {
+    try {
+      const target = new URL('/api/models/ollama/probe', backendUrl);
+      const httpMod = target.protocol === 'https:' ? require('node:https') : require('node:http');
+      const payload = JSON.stringify({ url: ollamaEndpoint });
+      const req = httpMod.request(
+        target,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(payload),
+          },
+          timeout: 5000,
+        },
+        (res) => {
+          res.resume();
+          res.on('end', () => resolve(res.statusCode >= 200 && res.statusCode < 300));
+        }
+      );
+      req.on('error', () => resolve(false));
+      req.on('timeout', () => {
+        req.destroy();
+        resolve(false);
+      });
+      req.write(payload);
+      req.end();
+    } catch {
+      resolve(false);
+    }
+  });
 }
 
 function showDesktopNotification({ title, body, silent }) {
@@ -486,6 +559,16 @@ if (!gotLock) {
       }
     });
 
+    ollamaRuntime = new OllamaRuntimeManager({
+      endpoint: readConfiguredOllamaUrl(getDataDir()),
+      startupTimeoutMs: 25000,
+    });
+    ollamaRuntime.on('state-changed', (nextState) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('jarvis:ollama-state-changed', nextState);
+      }
+    });
+
     registerIpcHandlers(ipcMain, {
       appName: 'Jarvis',
       appVersion: app.getVersion(),
@@ -500,6 +583,7 @@ if (!gotLock) {
       getAudioMixer: () => audioMixer,
       getUpdater: () => updaterService,
       getBrowserManager: () => browserManager,
+      getOllamaRuntime: () => ollamaRuntime,
       openExternalReleaseUrl: async (url) => {
         if (!isTrustedGitHubHttpsUrl(url, { releasePageOnly: true })) {
           return { ok: false, error: 'Untrusted release URL blocked.' };
@@ -550,15 +634,20 @@ app.on('before-quit', (event) => {
     tray = null;
   }
 
-  if (backendManager) {
+  const activeOllama = ollamaRuntime;
+  const activeBackend = backendManager;
+  ollamaRuntime = null;
+  backendManager = null;
+
+  if (activeOllama || activeBackend) {
     event.preventDefault();
     cleanupFinished = true;
-    backendManager
-      .stop()
-      .catch(() => {})
-      .finally(() => {
-        app.exit(0);
-      });
+    Promise.allSettled([
+      activeOllama ? activeOllama.dispose() : Promise.resolve(),
+      activeBackend ? activeBackend.stop() : Promise.resolve(),
+    ]).finally(() => {
+      app.exit(0);
+    });
   } else {
     cleanupFinished = true;
   }

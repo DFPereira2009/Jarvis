@@ -116,8 +116,81 @@ contextBridge.exposeInMainWorld('jarvisDesktop', Object.freeze({
     ipcRenderer.invoke('jarvis:browser-create-tab', typeof url === 'string' ? url : undefined, activate !== false),
   browserCloseTab: (tabId) => ipcRenderer.invoke('jarvis:browser-close-tab', String(tabId || '')),
   browserSelectTab: (tabId) => ipcRenderer.invoke('jarvis:browser-select-tab', String(tabId || '')),
-  browserNavigate: (input, tabId) =>
-    ipcRenderer.invoke('jarvis:browser-navigate', String(input || ''), typeof tabId === 'string' ? tabId : undefined),
+  browserNavigate: (input, tabId, options) => {
+    const safeOptions =
+      options && typeof options === 'object' && !Array.isArray(options) && typeof options.engineId === 'string'
+        ? { engineId: options.engineId }
+        : undefined;
+    return ipcRenderer.invoke(
+      'jarvis:browser-navigate',
+      String(input || ''),
+      typeof tabId === 'string' ? tabId : undefined,
+      safeOptions
+    );
+  },
+  browserSearch: (query, options) => {
+    if (typeof query !== 'string' || !query.trim()) {
+      return Promise.resolve({ ok: false, error: 'Search query cannot be empty.' });
+    }
+    const safeOptions =
+      options && typeof options === 'object' && !Array.isArray(options)
+        ? {
+            engineId: typeof options.engineId === 'string' ? options.engineId : undefined,
+            tabId: typeof options.tabId === 'string' ? options.tabId : undefined,
+          }
+        : undefined;
+    return ipcRenderer.invoke('jarvis:browser-search', query, safeOptions);
+  },
+  browserSetDefaultSearchEngine: (engineId) => {
+    if (typeof engineId !== 'string' || !engineId.trim()) {
+      return Promise.resolve({ ok: false, error: 'Invalid search engine ID.' });
+    }
+    return ipcRenderer.invoke('jarvis:browser-set-default-search-engine', engineId.trim());
+  },
+  browserAddSearchEngine: (payload) => {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return Promise.resolve({ ok: false, error: 'Invalid custom search engine payload.' });
+    }
+    return ipcRenderer.invoke('jarvis:browser-add-search-engine', {
+      name: typeof payload.name === 'string' ? payload.name : '',
+      urlTemplate: typeof payload.urlTemplate === 'string' ? payload.urlTemplate : '',
+    });
+  },
+  browserUpdateSearchEngine: (engineId, payload) => {
+    if (typeof engineId !== 'string' || !engineId.trim() || !payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return Promise.resolve({ ok: false, error: 'Invalid custom search engine update payload.' });
+    }
+    return ipcRenderer.invoke('jarvis:browser-update-search-engine', engineId.trim(), {
+      name: typeof payload.name === 'string' ? payload.name : undefined,
+      urlTemplate: typeof payload.urlTemplate === 'string' ? payload.urlTemplate : undefined,
+    });
+  },
+  browserDeleteSearchEngine: (engineId) => {
+    if (typeof engineId !== 'string' || !engineId.trim()) {
+      return Promise.resolve({ ok: false, error: 'Invalid search engine ID.' });
+    }
+    return ipcRenderer.invoke('jarvis:browser-delete-search-engine', engineId.trim());
+  },
+  browserRestoreDefaultSearchEngines: (options) => {
+    const safeOptions =
+      options && typeof options === 'object' && !Array.isArray(options)
+        ? { removeCustom: options.removeCustom === true, confirmed: options.confirmed === true }
+        : undefined;
+    return ipcRenderer.invoke('jarvis:browser-restore-default-search-engines', safeOptions);
+  },
+  browserRepeatSearch: (entryId, tabId) => {
+    if (typeof entryId !== 'string' || !entryId.trim()) {
+      return Promise.resolve({ ok: false, error: 'Invalid search history entry ID.' });
+    }
+    return ipcRenderer.invoke('jarvis:browser-repeat-search', entryId.trim(), typeof tabId === 'string' ? tabId : undefined);
+  },
+  browserRemoveSearchHistory: (entryId) => {
+    if (typeof entryId !== 'string' || !entryId.trim()) {
+      return Promise.resolve({ ok: false, error: 'Invalid search history entry ID.' });
+    }
+    return ipcRenderer.invoke('jarvis:browser-remove-search-history', entryId.trim());
+  },
+  browserClearSearchHistory: () => ipcRenderer.invoke('jarvis:browser-clear-search-history'),
   browserGoBack: (tabId) => ipcRenderer.invoke('jarvis:browser-go-back', typeof tabId === 'string' ? tabId : undefined),
   browserGoForward: (tabId) => ipcRenderer.invoke('jarvis:browser-go-forward', typeof tabId === 'string' ? tabId : undefined),
   browserReload: (tabId) => ipcRenderer.invoke('jarvis:browser-reload', typeof tabId === 'string' ? tabId : undefined),
@@ -127,7 +200,13 @@ contextBridge.exposeInMainWorld('jarvisDesktop', Object.freeze({
   browserRemoveBookmark: (bookmarkId) =>
     ipcRenderer.invoke('jarvis:browser-remove-bookmark', String(bookmarkId || '')),
   browserClearHistory: () => ipcRenderer.invoke('jarvis:browser-clear-history'),
-  browserClearSessionData: () => ipcRenderer.invoke('jarvis:browser-clear-session-data'),
+  browserClearSessionData: (options) => {
+    const safeOptions =
+      options && typeof options === 'object' && !Array.isArray(options)
+        ? { clearSearchHistory: options.clearSearchHistory === true }
+        : undefined;
+    return ipcRenderer.invoke('jarvis:browser-clear-session-data', safeOptions);
+  },
   browserExtractActivePage: () => ipcRenderer.invoke('jarvis:browser-extract-active-page'),
   browserUpdateSettings: (patch) => {
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
@@ -136,4 +215,15 @@ contextBridge.exposeInMainWorld('jarvisDesktop', Object.freeze({
     return ipcRenderer.invoke('jarvis:browser-update-settings', patch);
   },
   onBrowserStateChange: (cb) => subscribe('jarvis:browser-state-changed', cb),
+  ollamaGetState: () => ipcRenderer.invoke('jarvis:ollama-get-state'),
+  ollamaEnsureRunning: () => ipcRenderer.invoke('jarvis:ollama-ensure-running'),
+  ollamaRefreshModels: () => ipcRenderer.invoke('jarvis:ollama-refresh-models'),
+  ollamaStopOwned: () => ipcRenderer.invoke('jarvis:ollama-stop-owned'),
+  ollamaSetEndpoint: (endpoint) => {
+    if (typeof endpoint !== 'string' || !/^https?:\/\//i.test(endpoint.trim())) {
+      return Promise.resolve({ ok: false, error: 'Ollama endpoint must be a valid http:// or https:// URL.' });
+    }
+    return ipcRenderer.invoke('jarvis:ollama-set-endpoint', endpoint.trim());
+  },
+  onOllamaStateChange: (cb) => subscribe('jarvis:ollama-state-changed', cb),
 }));

@@ -103,7 +103,7 @@ export default function App() {
   const [pendingBrowserUrl, setPendingBrowserUrl] = useState<string | null>(null);
   const [pendingBrowserContext, setPendingBrowserContext] =
     useState<PendingBrowserPageContext | null>(null);
-  const [settingsInitialTab, setSettingsInitialTab] = useState<'system' | 'security' | 'updates' | undefined>(undefined);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<'system' | 'security' | 'browser' | 'updates' | undefined>(undefined);
   const [updateState, setUpdateState] = useState<AppUpdateState | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
   const mainRef = useRef<HTMLElement | null>(null);
@@ -711,6 +711,10 @@ export default function App() {
             onAskJarvisWithPage={handleAskJarvisWithPage}
             onOpenSecuritySettings={() => {
               setSettingsInitialTab('security');
+              setActiveTab('settings');
+            }}
+            onOpenBrowserSettings={() => {
+              setSettingsInitialTab('browser');
               setActiveTab('settings');
             }}
           />

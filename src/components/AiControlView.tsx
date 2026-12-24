@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -18,6 +18,7 @@ import { estimateModelMemoryRequirement, resolveModelProviderId } from '../share
 import type {
   ModelDiagnosticsReport,
   ModelInfo,
+  OllamaDesktopRuntimeState,
   OllamaProbeResult,
   OpenJarvisState,
 } from '../shared/types';
@@ -65,6 +66,83 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
 
   const [diagnostics, setDiagnostics] = useState<ModelDiagnosticsReport | null>(null);
   const [runningDiagnostics, setRunningDiagnostics] = useState(false);
+
+  const desktopBridge = typeof window !== 'undefined' ? window.jarvisDesktop : undefined;
+  const [desktopOllamaState, setDesktopOllamaState] = useState<OllamaDesktopRuntimeState | null>(null);
+  const [managingOllama, setManagingOllama] = useState(false);
+
+  useEffect(() => {
+    if (!desktopBridge?.ollamaGetState) return;
+    let active = true;
+    void desktopBridge
+      .ollamaGetState()
+      .then((snap) => {
+        if (active && snap) setDesktopOllamaState(snap);
+      })
+      .catch(() => {});
+    const unsubscribe = desktopBridge.onOllamaStateChange?.((snap) => {
+      if (active && snap) setDesktopOllamaState(snap);
+    });
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
+  }, [desktopBridge]);
+
+  const handleStartOrRetryOllama = async () => {
+    if (!desktopBridge?.ollamaEnsureRunning) return;
+    setManagingOllama(true);
+    try {
+      const res = await desktopBridge.ollamaEnsureRunning();
+      if (res.state) setDesktopOllamaState(res.state);
+      if (res.ok) {
+        await apiFetch('/api/models/ollama/probe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: res.state?.endpoint || ollamaUrl }),
+        }).catch(() => {});
+        await onRefresh();
+      }
+    } finally {
+      setManagingOllama(false);
+    }
+  };
+
+  const handleStopManagedOllama = async () => {
+    if (!desktopBridge?.ollamaStopOwned) return;
+    setManagingOllama(true);
+    try {
+      const res = await desktopBridge.ollamaStopOwned();
+      if (res.state) setDesktopOllamaState(res.state);
+      await onRefresh();
+    } finally {
+      setManagingOllama(false);
+    }
+  };
+
+  const formatDesktopOllamaStatus = (rt: OllamaDesktopRuntimeState): { label: string; tone: 'emerald' | 'sky' | 'amber' | 'rose' } => {
+    switch (rt.status) {
+      case 'ready':
+        return {
+          label: `Ready (${rt.ownership === 'jarvis' ? 'Managed by Jarvis' : 'External Server'})`,
+          tone: 'emerald',
+        };
+      case 'starting':
+        return { label: 'Starting silently…', tone: 'sky' };
+      case 'installed_stopped':
+        return { label: 'Installed, server stopped', tone: 'amber' };
+      case 'not_installed':
+        return { label: 'Not installed', tone: 'amber' };
+      case 'running_unavailable':
+        return { label: 'Running but unavailable', tone: 'rose' };
+      case 'startup_failed':
+        return { label: 'Startup failed', tone: 'rose' };
+      case 'stopped_unexpectedly':
+        return { label: 'Stopped unexpectedly', tone: 'rose' };
+      default:
+        return { label: rt.status, tone: 'amber' };
+    }
+  };
 
   const testProvider = async (providerId: string) => {
     setTestingProvider(providerId);
@@ -147,6 +225,10 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
       if (!resp.ok) {
         setConfigError(data.error || `Failed to save config (HTTP ${resp.status}).`);
         return;
+      }
+      if (typeof patch.ollamaUrl === 'string' && desktopBridge?.ollamaSetEndpoint) {
+        const synced = await desktopBridge.ollamaSetEndpoint(patch.ollamaUrl);
+        if (synced.state) setDesktopOllamaState(synced.state);
       }
       await onRefresh();
     } catch (err) {
@@ -412,9 +494,61 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
                 : state.routingConfig.lastOllamaStatus === 'running'
                   ? `Ollama online (${installedLocalModels.length} installed model(s)).`
                   : state.routingConfig.lastOllamaStatus === 'offline'
-                    ? state.routingConfig.lastOllamaError || 'Ollama offline. Start `ollama serve` and click Refresh Ollama.'
+                    ? state.routingConfig.lastOllamaError || 'Ollama offline. Start Ollama below or click Refresh Ollama.'
                     : 'Ollama not yet probed this session. Click Refresh Ollama to discover installed local models.'}
             </div>
+
+            {desktopOllamaState && (() => {
+              const info = formatDesktopOllamaStatus(desktopOllamaState);
+              const toneClass =
+                info.tone === 'emerald'
+                  ? 'border-emerald-400/30 bg-emerald-950/20 text-emerald-200'
+                  : info.tone === 'sky'
+                    ? 'border-sky-400/30 bg-sky-950/25 text-sky-200'
+                    : info.tone === 'rose'
+                      ? 'border-rose-400/30 bg-rose-950/25 text-rose-200'
+                      : 'border-amber-400/30 bg-amber-950/20 text-amber-200';
+              return (
+                <div className={`rounded-xl border px-3.5 py-2.5 text-xs space-y-1.5 ${toneClass}`}>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold">
+                      Background Runtime: {info.label}
+                      {desktopOllamaState.version ? ` · v${desktopOllamaState.version}` : ''}
+                    </span>
+                    <div className="flex flex-wrap gap-2">
+                      {desktopOllamaState.status !== 'ready' && desktopOllamaState.status !== 'starting' && (
+                        <button
+                          type="button"
+                          onClick={() => void handleStartOrRetryOllama()}
+                          disabled={managingOllama}
+                          className="rounded-lg border border-current/30 bg-black/20 px-2.5 py-1 text-[11px] font-medium hover:bg-black/35 disabled:opacity-50"
+                        >
+                          {managingOllama ? 'Starting…' : desktopOllamaState.status === 'installed_stopped' ? 'Start Ollama' : 'Retry Ollama'}
+                        </button>
+                      )}
+                      {desktopOllamaState.ownership === 'jarvis' && desktopOllamaState.status === 'ready' && (
+                        <button
+                          type="button"
+                          onClick={() => void handleStopManagedOllama()}
+                          disabled={managingOllama}
+                          className="rounded-lg border border-current/30 bg-black/20 px-2.5 py-1 text-[11px] font-medium hover:bg-black/35 disabled:opacity-50"
+                        >
+                          Stop Managed Ollama
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <p className="text-[11px] opacity-90">{desktopOllamaState.guidance}</p>
+                  {desktopOllamaState.error && (
+                    <p className="text-[11px] font-mono opacity-85">{desktopOllamaState.error}</p>
+                  )}
+                  <div className="flex flex-wrap gap-x-4 gap-y-0.5 text-[10px] opacity-75 font-mono">
+                    <span>Models dir: {desktopOllamaState.modelsDir || 'default'}</span>
+                    {desktopOllamaState.binaryPath && <span>CLI: {desktopOllamaState.binaryPath}</span>}
+                  </div>
+                </div>
+              );
+            })()}
 
             {/* NVIDIA NIM Endpoint */}
             <div className="space-y-1.5 pt-3 border-t border-sky-200/10">

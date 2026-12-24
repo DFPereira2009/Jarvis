@@ -62,6 +62,7 @@ export type AiProviderId = 'ollama' | 'openrouter' | 'nvidia' | 'gemini';
 export type AiErrorCategory =
   | 'connectivity'
   | 'authentication'
+  | 'billing'
   | 'configuration'
   | 'rate_limit'
   | 'provider'
@@ -97,7 +98,14 @@ export interface AiProviderSummary {
   kind: 'local' | 'cloud';
   configured: boolean;
   reachable: boolean | null;
-  status: 'ready' | 'offline' | 'degraded' | 'unconfigured';
+  status:
+    | 'ready'
+    | 'configured_untested'
+    | 'auth_failed'
+    | 'temporarily_unavailable'
+    | 'offline'
+    | 'degraded'
+    | 'unconfigured';
   endpoint: string;
   modelsCount: number;
   keyHint?: string | null;
@@ -136,8 +144,11 @@ export interface RoutingDecision {
 
 export type AiErrorCode =
   | 'connection_failed'
+  | 'missing_key'
   | 'auth_failed'
+  | 'billing_required'
   | 'rate_limit'
+  | 'invalid_request'
   | 'model_not_found'
   | 'not_installed'
   | 'timeout'
@@ -460,6 +471,31 @@ export interface JarvisBrowserDownload {
   error?: string | null;
 }
 
+export interface JarvisSearchEngine {
+  id: string;
+  name: string;
+  urlTemplate: string;
+  isBuiltIn: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface JarvisBrowserSearchHistoryEntry {
+  id: string;
+  query: string;
+  engineId: string;
+  engineName: string;
+  url: string;
+  searchedAt: string;
+}
+
+export interface JarvisBrowserSearchMeta {
+  query: string;
+  engineId: string;
+  engineName: string;
+  url: string;
+}
+
 export interface JarvisBrowserState {
   supported: boolean;
   partition: string;
@@ -467,10 +503,13 @@ export interface JarvisBrowserState {
   tabs: JarvisBrowserTab[];
   bookmarks: JarvisBrowserBookmark[];
   history: JarvisBrowserHistoryEntry[];
+  searchHistory?: JarvisBrowserSearchHistoryEntry[];
   downloads: JarvisBrowserDownload[];
   visible: boolean;
   homeUrl: string;
+  defaultSearchEngineId?: string;
   searchEngineUrl: string;
+  searchEngines?: JarvisSearchEngine[];
 }
 
 export interface JarvisBrowserPageContent {
@@ -495,6 +534,8 @@ export interface JarvisBrowserActionResult {
   error?: string;
   state?: JarvisBrowserState;
   tabId?: string;
+  engine?: JarvisSearchEngine;
+  search?: JarvisBrowserSearchMeta;
 }
 
 export interface ApprovalRequest {
@@ -1977,7 +2018,16 @@ export interface JarvisDesktopBridge {
   browserCreateTab?: (url?: string, activate?: boolean) => Promise<JarvisBrowserActionResult>;
   browserCloseTab?: (tabId: string) => Promise<JarvisBrowserActionResult>;
   browserSelectTab?: (tabId: string) => Promise<JarvisBrowserActionResult>;
-  browserNavigate?: (input: string, tabId?: string) => Promise<JarvisBrowserActionResult>;
+  browserNavigate?: (input: string, tabId?: string, options?: { engineId?: string }) => Promise<JarvisBrowserActionResult>;
+  browserSearch?: (query: string, options?: { engineId?: string; tabId?: string }) => Promise<JarvisBrowserActionResult>;
+  browserSetDefaultSearchEngine?: (engineId: string) => Promise<JarvisBrowserActionResult>;
+  browserAddSearchEngine?: (payload: { name: string; urlTemplate: string }) => Promise<JarvisBrowserActionResult>;
+  browserUpdateSearchEngine?: (engineId: string, payload: { name?: string; urlTemplate?: string }) => Promise<JarvisBrowserActionResult>;
+  browserDeleteSearchEngine?: (engineId: string) => Promise<JarvisBrowserActionResult>;
+  browserRestoreDefaultSearchEngines?: (options?: { removeCustom?: boolean; confirmed?: boolean }) => Promise<JarvisBrowserActionResult>;
+  browserRepeatSearch?: (entryId: string, tabId?: string) => Promise<JarvisBrowserActionResult>;
+  browserRemoveSearchHistory?: (entryId: string) => Promise<JarvisBrowserActionResult>;
+  browserClearSearchHistory?: () => Promise<JarvisBrowserActionResult>;
   browserGoBack?: (tabId?: string) => Promise<JarvisBrowserActionResult>;
   browserGoForward?: (tabId?: string) => Promise<JarvisBrowserActionResult>;
   browserReload?: (tabId?: string) => Promise<JarvisBrowserActionResult>;
@@ -1985,10 +2035,67 @@ export interface JarvisDesktopBridge {
   browserToggleBookmark?: (url: string, title?: string) => Promise<JarvisBrowserActionResult>;
   browserRemoveBookmark?: (bookmarkId: string) => Promise<JarvisBrowserActionResult>;
   browserClearHistory?: () => Promise<JarvisBrowserActionResult>;
-  browserClearSessionData?: () => Promise<JarvisBrowserActionResult>;
+  browserClearSessionData?: (options?: { clearSearchHistory?: boolean }) => Promise<JarvisBrowserActionResult>;
   browserExtractActivePage?: () => Promise<JarvisBrowserPageContent>;
-  browserUpdateSettings?: (patch: { homeUrl?: string; searchEngineUrl?: string; persistSession?: boolean }) => Promise<JarvisBrowserActionResult>;
+  browserUpdateSettings?: (patch: { homeUrl?: string; defaultSearchEngineId?: string; searchEngineUrl?: string; persistSession?: boolean }) => Promise<JarvisBrowserActionResult>;
   onBrowserStateChange?: (cb: (state: JarvisBrowserState) => void) => () => void;
+  // Background Ollama Runtime Manager (Electron Main)
+  ollamaGetState?: () => Promise<OllamaDesktopRuntimeState>;
+  ollamaEnsureRunning?: () => Promise<OllamaDesktopActionResult>;
+  ollamaRefreshModels?: () => Promise<OllamaDesktopActionResult>;
+  ollamaStopOwned?: () => Promise<OllamaDesktopActionResult>;
+  ollamaSetEndpoint?: (endpoint: string) => Promise<OllamaDesktopActionResult>;
+  onOllamaStateChange?: (cb: (state: OllamaDesktopRuntimeState) => void) => () => void;
+}
+
+export type OllamaDesktopRuntimeStatus =
+  | 'not_installed'
+  | 'installed_stopped'
+  | 'starting'
+  | 'ready'
+  | 'running_unavailable'
+  | 'startup_failed'
+  | 'stopped_unexpectedly';
+
+export interface OllamaDesktopRuntimeModel {
+  id: string;
+  name: string;
+  sizeGb: number;
+  family: string | null;
+  parameterSize: string | null;
+  quantization: string | null;
+  modifiedAt: string | null;
+}
+
+export interface OllamaDesktopRuntimeState {
+  status: OllamaDesktopRuntimeStatus;
+  endpoint: string;
+  isLoopback: boolean;
+  binaryInstalled: boolean;
+  binaryPath: string | null;
+  modelsDir: string;
+  ownership: 'none' | 'external' | 'jarvis';
+  managedPid: number | null;
+  version: string | null;
+  models: OllamaDesktopRuntimeModel[];
+  modelsCount: number;
+  error: string | null;
+  guidance: string;
+  lastCheckedAt: string | null;
+  lastStartedAt: string | null;
+  logs: string[];
+}
+
+export interface OllamaDesktopActionResult {
+  ok: boolean;
+  reused?: boolean;
+  stopped?: boolean;
+  reason?: string;
+  ownership?: 'none' | 'external' | 'jarvis';
+  endpoint?: string;
+  error?: string;
+  models?: OllamaDesktopRuntimeModel[];
+  state?: OllamaDesktopRuntimeState;
 }
 
 declare global {
