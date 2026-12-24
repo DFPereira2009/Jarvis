@@ -918,6 +918,7 @@ export class ResearchAgentService {
       signal?: AbortSignal;
       jobId?: string;
       searchOptions?: SearchProviderOptions;
+      fallbackEnabled?: boolean;
     } = {}
   ): Promise<ResearchReport> {
     const signal = options.signal;
@@ -960,6 +961,12 @@ export class ResearchAgentService {
     const rawHits: SearchResultHit[] = [];
     const seenUrls = new Set<string>();
     const unverified: string[] = [];
+    const providerErrors: Array<{
+      provider: string;
+      errorCode: NonNullable<ResearchReport['providerErrors']>[number]['errorCode'];
+      message: string;
+    }> = [];
+    let fallbackUsed = false;
     const limitations: string[] = [];
     const unresolvedQuestions: string[] = [];
     const duplicateSources: Array<{ sourceId: string; duplicateOfSourceId: string; reason: string }> = [];
@@ -973,11 +980,18 @@ export class ResearchAgentService {
           sq,
           maxSources,
           signal,
-          options.searchOptions
+          options.searchOptions,
+          options.fallbackEnabled ?? true
         );
+        if (res.fallbackUsed) fallbackUsed = true;
         for (const p of res.providersUsed) providersUsed.add(p);
         for (const err of res.errors) {
           unverified.push(`Provider ${err.provider} failed: ${err.error}`);
+          providerErrors.push({
+            provider: err.provider,
+            errorCode: err.errorCode ?? 'service_error',
+            message: err.error,
+          });
         }
         for (const hit of res.hits) {
           if (!seenUrls.has(hit.url)) {
@@ -1298,6 +1312,8 @@ export class ResearchAgentService {
       conclusions,
       opinions,
       unverified,
+      providerErrors,
+      fallbackUsed,
       contradictions,
       unresolvedQuestions,
       limitations,

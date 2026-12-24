@@ -1,6 +1,8 @@
 const {
   app,
   BrowserWindow,
+  WebContentsView,
+  session,
   Tray,
   Menu,
   Notification,
@@ -17,6 +19,7 @@ const { loadWindowState, saveWindowState } = require('./window-state.cjs');
 const { registerIpcHandlers } = require('./ipc-handlers.cjs');
 const { AudioMixerManager } = require('./audio-mixer.cjs');
 const { UpdaterService, isTrustedGitHubHttpsUrl } = require('./updater.cjs');
+const { JarvisBrowserManager } = require('./browser-manager.cjs');
 
 const ELECTRON_DIR = __dirname;
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -26,6 +29,7 @@ let tray = null;
 let backendManager = null;
 let audioMixer = null;
 let updaterService = null;
+let browserManager = null;
 let isQuitting = false;
 let cleanupFinished = false;
 let startupLockPromise = null;
@@ -470,6 +474,18 @@ if (!gotLock) {
       }
     });
 
+    browserManager = new JarvisBrowserManager({
+      electron: { WebContentsView, session },
+      getMainWindow: () => mainWindow,
+      getDownloadsDir: () => app.getPath('downloads'),
+      dataDir: getDataDir(),
+    });
+    browserManager.on('state-changed', (nextState) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('jarvis:browser-state-changed', nextState);
+      }
+    });
+
     registerIpcHandlers(ipcMain, {
       appName: 'Jarvis',
       appVersion: app.getVersion(),
@@ -483,6 +499,7 @@ if (!gotLock) {
       isDevMode,
       getAudioMixer: () => audioMixer,
       getUpdater: () => updaterService,
+      getBrowserManager: () => browserManager,
       openExternalReleaseUrl: async (url) => {
         if (!isTrustedGitHubHttpsUrl(url, { releasePageOnly: true })) {
           return { ok: false, error: 'Untrusted release URL blocked.' };
@@ -516,6 +533,11 @@ app.on('before-quit', (event) => {
   if (updaterService) {
     updaterService.dispose();
     updaterService = null;
+  }
+
+  if (browserManager) {
+    browserManager.dispose();
+    browserManager = null;
   }
 
   if (audioMixer) {

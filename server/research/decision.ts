@@ -25,9 +25,84 @@ const HARDWARE_EXTERNAL_EXCLUSION =
 const BASIC_DEFINITION_MARKERS =
   /\b(what is|what are|define|definition of|explain simply|how does|o que é|o que e|o que são|o que sao|definição de|definicao de|explica|como funciona)\b/i;
 
+const EXPLICIT_WEB_SEARCH_MARKERS =
+  /\b(search the (?:internet|web)|search online|web search|look up online|look up on the (?:internet|web)|find online|google for|bing for|browse the web|pesquis(?:a|ar|e) na (?:internet|web)|procur(?:a|ar|e) na (?:internet|web)|busc(?:a|ar|e) na (?:internet|web)|pesquisa online)\b/i;
+
+const COUNT_WORDS: Record<string, number> = {
+  one: 1,
+  two: 2,
+  three: 3,
+  four: 4,
+  five: 5,
+  six: 6,
+  seven: 7,
+  eight: 8,
+  um: 1,
+  uma: 1,
+  dois: 2,
+  duas: 2,
+  tres: 3,
+  'três': 3,
+  quatro: 4,
+  cinco: 5,
+  seis: 6,
+  sete: 7,
+  oito: 8,
+};
+
+export function extractRequestedResultCount(query: string): number | undefined {
+  const q = query.trim();
+  if (!q) return undefined;
+  const rx =
+    /\b(?:top\s+|summarize\s+(?:the\s+)?|list\s+(?:the\s+)?|give\s+me\s+(?:the\s+)?|find\s+(?:the\s+)?|show\s+(?:the\s+)?|resum(?:a|ir|e)\s+(?:os|as)?\s*)(\d+|one|two|three|four|five|six|seven|eight|um|uma|dois|duas|tres|três|quatro|cinco|seis|sete|oito)\b(?:\s+(?:most\s+)?(?:relevant|recent|latest|top|best|main|key|principais|relevantes|recentes))?\s*(?:results?|sources?|articles?|items?|links?|news|stories|resultados?|fontes?|artigos?|not[ií]cias?|itens?)?/i;
+  const match = q.match(rx);
+  const raw = match?.[1]?.toLowerCase();
+  if (!raw) {
+    const fallbackRx =
+      /\b(\d+|one|two|three|four|five|six|seven|eight|um|uma|dois|duas|tres|três|quatro|cinco|seis|sete|oito)\s+(?:most\s+)?(?:relevant|recent|latest|top|best|main|key|principais|relevantes|recentes)?\s*(?:results?|sources?|articles?|links?|news\s+items?|stories|resultados?|fontes?|artigos?)\b/i;
+    const fb = q.match(fallbackRx)?.[1]?.toLowerCase();
+    if (!fb) return undefined;
+    const val = /^\d+$/.test(fb) ? Number(fb) : COUNT_WORDS[fb];
+    return typeof val === 'number' && Number.isFinite(val) && val >= 1 ? Math.min(8, Math.floor(val)) : undefined;
+  }
+  const val = /^\d+$/.test(raw) ? Number(raw) : COUNT_WORDS[raw];
+  return typeof val === 'number' && Number.isFinite(val) && val >= 1 ? Math.min(8, Math.floor(val)) : undefined;
+}
+
+export function extractSearchQuery(query: string): string {
+  const original = query.replace(/[?!.]+$/g, '').trim();
+  if (!original) return '';
+  let cleaned = original
+    // Leading conversational web-search instructions
+    .replace(
+      /^(?:please\s+)?(?:can\s+you\s+|could\s+you\s+)?(?:search|look\s+up|find|browse|check|google|pesquis(?:a|ar|e)|procur(?:a|ar|e)|busc(?:a|ar|e))\s+(?:the\s+|on\s+the\s+|na\s+|no\s+)?(?:internet|web|online)\s+(?:for|about|on|sobre|por|para)?\s*/i,
+      ''
+    )
+    .replace(
+      /^(?:please\s+)?(?:can\s+you\s+|could\s+you\s+)?(?:search\s+online\s+for|web\s+search\s+for|look\s+up\s+(?:the\s+)?|find\s+me\s+(?:the\s+)?)/i,
+      ''
+    )
+    // Trailing summarization / citation formatting clauses
+    .replace(
+      /\s*(?:,|;)?\s+(?:and|e)\s+(?:then\s+)?(?:summarize|summarise|list|explain|compare|give\s+me|show\s+me|provide|return|include|resum(?:a|ir|e)|list(?:a|ar|e)|expliq(?:ue|ar)|mostr(?:a|ar|e))\b[\s\S]*$/i,
+      ''
+    )
+    .replace(/\s+\b(?:with|including|citing|com)\s+(?:real\s+|clickable\s+)?(?:sources?|citations?|links?|urls?|references?|fontes?|links?|refer[eê]ncias?)\b[\s\S]*$/i, '')
+    .replace(/^(?:the\s+|o\s+|a\s+|os\s+|as\s+)/i, '')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^["'“”‘’]+|["'“”‘’]+$/g, '')
+    .trim();
+
+  if (cleaned.length < 3) {
+    return original;
+  }
+  return cleaned;
+}
+
 export function isHostHardwareTelemetryQuery(query: string): boolean {
   const q = query.trim();
   if (!q) return false;
+  if (NEWS_QUERY_OVERRIDE.test(q) || EXPLICIT_WEB_SEARCH_MARKERS.test(q)) return false;
   if (HARDWARE_EXTERNAL_EXCLUSION.test(q)) return false;
   const matchedSubsystems = [
     /\b(cpu|processador|processor)\b/i,
@@ -77,7 +152,7 @@ export function inferSearchFreshness(
 }
 
 function buildSubQueries(query: string, mode: ResearchDecision['mode']): string[] {
-  const cleaned = query.replace(/[?!.]+$/g, '').trim();
+  const cleaned = extractSearchQuery(query);
   if (!cleaned) return [];
   const base = [cleaned];
   if (mode === 'comparative_research') {
@@ -182,14 +257,16 @@ export function classifyResearchNeed(query: string): ResearchDecision {
     };
   }
 
-  if (CURRENT_TIME_MARKERS.test(q)) {
+  if (CURRENT_TIME_MARKERS.test(q) || EXPLICIT_WEB_SEARCH_MARKERS.test(q)) {
     return {
       mode: 'web_search',
       needsWeb: true,
       needsMemory: false,
       delegateToResearchAgent: false,
       compareMultipleSources: true,
-      reason: 'Time-sensitive or changing information — search external web sources.',
+      reason: EXPLICIT_WEB_SEARCH_MARKERS.test(q)
+        ? 'Explicit web search requested — search external web sources via Jarvis backend.'
+        : 'Time-sensitive or changing information — search external web sources.',
       suggestedQueries: buildSubQueries(q, 'web_search'),
     };
   }

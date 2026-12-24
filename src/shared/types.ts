@@ -23,6 +23,8 @@ export type ApprovalExecutionStatus =
 
 export type WorkspaceTab =
   | 'hud'
+  | 'browser'
+  | 'chat'
   | 'dashboard'
   | 'agents'
   | 'automation'
@@ -32,6 +34,7 @@ export type WorkspaceTab =
   | 'printers'
   | 'research'
   | 'devices'
+  | 'integrations'
   | 'settings';
 
 export type MemoryCategory =
@@ -277,6 +280,52 @@ export interface AiRoutingConfig {
   };
 }
 
+export type ResearchErrorCode =
+  | 'missing_key'
+  | 'auth_failed'
+  | 'quota_exhausted'
+  | 'rate_limit'
+  | 'timeout'
+  | 'network_error'
+  | 'invalid_response'
+  | 'service_error'
+  | 'no_results'
+  | 'blocked_policy'
+  | 'not_configured';
+
+export interface ChatResearchSource {
+  title: string;
+  url: string;
+  domain: string;
+  snippet: string;
+  provider?: string;
+  publishedAt?: string | null;
+  qualityTier?: 'primary' | 'secondary' | 'community' | 'unknown';
+}
+
+export interface ChatResearchMeta {
+  needed: boolean;
+  status: 'ok' | 'partial' | 'failed' | 'blocked' | 'skipped';
+  providersUsed: string[];
+  fallbackUsed: boolean;
+  sources: ChatResearchSource[];
+  errors: Array<{
+    provider: string;
+    code: ResearchErrorCode;
+    message: string;
+  }>;
+  summary?: string;
+  durationMs?: number;
+}
+
+export interface ChatBrowserContext {
+  url: string;
+  title: string;
+  textLength: number;
+  truncated?: boolean;
+  processingMode?: 'local' | 'cloud';
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant' | 'system';
@@ -290,12 +339,162 @@ export interface ChatMessage {
   attachmentName?: string;
   errorCode?: AiErrorCode;
   retryable?: boolean;
+  researchMeta?: ChatResearchMeta;
+  browserContext?: ChatBrowserContext;
   toolActions?: Array<{
     name: string;
     level: PermissionLevel;
     status: 'executed' | 'queued-approval' | 'blocked';
     summary: string;
   }>;
+}
+
+export type IntegrationCatalogStatus =
+  | 'connected'
+  | 'needs_setup'
+  | 'available'
+  | 'unverified'
+  | 'error'
+  | 'planned';
+
+export type IntegrationCatalogCategory =
+  | 'ai_provider'
+  | 'web_research'
+  | 'mcp'
+  | 'messaging'
+  | 'productivity'
+  | 'development'
+  | 'media'
+  | 'automation'
+  | 'custom';
+
+export interface IntegrationCatalogEntry {
+  id: string;
+  name: string;
+  category: IntegrationCatalogCategory;
+  description: string;
+  implemented: boolean;
+  connectable: boolean;
+  status: IntegrationCatalogStatus;
+  statusLabel: string;
+  statusDetail: string;
+  authType: 'none' | 'api_key' | 'url_endpoint' | 'local_service' | 'mcp' | 'oauth_planned';
+  secretKeyName?: string;
+  secretConfigured?: boolean;
+  secretHint?: string | null;
+  endpoint?: string | null;
+  endpointConfigKey?: 'searxngUrl' | 'ollamaUrl' | 'nvidiaBaseUrl';
+  endpointEditable?: boolean;
+  capabilities: string[];
+  lastCheckedAt?: string | null;
+  lastError?: string | null;
+  docsNote?: string;
+  canDisconnect?: boolean;
+  canTest?: boolean;
+  priority?: number;
+  settingsRoute?: WorkspaceTab;
+}
+
+export interface IntegrationCatalogResponse {
+  checkedAt: string;
+  externalIntegrationsAuthorized: boolean;
+  items: IntegrationCatalogEntry[];
+  summary: {
+    total: number;
+    connected: number;
+    needsSetup: number;
+    unverified: number;
+    available: number;
+    error: number;
+    planned: number;
+  };
+}
+
+export interface IntegrationTestResult {
+  ok: boolean;
+  id: string;
+  status: IntegrationCatalogStatus;
+  statusLabel: string;
+  message: string;
+  errorCode?: string;
+  latencyMs?: number;
+  checkedAt: string;
+}
+
+export interface JarvisBrowserTab {
+  id: string;
+  url: string;
+  title: string;
+  loading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  favicon?: string | null;
+  error?: string | null;
+  lastUpdatedAt: string;
+}
+
+export interface JarvisBrowserBookmark {
+  id: string;
+  url: string;
+  title: string;
+  createdAt: string;
+}
+
+export interface JarvisBrowserHistoryEntry {
+  id: string;
+  url: string;
+  title: string;
+  visitedAt: string;
+}
+
+export interface JarvisBrowserDownload {
+  id: string;
+  url: string;
+  filename: string;
+  savePath: string | null;
+  receivedBytes: number;
+  totalBytes: number;
+  state: 'progressing' | 'completed' | 'cancelled' | 'interrupted' | 'blocked';
+  startedAt: string;
+  completedAt?: string | null;
+  error?: string | null;
+}
+
+export interface JarvisBrowserState {
+  supported: boolean;
+  partition: string;
+  activeTabId: string | null;
+  tabs: JarvisBrowserTab[];
+  bookmarks: JarvisBrowserBookmark[];
+  history: JarvisBrowserHistoryEntry[];
+  downloads: JarvisBrowserDownload[];
+  visible: boolean;
+  homeUrl: string;
+  searchEngineUrl: string;
+}
+
+export interface JarvisBrowserPageContent {
+  ok: boolean;
+  url?: string;
+  title?: string;
+  text?: string;
+  textLength?: number;
+  truncated?: boolean;
+  error?: string;
+}
+
+export interface JarvisBrowserBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface JarvisBrowserActionResult {
+  ok: boolean;
+  error?: string;
+  state?: JarvisBrowserState;
+  tabId?: string;
 }
 
 export interface ApprovalRequest {
@@ -1500,6 +1699,12 @@ export interface ResearchReport {
   conclusions: string[];
   opinions: Array<{ claim: string; sourceIds: string[] }>;
   unverified: string[];
+  providerErrors?: Array<{
+    provider: string;
+    errorCode: ResearchErrorCode;
+    message: string;
+  }>;
+  fallbackUsed?: boolean;
   contradictions: string[];
   unresolvedQuestions?: string[];
   limitations?: string[];
@@ -1765,6 +1970,25 @@ export interface JarvisDesktopBridge {
   setUpdatePrefs: (patch: Partial<AppUpdatePrefs>) => Promise<AppUpdateActionResult>;
   openReleasePage: (url: string) => Promise<{ ok: boolean; error?: string }>;
   onUpdateStateChange: (cb: (state: AppUpdateState) => void) => () => void;
+  // Integrated Desktop Browser (WebContentsView)
+  browserGetState?: () => Promise<JarvisBrowserState>;
+  browserSetVisible?: (visible: boolean) => Promise<JarvisBrowserActionResult>;
+  browserSetBounds?: (bounds: JarvisBrowserBounds) => Promise<JarvisBrowserActionResult>;
+  browserCreateTab?: (url?: string, activate?: boolean) => Promise<JarvisBrowserActionResult>;
+  browserCloseTab?: (tabId: string) => Promise<JarvisBrowserActionResult>;
+  browserSelectTab?: (tabId: string) => Promise<JarvisBrowserActionResult>;
+  browserNavigate?: (input: string, tabId?: string) => Promise<JarvisBrowserActionResult>;
+  browserGoBack?: (tabId?: string) => Promise<JarvisBrowserActionResult>;
+  browserGoForward?: (tabId?: string) => Promise<JarvisBrowserActionResult>;
+  browserReload?: (tabId?: string) => Promise<JarvisBrowserActionResult>;
+  browserStop?: (tabId?: string) => Promise<JarvisBrowserActionResult>;
+  browserToggleBookmark?: (url: string, title?: string) => Promise<JarvisBrowserActionResult>;
+  browserRemoveBookmark?: (bookmarkId: string) => Promise<JarvisBrowserActionResult>;
+  browserClearHistory?: () => Promise<JarvisBrowserActionResult>;
+  browserClearSessionData?: () => Promise<JarvisBrowserActionResult>;
+  browserExtractActivePage?: () => Promise<JarvisBrowserPageContent>;
+  browserUpdateSettings?: (patch: { homeUrl?: string; searchEngineUrl?: string; persistSession?: boolean }) => Promise<JarvisBrowserActionResult>;
+  onBrowserStateChange?: (cb: (state: JarvisBrowserState) => void) => () => void;
 }
 
 declare global {

@@ -62,6 +62,23 @@ function deepMergeConfig(target: JarvisConfig, patch: Partial<JarvisConfig>): Ja
     network: { ...target.network, ...(patch.network ?? {}) },
     permissions: { ...target.permissions, ...(patch.permissions ?? {}) },
     integrations: { ...target.integrations, ...(patch.integrations ?? {}) },
+    browser: target.browser || patch.browser
+      ? {
+          homeUrl: target.browser?.homeUrl ?? 'https://duckduckgo.com',
+          searchEngineUrl: target.browser?.searchEngineUrl ?? 'https://duckduckgo.com/?q={query}',
+          persistSession: target.browser?.persistSession ?? true,
+          ...(patch.browser ?? {}),
+        }
+      : undefined,
+    research: target.research || patch.research
+      ? {
+          autoResearchEnabled: target.research?.autoResearchEnabled ?? true,
+          maxSources: target.research?.maxSources ?? 4,
+          fallbackEnabled: target.research?.fallbackEnabled ?? true,
+          allowBrowserFallback: target.research?.allowBrowserFallback ?? false,
+          ...(patch.research ?? {}),
+        }
+      : undefined,
     devices: { ...target.devices, ...(patch.devices ?? {}) },
   };
   return next;

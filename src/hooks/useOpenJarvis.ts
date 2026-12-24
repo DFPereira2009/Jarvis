@@ -349,6 +349,12 @@ export function useOpenJarvis() {
         imageBase64?: string;
         imageMimeType?: string;
         attachmentName?: string;
+        browserContext?: {
+          url: string;
+          title: string;
+          text: string;
+          truncated?: boolean;
+        };
       } = {}
     ) => {
       if (inFlightSendRef.current) {

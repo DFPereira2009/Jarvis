@@ -74,6 +74,7 @@ function createIpcHandlers(deps) {
     quitApp,
     getAudioMixer,
     getUpdater,
+    getBrowserManager,
     openExternalReleaseUrl,
   } = deps;
 
@@ -326,6 +327,145 @@ function createIpcHandlers(deps) {
         return { ok: false, error: 'External URL opener is unavailable.' };
       }
       return openExternalReleaseUrl(rawUrl);
+    },
+
+    'jarvis:browser-get-state': async (event) => {
+      assertTrusted(event);
+      const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
+      if (!browser) {
+        return {
+          supported: false,
+          partition: 'persist:jarvis-browser',
+          activeTabId: null,
+          tabs: [],
+          bookmarks: [],
+          history: [],
+          downloads: [],
+          visible: false,
+          homeUrl: 'https://duckduckgo.com',
+          searchEngineUrl: 'https://duckduckgo.com/?q={query}',
+        };
+      }
+      return browser.getState();
+    },
+
+    'jarvis:browser-set-visible': async (event, visible) => {
+      assertTrusted(event);
+      const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
+      if (!browser) return { ok: false, error: 'Browser manager unavailable.' };
+      return browser.setVisible(Boolean(visible));
+    },
+
+    'jarvis:browser-set-bounds': async (event, bounds) => {
+      assertTrusted(event);
+      const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
+      if (!browser) return { ok: false, error: 'Browser manager unavailable.' };
+      return browser.setBounds(bounds);
+    },
+
+    'jarvis:browser-create-tab': async (event, rawUrl, activate) => {
+      assertTrusted(event);
+      const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
+      if (!browser) return { ok: false, error: 'Browser manager unavailable.' };
+      return browser.createTab(typeof rawUrl === 'string' ? rawUrl : undefined, activate !== false);
+    },
+
+    'jarvis:browser-close-tab': async (event, tabId) => {
+      assertTrusted(event);
+      const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
+      if (!browser) return { ok: false, error: 'Browser manager unavailable.' };
+      if (typeof tabId !== 'string' || !tabId) return { ok: false, error: 'Invalid tab id.' };
+      return browser.closeTab(tabId);
+    },
+
+    'jarvis:browser-select-tab': async (event, tabId) => {
+      assertTrusted(event);
+      const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
+      if (!browser) return { ok: false, error: 'Browser manager unavailable.' };
+      if (typeof tabId !== 'string' || !tabId) return { ok: false, error: 'Invalid tab id.' };
+      return browser.selectTab(tabId);
+    },
+
+    'jarvis:browser-navigate': async (event, rawInput, tabId) => {
+      assertTrusted(event);
+      const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
+      if (!browser) return { ok: false, error: 'Browser manager unavailable.' };
+      if (typeof rawInput !== 'string') return { ok: false, error: 'Invalid URL or query.' };
+      return browser.navigate(rawInput, typeof tabId === 'string' ? tabId : undefined);
+    },
+
+    'jarvis:browser-go-back': async (event, tabId) => {
+      assertTrusted(event);
+      const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
+      if (!browser) return { ok: false, error: 'Browser manager unavailable.' };
+      return browser.goBack(typeof tabId === 'string' ? tabId : undefined);
+    },
+
+    'jarvis:browser-go-forward': async (event, tabId) => {
+      assertTrusted(event);
+      const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
+      if (!browser) return { ok: false, error: 'Browser manager unavailable.' };
+      return browser.goForward(typeof tabId === 'string' ? tabId : undefined);
+    },
+
+    'jarvis:browser-reload': async (event, tabId) => {
+      assertTrusted(event);
+      const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
+      if (!browser) return { ok: false, error: 'Browser manager unavailable.' };
+      return browser.reload(typeof tabId === 'string' ? tabId : undefined);
+    },
+
+    'jarvis:browser-stop': async (event, tabId) => {
+      assertTrusted(event);
+      const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
+      if (!browser) return { ok: false, error: 'Browser manager unavailable.' };
+      return browser.stop(typeof tabId === 'string' ? tabId : undefined);
+    },
+
+    'jarvis:browser-toggle-bookmark': async (event, rawUrl, title) => {
+      assertTrusted(event);
+      const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
+      if (!browser) return { ok: false, error: 'Browser manager unavailable.' };
+      return browser.toggleBookmark(rawUrl, typeof title === 'string' ? title : undefined);
+    },
+
+    'jarvis:browser-remove-bookmark': async (event, bookmarkId) => {
+      assertTrusted(event);
+      const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
+      if (!browser) return { ok: false, error: 'Browser manager unavailable.' };
+      if (typeof bookmarkId !== 'string' || !bookmarkId) return { ok: false, error: 'Invalid bookmark id.' };
+      return browser.removeBookmark(bookmarkId);
+    },
+
+    'jarvis:browser-clear-history': async (event) => {
+      assertTrusted(event);
+      const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
+      if (!browser) return { ok: false, error: 'Browser manager unavailable.' };
+      return browser.clearHistory();
+    },
+
+    'jarvis:browser-clear-session-data': async (event) => {
+      assertTrusted(event);
+      const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
+      if (!browser) return { ok: false, error: 'Browser manager unavailable.' };
+      return browser.clearSessionData();
+    },
+
+    'jarvis:browser-extract-active-page': async (event) => {
+      assertTrusted(event);
+      const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
+      if (!browser) return { ok: false, error: 'Browser manager unavailable.' };
+      return browser.extractActivePageContent();
+    },
+
+    'jarvis:browser-update-settings': async (event, patch) => {
+      assertTrusted(event);
+      const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
+      if (!browser) return { ok: false, error: 'Browser manager unavailable.' };
+      if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+        return { ok: false, error: 'Invalid browser settings payload.' };
+      }
+      return browser.updateSettings(patch);
     },
   };
 }

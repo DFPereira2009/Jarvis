@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type {
+  ResearchErrorCode,
   SearchProviderConfig,
   SearchProviderId,
   SearchProviderOptions,
@@ -46,8 +47,43 @@ export interface SearchProviderAdapter {
     options?: SearchProviderOptions
   ) => Promise<
     | { ok: true; hits: SearchResultHit[] }
-    | { ok: false; error: string; status?: number; retryAfterSeconds?: number }
+    | { ok: false; error: string; status?: number; errorCode?: ResearchErrorCode; retryAfterSeconds?: number }
   >;
+}
+
+export function classifyResearchError(params: {
+  status?: number;
+  message?: string;
+  notConfigured?: boolean;
+  aborted?: boolean;
+}): ResearchErrorCode {
+  if (params.notConfigured) return 'missing_key';
+  const msg = String(params.message || '').toLowerCase();
+  if (params.aborted || msg.includes('timed out') || msg.includes('timeout') || msg.includes('abort')) {
+    return 'timeout';
+  }
+  if (params.status === 401 || params.status === 403 || msg.includes('invalid api key') || msg.includes('unauthorized') || msg.includes('forbidden')) {
+    return 'auth_failed';
+  }
+  if (params.status === 402 || msg.includes('quota') || msg.includes('insufficient') || msg.includes('credit')) {
+    return 'quota_exhausted';
+  }
+  if (params.status === 429 || msg.includes('rate limit') || msg.includes('too many requests')) {
+    return 'rate_limit';
+  }
+  if (msg.includes('not configured') || msg.includes('api key is not configured')) {
+    return 'missing_key';
+  }
+  if (msg.includes('invalid json') || msg.includes('unexpected content-type') || msg.includes('exceeded maximum')) {
+    return 'invalid_response';
+  }
+  if (msg.includes('fetch failed') || msg.includes('enotfound') || msg.includes('econn') || msg.includes('network')) {
+    return 'network_error';
+  }
+  if (typeof params.status === 'number' && params.status >= 500) {
+    return 'service_error';
+  }
+  return 'service_error';
 }
 
 const MAX_PROVIDER_RESPONSE_BYTES = 512_000;
@@ -522,18 +558,23 @@ export class SearchProviderRegistry {
     maxResults = 6,
     externalSignal?: AbortSignal,
     options?: SearchProviderOptions
-  ): Promise<{ ok: true; hits: SearchResultHit[] } | { ok: false; error: string }> {
+  ): Promise<
+    | { ok: true; hits: SearchResultHit[] }
+    | { ok: false; error: string; errorCode: ResearchErrorCode; status?: number }
+  > {
     const adapter = this.adapters.get(provider.id);
     if (!adapter) {
-      return { ok: false, error: `Unsupported provider: ${provider.id}` };
+      return { ok: false, error: `Unsupported provider: ${provider.id}`, errorCode: 'not_configured' };
     }
     if (externalSignal?.aborted) {
-      return { ok: false, error: 'Research search cancelled.' };
+      return { ok: false, error: 'Research search cancelled.', errorCode: 'timeout' };
     }
     if (this.isCoolingDown(provider)) {
       return {
         ok: false,
         error: `${provider.name} is paused due to rate limit until ${provider.cooldownUntil}.`,
+        errorCode: 'rate_limit',
+        status: 429,
       };
     }
 
@@ -546,7 +587,14 @@ export class SearchProviderRegistry {
     try {
       const res = await adapter.search(provider, query, maxResults, controller.signal, options);
       if (!res.ok) {
-        if (res.status === 429) {
+        const errorCode =
+          res.errorCode ??
+          classifyResearchError({
+            status: res.status,
+            message: res.error,
+            aborted: controller.signal.aborted && !externalSignal?.aborted,
+          });
+        if (errorCode === 'rate_limit' || res.status === 429) {
           this.setProviderHealth(
             provider.id,
             'degraded',
@@ -556,17 +604,21 @@ export class SearchProviderRegistry {
         } else {
           this.setProviderHealth(provider.id, 'unavailable', res.error);
         }
-        return { ok: false, error: res.error };
+        return { ok: false, error: res.error, errorCode, status: res.status };
       }
       const safeHits = filterValidPublicHits(res.hits).slice(0, maxResults);
       this.setProviderHealth(provider.id, 'healthy', null);
       return { ok: true, hits: safeHits };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Provider request failed.';
+      const errorCode = classifyResearchError({
+        message: msg,
+        aborted: controller.signal.aborted && !externalSignal?.aborted,
+      });
       if (!externalSignal?.aborted) {
         this.setProviderHealth(provider.id, 'unavailable', msg);
       }
-      return { ok: false, error: msg };
+      return { ok: false, error: msg, errorCode };
     } finally {
       clearTimeout(timer);
       if (externalSignal) {
@@ -591,9 +643,14 @@ export class SearchProviderRegistry {
     if (this.isCoolingDown(provider)) {
       return provider;
     }
-    // Avoid spending paid API quota on routine health checks
+    // Never mark paid/key-based providers as "healthy" purely because a key string exists.
+    // Keep them "unknown" (unverified) until the user triggers a real Test Connection or search.
     if (provider.paidPossible) {
-      this.setProviderHealth(id, 'healthy', 'API key configured (quota-free check; run a search to test live response).');
+      this.setProviderHealth(
+        id,
+        'unknown',
+        'API key configured — run Test Connection to verify live response.'
+      );
       return this.listProviders().find((p) => p.id === id) ?? null;
     }
     const res = await this.executeProvider(provider, 'SQLite', 1);
@@ -605,9 +662,17 @@ export class SearchProviderRegistry {
 
   public async testProviderConnection(
     id: SearchProviderId
-  ): Promise<{ ok: boolean; provider: SearchProviderConfig | null; message: string; resultCount?: number }> {
+  ): Promise<{
+    ok: boolean;
+    provider: SearchProviderConfig | null;
+    message: string;
+    resultCount?: number;
+    errorCode?: ResearchErrorCode;
+  }> {
     const provider = this.listProviders().find((p) => p.id === id);
-    if (!provider) return { ok: false, provider: null, message: 'Search provider not found.' };
+    if (!provider) {
+      return { ok: false, provider: null, message: 'Search provider not found.', errorCode: 'not_configured' };
+    }
     if (!provider.configured) {
       this.setProviderHealth(
         id,
@@ -620,6 +685,7 @@ export class SearchProviderRegistry {
         ok: false,
         provider: this.listProviders().find((p) => p.id === id) ?? null,
         message: 'API key or endpoint is not configured.',
+        errorCode: 'missing_key',
       };
     }
     if (this.isCoolingDown(provider)) {
@@ -627,12 +693,18 @@ export class SearchProviderRegistry {
         ok: false,
         provider,
         message: `Provider is paused due to rate limit until ${provider.cooldownUntil}.`,
+        errorCode: 'rate_limit',
       };
     }
     if (id === 'langsearch') {
       const key = resolveKey(this.secretResolver, 'langsearchApiKey', 'LANGSEARCH_API_KEY');
       if (!key) {
-        return { ok: false, provider, message: 'LangSearch API key is not configured.' };
+        return {
+          ok: false,
+          provider,
+          message: 'LangSearch API key is not configured.',
+          errorCode: 'missing_key',
+        };
       }
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 9500);
@@ -643,6 +715,11 @@ export class SearchProviderRegistry {
           signal: controller.signal,
         });
         if (!res.ok) {
+          const errorCode = classifyResearchError({
+            status: res.status,
+            message: res.error,
+            aborted: controller.signal.aborted,
+          });
           if (res.status === 429) {
             this.setProviderHealth(id, 'degraded', res.error, {
               retryAfterSeconds: res.retryAfterSeconds ?? 60,
@@ -654,6 +731,7 @@ export class SearchProviderRegistry {
             ok: false,
             provider: this.listProviders().find((p) => p.id === id) ?? null,
             message: res.error,
+            errorCode,
           };
         }
         const transportLabel = res.transport === 'mcp' ? 'Hosted MCP' : 'REST API';
@@ -678,6 +756,7 @@ export class SearchProviderRegistry {
       provider: this.listProviders().find((p) => p.id === id) ?? null,
       message: res.ok ? `Connection verified (${res.hits.length} result(s)).` : res.error,
       resultCount: res.ok ? res.hits.length : undefined,
+      errorCode: res.ok ? undefined : res.errorCode,
     };
   }
 
@@ -689,15 +768,19 @@ export class SearchProviderRegistry {
     query: string,
     maxResults = 6,
     signal?: AbortSignal,
-    options?: SearchProviderOptions
+    options?: SearchProviderOptions,
+    fallbackEnabled = true
   ): Promise<{
     hits: SearchResultHit[];
     providersUsed: string[];
-    errors: Array<{ provider: string; error: string }>;
+    errors: Array<{ provider: string; error: string; errorCode?: ResearchErrorCode }>;
     fromCache: boolean;
+    fallbackUsed?: boolean;
   }> {
     const cleanQuery = query.trim();
-    if (!cleanQuery || signal?.aborted) return { hits: [], providersUsed: [], errors: [], fromCache: false };
+    if (!cleanQuery || signal?.aborted) {
+      return { hits: [], providersUsed: [], errors: [], fromCache: false, fallbackUsed: false };
+    }
 
     this.pruneExpiredCache();
 
@@ -718,6 +801,7 @@ export class SearchProviderRegistry {
         providersUsed: [...new Set(cached.map((h) => `${h.provider} (cache)`))],
         errors: [],
         fromCache: true,
+        fallbackUsed: false,
       };
     }
 
@@ -732,26 +816,32 @@ export class SearchProviderRegistry {
       ? allProviders.filter((p) => p.id !== 'wikipedia')
       : allProviders;
 
-    const errors: Array<{ provider: string; error: string }> = [];
+    const errors: Array<{ provider: string; error: string; errorCode?: ResearchErrorCode }> = [];
     const seenUrls = new Set<string>();
     const combined: SearchResultHit[] = [];
     const providersUsed: string[] = [];
 
+    let attemptIndex = 0;
     for (const provider of providers) {
       if (signal?.aborted) {
-        errors.push({ provider: 'search', error: 'Research search cancelled.' });
+        errors.push({ provider: 'search', error: 'Research search cancelled.', errorCode: 'timeout' });
         break;
       }
       if (this.isCoolingDown(provider)) {
         errors.push({
           provider: provider.name,
           error: `Paused after rate limit until ${provider.cooldownUntil}.`,
+          errorCode: 'rate_limit',
         });
+        attemptIndex += 1;
+        if (!fallbackEnabled) break;
         continue;
       }
       const res = await this.executeProvider(provider, cleanQuery, maxResults, signal, options);
       if (!res.ok) {
-        errors.push({ provider: provider.name, error: res.error });
+        errors.push({ provider: provider.name, error: res.error, errorCode: res.errorCode });
+        attemptIndex += 1;
+        if (!fallbackEnabled) break;
         continue;
       }
       if (res.hits.length > 0) {
@@ -762,9 +852,17 @@ export class SearchProviderRegistry {
             combined.push(hit);
           }
         }
-        // Return once primary provider yields strong results, unless < 2 results
-        if (combined.length >= Math.min(3, maxResults)) break;
+        // Return once primary provider yields strong results, unless < 3 results (or fallback disabled)
+        if (!fallbackEnabled || combined.length >= Math.min(3, maxResults)) break;
+      } else {
+        errors.push({
+          provider: provider.name,
+          error: `${provider.name} returned 0 results for this query.`,
+          errorCode: 'no_results',
+        });
+        if (!fallbackEnabled) break;
       }
+      attemptIndex += 1;
     }
 
     if (skippedWikipediaForNews && combined.length === 0 && errors.length === 0) {
@@ -772,6 +870,14 @@ export class SearchProviderRegistry {
         provider: 'wikipedia',
         error:
           'Skipped static Wikipedia fallback for current-news query; configure and enable LangSearch, Tavily, Brave, or SearXNG.',
+        errorCode: 'not_configured',
+      });
+    } else if (providers.length === 0 && combined.length === 0 && errors.length === 0) {
+      errors.push({
+        provider: 'search',
+        error:
+          'No enabled and configured search providers available. Configure LangSearch, Brave Search API, Tavily, or SearXNG in Integrations.',
+        errorCode: 'not_configured',
       });
     }
 
@@ -787,11 +893,14 @@ export class SearchProviderRegistry {
       this.setCached(cacheKey, providersUsed[0] as SearchProviderId, combined);
     }
 
+    const fallbackUsed = attemptIndex > 0 && providersUsed.length > 0 && (errors.length > 0 || providersUsed.length > 1);
+
     return {
       hits: combined.slice(0, maxResults),
       providersUsed,
       errors,
       fromCache: false,
+      fallbackUsed,
     };
   }
 }

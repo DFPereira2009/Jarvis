@@ -38,6 +38,7 @@ type SubTab =
   | 'system'
   | 'security'
   | 'voice'
+  | 'browser'
   | 'storage'
   | 'secrets'
   | 'integrations'
@@ -329,6 +330,7 @@ export function SettingsView({
             { id: 'system', label: 'System & Region' },
             { id: 'security', label: 'Permissions' },
             { id: 'voice', label: 'Voice Engine' },
+            { id: 'browser', label: 'Browser & Research' },
             { id: 'storage', label: 'Storage & Backup' },
             { id: 'secrets', label: 'API Keys & Secrets' },
             { id: 'integrations', label: 'MCP & Integrations' },
@@ -1065,6 +1067,153 @@ export function SettingsView({
               </div>
             </article>
           ))}
+        </div>
+      )}
+
+      {/* Browser & Universal Web Research Settings */}
+      {subTab === 'browser' && cfg && (
+        <div className="grid max-w-3xl gap-5">
+          <section className="space-y-4 rounded-xl border border-slate-800/80 bg-[#0B111C] p-5">
+            <h2 className="font-display text-base font-semibold text-slate-100">
+              Integrated Desktop Browser
+            </h2>
+            <p className="text-xs text-slate-400">
+              Controls the isolated Electron WebContentsView browser session (cookies and storage remain separated from the main Jarvis app).
+            </p>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <label className="block space-y-1 text-xs text-slate-400">
+                <span>Home Page URL</span>
+                <input
+                  type="url"
+                  defaultValue={cfg.browser?.homeUrl ?? 'https://duckduckgo.com'}
+                  onBlur={(e) => {
+                    const value = e.target.value.trim();
+                    if (!value) return;
+                    void updateConfigPatch(
+                      { browser: { ...(cfg.browser ?? { homeUrl: value, searchEngineUrl: 'https://duckduckgo.com/?q={query}', persistSession: true }), homeUrl: value } },
+                      ['browser.homeUrl']
+                    );
+                  }}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-slate-100"
+                />
+              </label>
+              <label className="block space-y-1 text-xs text-slate-400">
+                <span>Search Engine Template (use {'{query}'})</span>
+                <input
+                  type="url"
+                  defaultValue={cfg.browser?.searchEngineUrl ?? 'https://duckduckgo.com/?q={query}'}
+                  onBlur={(e) => {
+                    const value = e.target.value.trim();
+                    if (!value.includes('{query}')) return;
+                    void updateConfigPatch(
+                      { browser: { ...(cfg.browser ?? { homeUrl: 'https://duckduckgo.com', searchEngineUrl: value, persistSession: true }), searchEngineUrl: value } },
+                      ['browser.searchEngineUrl']
+                    );
+                  }}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-slate-100"
+                />
+              </label>
+            </div>
+            <label className="flex items-center gap-2.5 text-xs text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={cfg.browser?.persistSession ?? true}
+                onChange={(e) =>
+                  void updateConfigPatch(
+                    {
+                      browser: {
+                        homeUrl: cfg.browser?.homeUrl ?? 'https://duckduckgo.com',
+                        searchEngineUrl: cfg.browser?.searchEngineUrl ?? 'https://duckduckgo.com/?q={query}',
+                        persistSession: e.target.checked,
+                      },
+                    },
+                    ['browser.persistSession']
+                  )
+                }
+                className="h-4 w-4 accent-cyan-400"
+              />
+              <span>Restore open tabs across restarts (URLs and titles only)</span>
+            </label>
+          </section>
+
+          <section className="space-y-4 rounded-xl border border-slate-800/80 bg-[#0B111C] p-5">
+            <h2 className="font-display text-base font-semibold text-slate-100">
+              Universal Web Research
+            </h2>
+            <p className="text-xs text-slate-400">
+              Applies equally to local Ollama and cloud models. Local models never silently switch to cloud providers if web research fails.
+            </p>
+            <div className="space-y-3">
+              <label className="flex items-center gap-2.5 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={cfg.research?.autoResearchEnabled ?? true}
+                  onChange={(e) =>
+                    void updateConfigPatch(
+                      {
+                        research: {
+                          autoResearchEnabled: e.target.checked,
+                          maxSources: cfg.research?.maxSources ?? 4,
+                          fallbackEnabled: cfg.research?.fallbackEnabled ?? true,
+                          allowBrowserFallback: cfg.research?.allowBrowserFallback ?? false,
+                        },
+                      },
+                      ['research.autoResearchEnabled']
+                    )
+                  }
+                  className="h-4 w-4 accent-cyan-400"
+                />
+                <span>Automatically run web research when a chat question needs live or external facts</span>
+              </label>
+
+              <label className="flex items-center gap-2.5 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={cfg.research?.fallbackEnabled ?? true}
+                  onChange={(e) =>
+                    void updateConfigPatch(
+                      {
+                        research: {
+                          autoResearchEnabled: cfg.research?.autoResearchEnabled ?? true,
+                          maxSources: cfg.research?.maxSources ?? 4,
+                          fallbackEnabled: e.target.checked,
+                          allowBrowserFallback: cfg.research?.allowBrowserFallback ?? false,
+                        },
+                      },
+                      ['research.fallbackEnabled']
+                    )
+                  }
+                  className="h-4 w-4 accent-cyan-400"
+                />
+                <span>Fall back to the next configured search provider on error or rate limit</span>
+              </label>
+
+              <label className="block max-w-xs space-y-1 text-xs text-slate-400">
+                <span>Maximum sources retrieved per chat query (1–8)</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={8}
+                  value={cfg.research?.maxSources ?? 4}
+                  onChange={(e) => {
+                    const next = Math.max(1, Math.min(8, Math.trunc(Number(e.target.value) || 4)));
+                    void updateConfigPatch(
+                      {
+                        research: {
+                          autoResearchEnabled: cfg.research?.autoResearchEnabled ?? true,
+                          maxSources: next,
+                          fallbackEnabled: cfg.research?.fallbackEnabled ?? true,
+                          allowBrowserFallback: cfg.research?.allowBrowserFallback ?? false,
+                        },
+                      },
+                      ['research.maxSources']
+                    );
+                  }}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-slate-100 tabular-nums"
+                />
+              </label>
+            </div>
+          </section>
         </div>
       )}
 

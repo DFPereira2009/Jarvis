@@ -1,23 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity,
-  Bot,
-  Brain,
-  Cpu,
   Download,
-  Gauge,
-  Globe,
-  LayoutDashboard,
   LogOut,
+  Menu,
   Mic,
   MicOff,
   Moon,
   OctagonAlert,
-  Printer,
-  Settings,
-  Smartphone,
   Sun,
-  Workflow,
 } from 'lucide-react';
 import { useOpenJarvis } from './hooks/useOpenJarvis';
 import { useVoiceEngine } from './hooks/useVoiceEngine';
@@ -28,8 +18,18 @@ import {
   resolveActiveAgent,
   resolveAgentTheme,
 } from './shared/agentThemes';
+import {
+  persistActiveTab,
+  persistSidebarCollapsed,
+  readPersistedActiveTab,
+  readSidebarCollapsed,
+} from './shared/navigation';
 import { AuthGate } from './components/AuthGate';
 import { AgentEmblem } from './components/AgentEmblem';
+import { AppSidebar } from './components/AppSidebar';
+import { BrowserView, type ActiveAiContextSummary } from './components/BrowserView';
+import { ChatView, type PendingBrowserPageContext } from './components/ChatView';
+import { IntegrationsView } from './components/IntegrationsView';
 import { JarvisHud } from './components/JarvisHud';
 import { DashboardView } from './components/DashboardView';
 import { AgentsView } from './components/AgentsView';
@@ -45,24 +45,6 @@ import { OnboardingWizard } from './components/OnboardingWizard';
 import { AndroidCompanionView } from './components/AndroidCompanionView';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import type { AppUpdateState, WorkspaceTab } from './shared/types';
-
-const NAV_ITEMS: Array<{
-  id: WorkspaceTab;
-  label: string;
-  icon: React.ComponentType<{ className?: string }>;
-}> = [
-  { id: 'hud', label: 'HUD', icon: Activity },
-  { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-  { id: 'agents', label: 'Agents', icon: Bot },
-  { id: 'automation', label: 'Automation', icon: Workflow },
-  { id: 'memory', label: 'Memory', icon: Brain },
-  { id: 'ai', label: 'AI Control', icon: Cpu },
-  { id: 'optimizer', label: 'Optimize', icon: Gauge },
-  { id: 'printers', label: '3D Studio', icon: Printer },
-  { id: 'research', label: 'Research', icon: Globe },
-  { id: 'devices', label: 'Devices', icon: Smartphone },
-  { id: 'settings', label: 'Settings', icon: Settings },
-];
 
 export default function App() {
   const {
@@ -111,12 +93,50 @@ export default function App() {
 
   const { isDesktop, restartBackend } = useDesktopBridge(state);
 
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('hud');
+  const [activeTab, setActiveTabState] = useState<WorkspaceTab>(() =>
+    typeof window !== 'undefined' ? readPersistedActiveTab(window.localStorage) : 'hud'
+  );
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? readSidebarCollapsed(window.localStorage) : false
+  );
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [pendingBrowserUrl, setPendingBrowserUrl] = useState<string | null>(null);
+  const [pendingBrowserContext, setPendingBrowserContext] =
+    useState<PendingBrowserPageContext | null>(null);
   const [settingsInitialTab, setSettingsInitialTab] = useState<'system' | 'security' | 'updates' | undefined>(undefined);
   const [updateState, setUpdateState] = useState<AppUpdateState | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
   const mainRef = useRef<HTMLElement | null>(null);
   const [clock, setClock] = useState(new Date());
+
+  const setActiveTab = useCallback((tab: WorkspaceTab) => {
+    setActiveTabState(tab);
+    if (typeof window !== 'undefined') persistActiveTab(tab, window.localStorage);
+  }, []);
+
+  const handleToggleSidebar = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      if (typeof window !== 'undefined') persistSidebarCollapsed(next, window.localStorage);
+      return next;
+    });
+  }, []);
+
+  const handleOpenInBrowser = useCallback(
+    (url: string) => {
+      setPendingBrowserUrl(url);
+      setActiveTab('browser');
+    },
+    [setActiveTab]
+  );
+
+  const handleAskJarvisWithPage = useCallback(
+    (payload: PendingBrowserPageContext) => {
+      setPendingBrowserContext(payload);
+      setActiveTab('chat');
+    },
+    [setActiveTab]
+  );
 
   useEffect(() => {
     const bridge = typeof window !== 'undefined' ? window.jarvisDesktop : undefined;
@@ -252,6 +272,7 @@ export default function App() {
         imageMimeType?: string;
         attachmentName?: string;
         source?: 'desktop' | 'voice' | 'android';
+        browserContext?: PendingBrowserPageContext;
       }
     ) => {
       const res = await sendCommand(text, {
@@ -400,15 +421,80 @@ export default function App() {
   const pendingCount = state.approvals.filter((a) => a.status === 'pending').length;
   const activeTone = activeTheme.tokens[colorScheme];
 
+  const activeAiInfo: ActiveAiContextSummary = (() => {
+    const rc = state.routingConfig;
+    const isManual = rc.selectionMode === 'manual';
+    const targetModelId = isManual
+      ? rc.manualModelId || rc.activeLocalModelId || rc.activeCloudModelId
+      : rc.preferLocal
+        ? rc.activeLocalModelId || rc.activeCloudModelId
+        : rc.activeCloudModelId || rc.activeLocalModelId;
+    const model = state.models.find((m) => m.id === targetModelId);
+    const provider: 'ollama' | 'cloud' =
+      model?.provider === 'cloud' ||
+      (isManual && rc.manualProvider && rc.manualProvider !== 'ollama')
+        ? 'cloud'
+        : 'ollama';
+    const providerId =
+      model?.providerId ??
+      (isManual && rc.manualProvider && rc.manualProvider !== 'cloud'
+        ? rc.manualProvider
+        : provider === 'ollama'
+          ? 'ollama'
+          : 'cloud');
+    const providerLabel =
+      providerId === 'nvidia'
+        ? 'NVIDIA NIM'
+        : providerId === 'openrouter'
+          ? 'OpenRouter'
+          : providerId === 'gemini'
+            ? 'Google Gemini'
+            : providerId === 'ollama'
+              ? 'Ollama (Local)'
+              : 'Cloud AI';
+    return {
+      provider,
+      providerLabel,
+      modelName: model?.name || targetModelId || 'Auto',
+    };
+  })();
+
   return (
     <div
       style={activeThemeVars as React.CSSProperties}
       data-agent-workspace={activeAgent.id}
-      className="spatial-canvas flex min-h-screen flex-col text-slate-900 dark:text-slate-100"
+      className="spatial-canvas flex h-screen overflow-hidden text-slate-900 dark:text-slate-100"
     >
+      <AppSidebar
+        activeTab={activeTab}
+        collapsed={sidebarCollapsed}
+        mobileOpen={mobileNavOpen}
+        pendingApprovals={pendingCount}
+        agentName={activeAgent.name}
+        emblemVariant={activeTheme.emblem.variant}
+        accentColor={activeTheme.primaryAccent}
+        activeTitleClass={activeTone.titleText}
+        activeBgClass={activeTone.activeBg}
+        activeBorderClass={activeTone.activeBorder}
+        activeAccentTextClass={activeTone.accentText}
+        onSelectTab={setActiveTab}
+        onToggleCollapse={handleToggleSidebar}
+        onCloseMobile={() => setMobileNavOpen(false)}
+        onOpenAndroid={() => setAndroidMode(true)}
+      />
+
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
       {/* Slim Atmospheric Top Bar */}
-      <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-slate-300/60 px-4 dark:border-sky-200/8 md:px-7">
+      <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-slate-300/60 px-4 dark:border-sky-200/8 md:px-6">
         <div className="flex items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setMobileNavOpen(true)}
+            aria-label="Open navigation menu"
+            className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-300/80 bg-white/70 text-slate-700 md:hidden dark:border-sky-200/15 dark:bg-slate-900/50 dark:text-slate-200"
+          >
+            <Menu className="h-4 w-4" />
+          </button>
           <AgentEmblem
             variant={activeTheme.emblem.variant}
             accentColor={activeTheme.primaryAccent}
@@ -575,8 +661,12 @@ export default function App() {
       {/* Main Viewport */}
       <main
         ref={mainRef}
-        className={`flex-1 overflow-y-auto px-4 pt-4 pb-24 md:px-7 md:pt-5 md:pb-24 ${
-          activeTab !== 'hud' ? 'glass-subview mx-auto w-full max-w-[1420px]' : 'flex items-center'
+        className={`flex-1 overflow-y-auto px-4 py-4 md:px-6 md:py-5 ${
+          activeTab !== 'hud' && activeTab !== 'browser' && activeTab !== 'chat'
+            ? 'glass-subview mx-auto w-full max-w-[1460px]'
+            : activeTab === 'hud'
+              ? 'flex items-center'
+              : 'w-full'
         }`}
       >
         {activeTab === 'hud' && (
@@ -608,6 +698,40 @@ export default function App() {
             onUpdateRoutingConfig={updateRoutingConfig}
             onRefreshModels={refreshAiProviderModels}
             onToggleModelLoad={toggleModelLoad}
+          />
+        )}
+        {activeTab === 'browser' && (
+          <BrowserView
+            pendingUrl={pendingBrowserUrl}
+            onConsumePendingUrl={() => setPendingBrowserUrl(null)}
+            defaultHomeUrl={configSnapshot?.config.browser?.homeUrl}
+            defaultSearchEngineUrl={configSnapshot?.config.browser?.searchEngineUrl}
+            externalIntegrationsAuthorized={Boolean(configSnapshot?.config.permissions.externalIntegrationsAuthorized)}
+            activeAiInfo={activeAiInfo}
+            onAskJarvisWithPage={handleAskJarvisWithPage}
+            onOpenSecuritySettings={() => {
+              setSettingsInitialTab('security');
+              setActiveTab('settings');
+            }}
+          />
+        )}
+        {activeTab === 'chat' && (
+          <ChatView
+            state={state}
+            sending={sending}
+            activeAgentId={activeAgent.id}
+            activeAgentName={activeAgent.name}
+            activeAiInfo={activeAiInfo}
+            browserContext={pendingBrowserContext}
+            onClearBrowserContext={() => setPendingBrowserContext(null)}
+            onSend={async (text, opts) => {
+              await handleSend(text, { source: 'desktop', browserContext: opts?.browserContext });
+            }}
+            onCancel={cancelCommand}
+            onRetryLast={async () => {
+              await retryLastCommand();
+            }}
+            onOpenInBrowser={handleOpenInBrowser}
           />
         )}
         {activeTab === 'dashboard' && (
@@ -675,6 +799,19 @@ export default function App() {
               setSettingsInitialTab('security');
               setActiveTab('settings');
             }}
+            onOpenInBrowser={handleOpenInBrowser}
+          />
+        )}
+        {activeTab === 'integrations' && (
+          <IntegrationsView
+            externalIntegrationsAuthorized={Boolean(configSnapshot?.config.permissions.externalIntegrationsAuthorized)}
+            onNavigate={setActiveTab}
+            onOpenSecuritySettings={() => {
+              setSettingsInitialTab('security');
+              setActiveTab('settings');
+            }}
+            onRefreshState={refreshState}
+            onRefreshConfig={refreshConfig}
           />
         )}
         {activeTab === 'devices' && (
@@ -722,48 +859,6 @@ export default function App() {
           />
         )}
 
-      {/* Floating Rounded Glass Bottom Navigation Dock */}
-      <div className="pointer-events-none fixed inset-x-0 bottom-3 z-30 flex justify-center px-3">
-        <nav
-          aria-label="Primary workspaces"
-          className="glass-dock pointer-events-auto flex max-w-full items-center gap-1 overflow-x-auto px-2 py-2"
-        >
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const isActive = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActiveTab(item.id)}
-                className={`relative flex items-center gap-1.5 rounded-2xl border px-3.5 py-2 text-xs font-medium transition-all whitespace-nowrap shrink-0 ${
-                  isActive
-                    ? `${activeTone.activeBg} ${activeTone.activeBorder} ${activeTone.titleText}`
-                    : 'border-transparent text-slate-600 hover:bg-slate-200/60 hover:text-slate-950 dark:text-slate-400 dark:hover:bg-sky-500/8 dark:hover:text-slate-100'
-                }`}
-              >
-                <Icon
-                  className={`h-3.5 w-3.5 ${isActive ? activeTone.accentText : ''}`}
-                />
-                <span>{item.label}</span>
-                {item.id === 'dashboard' && pendingCount > 0 && (
-                  <span className="ml-0.5 font-mono text-[10px] font-semibold text-amber-600 dark:text-amber-300 tabular-nums">
-                    {pendingCount}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-          <span className="mx-1 h-5 w-px shrink-0 bg-slate-300/70 dark:bg-sky-200/12" aria-hidden="true" />
-          <button
-            type="button"
-            onClick={() => setAndroidMode(true)}
-            className={`flex items-center gap-1.5 rounded-2xl px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${activeTone.accentText}`}
-          >
-            <Smartphone className="h-3.5 w-3.5" />
-            <span>Android</span>
-          </button>
-        </nav>
       </div>
     </div>
   );

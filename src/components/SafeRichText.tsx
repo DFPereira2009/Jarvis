@@ -18,6 +18,7 @@ interface SafeRichTextProps {
   text: string;
   className?: string;
   linkClassName?: string;
+  onOpenUrl?: (url: string) => void;
 }
 
 /**
@@ -27,7 +28,8 @@ interface SafeRichTextProps {
 export function SafeRichText({
   text,
   className = 'whitespace-pre-wrap',
-  linkClassName = 'text-sky-300 underline decoration-sky-400/50 underline-offset-2 hover:text-sky-200',
+  linkClassName = 'text-sky-600 underline decoration-sky-400/50 underline-offset-2 hover:text-sky-500 dark:text-sky-300 dark:hover:text-sky-200',
+  onOpenUrl,
 }: SafeRichTextProps) {
   const parts: React.ReactNode[] = [];
   let lastIndex = 0;
@@ -47,6 +49,16 @@ export function SafeRichText({
           href={safeUrl}
           target="_blank"
           rel="noopener noreferrer"
+          onClick={
+            onOpenUrl
+              ? (e) => {
+                  if (!e.metaKey && !e.ctrlKey && !e.shiftKey) {
+                    e.preventDefault();
+                    onOpenUrl(safeUrl);
+                  }
+                }
+              : undefined
+          }
           className={linkClassName}
         >
           {label}

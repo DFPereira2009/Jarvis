@@ -99,4 +99,41 @@ contextBridge.exposeInMainWorld('jarvisDesktop', Object.freeze({
     return ipcRenderer.invoke('jarvis:updater-open-release', url);
   },
   onUpdateStateChange: (cb) => subscribe('jarvis:updater-state-changed', cb),
+  browserGetState: () => ipcRenderer.invoke('jarvis:browser-get-state'),
+  browserSetVisible: (visible) => ipcRenderer.invoke('jarvis:browser-set-visible', Boolean(visible)),
+  browserSetBounds: (bounds) => {
+    if (!bounds || typeof bounds !== 'object') {
+      return Promise.resolve({ ok: false, error: 'Invalid bounds payload.' });
+    }
+    return ipcRenderer.invoke('jarvis:browser-set-bounds', {
+      x: Number(bounds.x) || 0,
+      y: Number(bounds.y) || 0,
+      width: Number(bounds.width) || 0,
+      height: Number(bounds.height) || 0,
+    });
+  },
+  browserCreateTab: (url, activate) =>
+    ipcRenderer.invoke('jarvis:browser-create-tab', typeof url === 'string' ? url : undefined, activate !== false),
+  browserCloseTab: (tabId) => ipcRenderer.invoke('jarvis:browser-close-tab', String(tabId || '')),
+  browserSelectTab: (tabId) => ipcRenderer.invoke('jarvis:browser-select-tab', String(tabId || '')),
+  browserNavigate: (input, tabId) =>
+    ipcRenderer.invoke('jarvis:browser-navigate', String(input || ''), typeof tabId === 'string' ? tabId : undefined),
+  browserGoBack: (tabId) => ipcRenderer.invoke('jarvis:browser-go-back', typeof tabId === 'string' ? tabId : undefined),
+  browserGoForward: (tabId) => ipcRenderer.invoke('jarvis:browser-go-forward', typeof tabId === 'string' ? tabId : undefined),
+  browserReload: (tabId) => ipcRenderer.invoke('jarvis:browser-reload', typeof tabId === 'string' ? tabId : undefined),
+  browserStop: (tabId) => ipcRenderer.invoke('jarvis:browser-stop', typeof tabId === 'string' ? tabId : undefined),
+  browserToggleBookmark: (url, title) =>
+    ipcRenderer.invoke('jarvis:browser-toggle-bookmark', String(url || ''), typeof title === 'string' ? title : undefined),
+  browserRemoveBookmark: (bookmarkId) =>
+    ipcRenderer.invoke('jarvis:browser-remove-bookmark', String(bookmarkId || '')),
+  browserClearHistory: () => ipcRenderer.invoke('jarvis:browser-clear-history'),
+  browserClearSessionData: () => ipcRenderer.invoke('jarvis:browser-clear-session-data'),
+  browserExtractActivePage: () => ipcRenderer.invoke('jarvis:browser-extract-active-page'),
+  browserUpdateSettings: (patch) => {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      return Promise.resolve({ ok: false, error: 'Invalid browser settings payload.' });
+    }
+    return ipcRenderer.invoke('jarvis:browser-update-settings', patch);
+  },
+  onBrowserStateChange: (cb) => subscribe('jarvis:browser-state-changed', cb),
 }));

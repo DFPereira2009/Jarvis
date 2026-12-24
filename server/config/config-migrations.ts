@@ -71,6 +71,8 @@ export function migrateConfig(raw: unknown): ConfigMigrationResult {
   const rawNetwork = isPlainObject(raw.network) ? raw.network : {};
   const rawPermissions = isPlainObject(raw.permissions) ? raw.permissions : {};
   const rawIntegrations = isPlainObject(raw.integrations) ? raw.integrations : {};
+  const rawBrowser = isPlainObject(raw.browser) ? raw.browser : {};
+  const rawResearch = isPlainObject(raw.research) ? raw.research : {};
   const rawDevices = isPlainObject(raw.devices) ? raw.devices : {};
 
   // Strip deprecated developer-specific model defaults if present unmodified from legacy v0/v1
@@ -259,6 +261,20 @@ export function migrateConfig(raw: unknown): ConfigMigrationResult {
     integrations: {
       searxngUrl: sanitizeUrl(rawIntegrations.searxngUrl, ''),
       telemetryEnabled: asBool(rawIntegrations.telemetryEnabled, false),
+    },
+    browser: {
+      homeUrl: sanitizeUrl(rawBrowser.homeUrl, base.browser?.homeUrl ?? 'https://duckduckgo.com') || 'https://duckduckgo.com',
+      searchEngineUrl:
+        typeof rawBrowser.searchEngineUrl === 'string' && rawBrowser.searchEngineUrl.includes('{query}')
+          ? rawBrowser.searchEngineUrl.trim()
+          : (base.browser?.searchEngineUrl ?? 'https://duckduckgo.com/?q={query}'),
+      persistSession: asBool(rawBrowser.persistSession, base.browser?.persistSession ?? true),
+    },
+    research: {
+      autoResearchEnabled: asBool(rawResearch.autoResearchEnabled, base.research?.autoResearchEnabled ?? true),
+      maxSources: asNumber(rawResearch.maxSources, base.research?.maxSources ?? 4, 1, 8),
+      fallbackEnabled: asBool(rawResearch.fallbackEnabled, base.research?.fallbackEnabled ?? true),
+      allowBrowserFallback: asBool(rawResearch.allowBrowserFallback, base.research?.allowBrowserFallback ?? false),
     },
     devices,
     userOverrides: Array.isArray(raw.userOverrides)

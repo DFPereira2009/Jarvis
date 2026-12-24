@@ -13,6 +13,7 @@ files:
   - preload.cjs
   - audio-mixer.cjs
   - backend-manager.cjs
+  - browser-manager.cjs
   - ipc-handlers.cjs
   - security.cjs
   - updater.cjs

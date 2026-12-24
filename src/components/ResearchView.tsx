@@ -63,11 +63,13 @@ function tierBadgeClass(tier: ResearchSourceRecord['qualityTier']): string {
 interface ResearchViewProps {
   externalIntegrationsAuthorized?: boolean;
   onOpenSettings?: () => void;
+  onOpenInBrowser?: (url: string) => void;
 }
 
 export function ResearchView({
   externalIntegrationsAuthorized = true,
   onOpenSettings,
+  onOpenInBrowser,
 }: ResearchViewProps = {}) {
   const [query, setQuery] = useState('');
   const [projectKey, setProjectKey] = useState('');
@@ -713,6 +715,17 @@ export function ResearchView({
                                   href={safe}
                                   target="_blank"
                                   rel="noopener noreferrer"
+                                  onClick={
+                                    onOpenInBrowser
+                                      ? (e) => {
+                                          if (!e.metaKey && !e.ctrlKey && !e.shiftKey) {
+                                            e.preventDefault();
+                                            onOpenInBrowser(safe);
+                                          }
+                                        }
+                                      : undefined
+                                  }
+                                  title={onOpenInBrowser ? 'Open in Jarvis Browser' : 'Open externally'}
                                   className="inline-flex items-center gap-1 font-mono text-[11px] text-sky-300 hover:underline"
                                 >
                                   {src.domain}
@@ -876,6 +889,17 @@ export function ResearchView({
                                 href={safe}
                                 target="_blank"
                                 rel="noopener noreferrer"
+                                onClick={
+                                  onOpenInBrowser
+                                    ? (e) => {
+                                        if (!e.metaKey && !e.ctrlKey && !e.shiftKey) {
+                                          e.preventDefault();
+                                          onOpenInBrowser(safe);
+                                        }
+                                      }
+                                    : undefined
+                                }
+                                title={onOpenInBrowser ? 'Open in Jarvis Browser' : 'Open externally'}
                                 className="inline-flex items-center gap-1 text-sm font-medium text-sky-200 hover:text-white hover:underline"
                               >
                                 <span className="truncate">{src.title}</span>

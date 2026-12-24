@@ -63,6 +63,17 @@ export function getApplicationDefaults(): JarvisConfig {
       searxngUrl: '',
       telemetryEnabled: false,
     },
+    browser: {
+      homeUrl: 'https://duckduckgo.com',
+      searchEngineUrl: 'https://duckduckgo.com/?q={query}',
+      persistSession: true,
+    },
+    research: {
+      autoResearchEnabled: true,
+      maxSources: 4,
+      fallbackEnabled: true,
+      allowBrowserFallback: false,
+    },
     devices: {},
     userOverrides: [],
     updatedAt: new Date().toISOString(),

@@ -12,7 +12,11 @@ import type {
 import { resolveModelProviderId } from '../../src/shared/core';
 import { generateJarvisReply } from '../ai';
 import { isPlainObject } from '../config/config-schema';
-import { classifyResearchNeed } from '../research/decision';
+import {
+  classifyResearchNeed,
+  extractRequestedResultCount,
+  extractSearchQuery,
+} from '../research/decision';
 import {
   evaluatePermission,
   isRegisteredCanonicalTool,
@@ -678,7 +682,10 @@ export class OrchestratorPlanner {
     ) {
       out.push({
         tool: 'web_research',
-        args: { query: prompt.slice(0, 200), maxSources: 3 },
+        args: {
+          query: extractSearchQuery(prompt).slice(0, 200),
+          maxSources: Math.max(1, Math.min(6, extractRequestedResultCount(prompt) ?? 3)),
+        },
       });
     }
 

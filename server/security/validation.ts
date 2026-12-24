@@ -100,6 +100,8 @@ const CONFIG_TOP_ALLOWED = new Set([
   'network',
   'permissions',
   'integrations',
+  'browser',
+  'research',
 ]);
 
 export function validateConfigPatch(rawBody: unknown): ValidationResult<{
@@ -231,6 +233,54 @@ export function validateConfigPatch(rawBody: unknown): ValidationResult<{
       if (!cleaned) return { ok: false, error: 'integrations.searxngUrl must be a valid http:// or https:// URL.' };
     }
     patch.integrations = obj.value as JarvisConfig['integrations'];
+  }
+  if ('browser' in patchSource) {
+    const obj = assertPlainObject(patchSource.browser, 'browser');
+    if (!obj.ok) return obj;
+    const err = hasForbiddenKeys(obj.value, new Set(['homeUrl', 'searchEngineUrl', 'persistSession']));
+    if (err) return { ok: false, error: err };
+    if ('homeUrl' in obj.value) {
+      const cleaned = sanitizeUrl(obj.value.homeUrl, '');
+      if (!cleaned) return { ok: false, error: 'browser.homeUrl must be a valid http:// or https:// URL.' };
+    }
+    if ('searchEngineUrl' in obj.value) {
+      if (typeof obj.value.searchEngineUrl !== 'string' || !obj.value.searchEngineUrl.includes('{query}')) {
+        return { ok: false, error: 'browser.searchEngineUrl must contain {query}.' };
+      }
+      const probeUrl = sanitizeUrl(obj.value.searchEngineUrl.replace('{query}', 'test'), '');
+      if (!probeUrl) {
+        return { ok: false, error: 'browser.searchEngineUrl must be a valid http:// or https:// URL template.' };
+      }
+    }
+    if ('persistSession' in obj.value && typeof obj.value.persistSession !== 'boolean') {
+      return { ok: false, error: 'browser.persistSession must be a boolean.' };
+    }
+    patch.browser = obj.value as JarvisConfig['browser'];
+  }
+  if ('research' in patchSource) {
+    const obj = assertPlainObject(patchSource.research, 'research');
+    if (!obj.ok) return obj;
+    const err = hasForbiddenKeys(
+      obj.value,
+      new Set(['autoResearchEnabled', 'maxSources', 'fallbackEnabled', 'allowBrowserFallback'])
+    );
+    if (err) return { ok: false, error: err };
+    if ('autoResearchEnabled' in obj.value && typeof obj.value.autoResearchEnabled !== 'boolean') {
+      return { ok: false, error: 'research.autoResearchEnabled must be a boolean.' };
+    }
+    if ('fallbackEnabled' in obj.value && typeof obj.value.fallbackEnabled !== 'boolean') {
+      return { ok: false, error: 'research.fallbackEnabled must be a boolean.' };
+    }
+    if ('allowBrowserFallback' in obj.value && typeof obj.value.allowBrowserFallback !== 'boolean') {
+      return { ok: false, error: 'research.allowBrowserFallback must be a boolean.' };
+    }
+    if ('maxSources' in obj.value) {
+      const n = Number(obj.value.maxSources);
+      if (!Number.isInteger(n) || n < 1 || n > 8) {
+        return { ok: false, error: 'research.maxSources must be an integer between 1 and 8.' };
+      }
+    }
+    patch.research = obj.value as JarvisConfig['research'];
   }
 
   return { ok: true, value: { patch, overrideKeys } };

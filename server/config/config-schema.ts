@@ -97,6 +97,17 @@ export interface JarvisConfig {
     searxngUrl: string;
     telemetryEnabled: boolean;
   };
+  browser?: {
+    homeUrl: string;
+    searchEngineUrl: string;
+    persistSession: boolean;
+  };
+  research?: {
+    autoResearchEnabled: boolean;
+    maxSources: number;
+    fallbackEnabled: boolean;
+    allowBrowserFallback: boolean;
+  };
   devices: Record<string, DeviceSpecificConfig>;
   userOverrides: string[];
   updatedAt: string;

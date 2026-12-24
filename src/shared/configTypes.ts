@@ -174,6 +174,17 @@ export interface ClientConfigSnapshot {
       searxngUrl: string;
       telemetryEnabled: boolean;
     };
+    browser?: {
+      homeUrl: string;
+      searchEngineUrl: string;
+      persistSession: boolean;
+    };
+    research?: {
+      autoResearchEnabled: boolean;
+      maxSources: number;
+      fallbackEnabled: boolean;
+      allowBrowserFallback: boolean;
+    };
     userOverrides: string[];
     updatedAt: string;
   };
