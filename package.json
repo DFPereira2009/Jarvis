@@ -1,7 +1,7 @@
 {
   "name": "jarvis-desktop",
   "private": true,
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Portable, hardware-adaptive personal AI desktop workspace with SQLite + FTS5 knowledge graph memory, multi-agent orchestration, internet research, and capability-based LAN 3D printer integration.",
   "license": "MIT",
   "author": "Jarvis Contributors",

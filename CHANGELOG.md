@@ -6,6 +6,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-24
+
+### Added
+- **Collapsible Navigation Sidebar (`AppSidebar.tsx`, `src/shared/navigation.ts`)**: Redesigned workspace navigation with a retractable sidebar supporting compact/expanded states and keyboard-accessible route switching.
+- **Integrated Electron Browser (`electron/browser-manager.cjs`, `BrowserView.tsx`)**: Embedded `WebContentsView` desktop browser with navigation controls, security/permission restrictions, URL validation, and explicit consent-gated "Ask Jarvis" page extraction (`{ url, title, text }`, capped at 12,000 characters), plus a safe URL-reader fallback outside Electron.
+- **Centralized Integrations Center (`server/integrations/catalog.ts`, `IntegrationsView.tsx`)**: Unified catalog displaying live connection status for AI providers (Ollama, NVIDIA NIM, OpenRouter, Google Gemini), Web Research providers (SearXNG, LangSearch, Brave Search, Tavily, Wikipedia), and MCP servers. Third-party apps listed under **Planned** (Discord, Telegram, WhatsApp, Gmail, Google Calendar, Google Drive, GitHub, GitLab, Spotify, YouTube, Home Assistant, and n8n) are shown honestly as planned and are **not yet implemented**.
+- **Universal Web Research Orchestration & Status Reporting**:
+  - Deterministic backend-managed web research in `/api/chat` and heuristic multi-agent planning (`OrchestratorPlanner.buildHeuristicPlan`) so local Ollama models (such as Qwen 3.5) perform Internet research reliably without requiring native tool calling.
+  - Explicit web-search intent detection (`EXPLICIT_WEB_SEARCH_MARKERS`), conversational query cleaning (`extractSearchQuery`), and explicitly requested result-count parsing from 1 to 8 (`extractRequestedResultCount`).
+  - Structured `providerErrors` (`provider`, `errorCode`, `message`) and `fallbackUsed` propagation from `SearchProviderRegistry` through `ResearchReport` to `ChatMessage.researchMeta`, including explicit `auth_failed` (401/403), `rate_limit` (429 with cooldown), `timeout`, and `not_configured` (zero providers available) errors.
+  - `fallbackEnabled` setting enforcement in `searchWithFallback()` and `ResearchAgentService.runResearch()`.
+- **Updated AI Chat & Settings**: Surfacing structured research source/fallback/error metadata in `ChatView.tsx`, browser/research configuration schema validation and migration support, and updated `SettingsView.tsx` controls.
+- **Mocked Local-Model Research Integration Tests (`server/research/local-model-research.test.ts`)**: Added mocked end-to-end tests covering plain-text Ollama orchestration without native tool calling, all 7 provider fallback scenarios, `fallbackEnabled: false`, offline local-only guarantees, and deterministic planner tool requests.
+
+### Fixed
+- Prevented technology news queries (e.g., `"summarize the latest GPU news"`) from misclassifying as local host hardware telemetry in `isHostHardwareTelemetryQuery()`.
+- Improved search freshness inference and ensured verbose prompt instructions are stripped before querying search providers.
+- Prevented silent empty-error responses when zero enabled/configured search providers are available.
+- Eliminated lossy string re-parsing of provider errors in `/api/chat` `researchMeta`.
+- Preserved strict local-only behavior (`allowCloudFallback: false`) so Ollama never silently switches to a cloud AI provider when research fails or Ollama is offline.
+- Avoided marking unprobed key-based paid search providers as `healthy` prior to a real connection test or search.
+
+### Compatibility & Security
+- Fully backward compatible with existing `1.1.0` configuration, SQLite memory database, conversations, and encrypted `SecretStore` keys.
+- Browser page context is never read automatically; explicit user consent is required, and external web/browser text is fenced as untrusted data.
+
 ## [1.1.0] - 2026-12-22
 
 ### Added

@@ -515,7 +515,7 @@ function tryLoadElectronUpdater() {
 class UpdaterService extends EventEmitter {
   constructor(options = {}) {
     super();
-    this.currentVersion = String(options.appVersion || '1.1.0');
+    this.currentVersion = String(options.appVersion || '1.2.0');
     this.currentBuildId =
       typeof options.currentBuildId === 'string' && options.currentBuildId.trim()
         ? options.currentBuildId.trim()
