@@ -411,6 +411,10 @@ function validateAiConfigPatchObject(
     'manualProvider',
     'ollamaKeepAlive',
     'defaultContextWindow',
+    'ollamaThinkMode',
+    'ollamaInitialTimeoutMs',
+    'ollamaStallTimeoutMs',
+    'ollamaDiagnosticsTimeoutMs',
     ...(options.allowFallbackPolicy ? ['fallbackPolicy'] : []),
   ]);
   const err = hasForbiddenKeys(source, allowed);
@@ -512,6 +516,25 @@ function validateAiConfigPatchObject(
       return { ok: false, error: 'defaultContextWindow must be a number between 512 and 131072.' };
     }
     out.defaultContextWindow = Math.trunc(n);
+  }
+  if ('ollamaThinkMode' in source) {
+    if (source.ollamaThinkMode !== 'off' && source.ollamaThinkMode !== 'auto' && source.ollamaThinkMode !== 'on') {
+      return { ok: false, error: 'ollamaThinkMode must be "off", "auto", or "on".' };
+    }
+    out.ollamaThinkMode = source.ollamaThinkMode;
+  }
+  for (const [key, min, max] of [
+    ['ollamaInitialTimeoutMs', 10_000, 600_000],
+    ['ollamaStallTimeoutMs', 5_000, 300_000],
+    ['ollamaDiagnosticsTimeoutMs', 10_000, 600_000],
+  ] as const) {
+    if (key in source) {
+      const n = Number(source[key]);
+      if (!Number.isFinite(n) || n < min || n > max) {
+        return { ok: false, error: `${key} must be a number between ${min} and ${max}.` };
+      }
+      out[key] = Math.trunc(n);
+    }
   }
   if (options.allowFallbackPolicy && 'fallbackPolicy' in source) {
     if (

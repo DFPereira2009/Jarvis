@@ -231,3 +231,93 @@ test('computeOptimizationScore and formatBytes handle healthy and pressured hard
   assert.equal(formatBytes(1536), '1.5 KB');
   assert.equal(formatBytes(5 * 1024 * 1024), '5.0 MB');
 });
+
+test('selectModelRoute allows Qwen4-like ~36 GB local model on 12 GB VRAM / 32 GB RAM in auto and manual modes with honest warnings', () => {
+  const qwen4 = {
+    id: 'qwen4:latest',
+    name: 'Qwen 4 Latest',
+    family: 'Qwen',
+    provider: 'ollama' as const,
+    providerId: 'ollama' as const,
+    sizeGb: 36,
+    vramRequiredGb: 38,
+    ramRequiredGb: 45,
+    contextLength: 32768,
+    strengths: ['reasoning', 'coding', 'vision'],
+    installed: true,
+    loaded: false,
+    quantization: 'Q4_K_M',
+    supportsThinking: true,
+    supportsVision: true,
+    supportsTools: true,
+  };
+  const config = {
+    ...seed.routingConfig,
+    preferLocal: true,
+    hardwareAwareRouting: true,
+    cloudEnabled: false,
+    selectionMode: 'auto' as const,
+    hardwareProfile: {
+      os: 'Windows 11',
+      gpu: 'NVIDIA GeForce RTX 3060',
+      vramGb: 12,
+      ramGb: 32,
+      cpu: 'Intel Core i5-13400F',
+    },
+  };
+
+  // Auto mode must NOT silently block the only installed local model
+  const autoRoute = selectModelRoute('Olá Jarvis, resume este texto.', [qwen4], config);
+  assert.equal(autoRoute.provider, 'ollama');
+  assert.equal(autoRoute.modelId, 'qwen4:latest');
+  assert.equal(autoRoute.executionTier, 'exceeds_ram');
+  assert.ok(autoRoute.warning && autoRoute.warning.length > 0, 'expected memory/offload warning');
+
+  // Manual mode must allow selecting qwen4:latest and surface warning without claiming guaranteed fit
+  const manualRoute = selectModelRoute('Olá Jarvis', [qwen4], {
+    ...config,
+    selectionMode: 'manual' as const,
+    manualModelId: 'qwen4:latest',
+    manualProvider: 'ollama' as const,
+  });
+  assert.equal(manualRoute.provider, 'ollama');
+  assert.equal(manualRoute.modelId, 'qwen4:latest');
+  assert.equal(manualRoute.executionTier, 'exceeds_ram');
+  assert.ok(manualRoute.warning && manualRoute.warning.length > 0);
+});
+
+test('selectModelRoute classifies models requiring VRAM + RAM offloading as offload tier with warnings', () => {
+  const offloadModel = {
+    id: 'qwen2.5:20b',
+    name: 'Qwen 2.5 20B',
+    family: 'Qwen',
+    provider: 'ollama' as const,
+    providerId: 'ollama' as const,
+    sizeGb: 14,
+    vramRequiredGb: 17,
+    ramRequiredGb: 18,
+    contextLength: 16384,
+    strengths: ['general', 'coding'],
+    installed: true,
+    loaded: false,
+    quantization: 'Q4_K_M',
+  };
+  const route = selectModelRoute('Explica async/await em TypeScript', [offloadModel], {
+    ...seed.routingConfig,
+    preferLocal: true,
+    hardwareAwareRouting: true,
+    cloudEnabled: false,
+    selectionMode: 'auto' as const,
+    hardwareProfile: {
+      os: 'Windows 11',
+      gpu: 'NVIDIA GeForce RTX 3060',
+      vramGb: 12,
+      ramGb: 32,
+      cpu: 'Intel Core i5-13400F',
+    },
+  });
+  assert.equal(route.provider, 'ollama');
+  assert.equal(route.modelId, 'qwen2.5:20b');
+  assert.equal(route.executionTier, 'offload');
+  assert.ok(route.warning && /offload/i.test(route.warning));
+});

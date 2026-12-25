@@ -26,6 +26,7 @@ export function useOpenJarvis() {
   const [wsConnected, setWsConnected] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  const [sendStartedAt, setSendStartedAt] = useState<number | null>(null);
   const [lastChatError, setLastChatError] = useState<{
     message: string;
     errorCode?: string;
@@ -387,6 +388,7 @@ export function useOpenJarvis() {
     }
     inFlightSendRef.current = false;
     setSending(false);
+    setSendStartedAt(null);
     setLastChatError({
       message: 'Request cancelled by user.',
       errorCode: 'aborted',
@@ -421,6 +423,7 @@ export function useOpenJarvis() {
       const controller = new AbortController();
       chatAbortRef.current = controller;
       setSending(true);
+      setSendStartedAt(Date.now());
       setError(null);
       setLastChatError(null);
       try {
@@ -466,9 +469,24 @@ export function useOpenJarvis() {
           error?: string;
           errorCode?: string;
           retryable?: boolean;
+          warning?: string;
+          modelErrorCode?: string;
+          modelRetryable?: boolean;
+          fallbackWarning?: {
+            message: string;
+            errorCode?: string;
+            retryable?: boolean;
+          };
           code?: string;
           consentChallenge?: { consentToken: string; expiresAt: string; sensitiveCategories: string[]; reason: string };
-          message?: { text?: string };
+          message?: {
+            text?: string;
+            fallbackWarning?: {
+              message: string;
+              errorCode?: string;
+              retryable?: boolean;
+            };
+          };
         };
         if (data.state) setState(data.state);
         if (requestSeqRef.current === currentSeq) {
@@ -481,8 +499,19 @@ export function useOpenJarvis() {
             });
             lastFailedRef.current = { text, options };
           } else if (resp.ok) {
-            lastFailedRef.current = null;
-            setLastChatError(null);
+            const fbWarn = data.fallbackWarning || data.message?.fallbackWarning;
+            const warningText = fbWarn?.message || data.warning;
+            if (warningText) {
+              setLastChatError({
+                message: warningText,
+                errorCode: fbWarn?.errorCode || data.modelErrorCode,
+                retryable: (fbWarn?.retryable ?? data.modelRetryable) !== false,
+              });
+              lastFailedRef.current = { text, options };
+            } else {
+              lastFailedRef.current = null;
+              setLastChatError(null);
+            }
           }
         }
         return data;
@@ -511,6 +540,7 @@ export function useOpenJarvis() {
         if (requestSeqRef.current === currentSeq) {
           inFlightSendRef.current = false;
           setSending(false);
+          setSendStartedAt(null);
         }
       }
     },
@@ -894,6 +924,7 @@ export function useOpenJarvis() {
     error,
     setError,
     sending,
+    sendStartedAt,
     lastChatError,
     sendCommand,
     cancelCommand,

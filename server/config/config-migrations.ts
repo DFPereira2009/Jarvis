@@ -222,6 +222,18 @@ export function migrateConfig(raw: unknown): ConfigMigrationResult {
       ...(typeof rawAi.defaultContextWindow === 'number' && Number.isFinite(rawAi.defaultContextWindow)
         ? { defaultContextWindow: asNumber(rawAi.defaultContextWindow, 8192, 512, 1_048_576) }
         : {}),
+      ...(rawAi.ollamaThinkMode === 'off' || rawAi.ollamaThinkMode === 'auto' || rawAi.ollamaThinkMode === 'on'
+        ? { ollamaThinkMode: rawAi.ollamaThinkMode }
+        : {}),
+      ...(typeof rawAi.ollamaInitialTimeoutMs === 'number' && Number.isFinite(rawAi.ollamaInitialTimeoutMs)
+        ? { ollamaInitialTimeoutMs: asNumber(rawAi.ollamaInitialTimeoutMs, 180_000, 10_000, 600_000) }
+        : {}),
+      ...(typeof rawAi.ollamaStallTimeoutMs === 'number' && Number.isFinite(rawAi.ollamaStallTimeoutMs)
+        ? { ollamaStallTimeoutMs: asNumber(rawAi.ollamaStallTimeoutMs, 60_000, 5_000, 300_000) }
+        : {}),
+      ...(typeof rawAi.ollamaDiagnosticsTimeoutMs === 'number' && Number.isFinite(rawAi.ollamaDiagnosticsTimeoutMs)
+        ? { ollamaDiagnosticsTimeoutMs: asNumber(rawAi.ollamaDiagnosticsTimeoutMs, 120_000, 10_000, 600_000) }
+        : {}),
       fallbackPolicy,
     },
     voice: {

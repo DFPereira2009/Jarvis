@@ -275,14 +275,16 @@ export class LocalStore {
         for (const dm of software.ollama.models) {
           if (!draft.models.some((m) => m.id === dm.id)) {
             const estVram = dm.sizeGb > 0 ? Number((dm.sizeGb * 1.15).toFixed(1)) : 2.0;
+            const estRam = dm.sizeGb > 0 ? Number((dm.sizeGb * 1.25).toFixed(1)) : 2.0;
             draft.models.unshift({
               id: dm.id,
               name: dm.name,
               provider: 'ollama',
+              providerId: 'ollama',
               family: dm.family || 'Local Ollama',
               sizeGb: dm.sizeGb,
               vramRequiredGb: hardware.gpu.dedicated ? estVram : 0,
-              ramRequiredGb: Math.max(2, Math.ceil(dm.sizeGb * 1.5)),
+              ramRequiredGb: estRam,
               contextLength: 32768,
               strengths: /coder|code/i.test(dm.id)
                 ? ['coding', 'general']

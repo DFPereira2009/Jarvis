@@ -29,6 +29,7 @@ import type {
   JarvisBrowserSearchHistoryEntry,
   JarvisBrowserState,
   JarvisSearchEngine,
+  ModelExecutionTier,
 } from '../shared/types';
 import { apiFetch } from '../utils/apiClient';
 
@@ -46,6 +47,9 @@ export interface ActiveAiContextSummary {
   provider: 'ollama' | 'cloud';
   providerLabel: string;
   modelName: string;
+  executionTier?: ModelExecutionTier;
+  warning?: string;
+  blocked?: boolean;
 }
 
 interface BrowserViewProps {

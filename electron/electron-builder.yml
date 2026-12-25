@@ -15,6 +15,7 @@ files:
   - backend-manager.cjs
   - browser-manager.cjs
   - ipc-handlers.cjs
+  - ollama-runtime.cjs
   - security.cjs
   - updater.cjs
   - window-state.cjs

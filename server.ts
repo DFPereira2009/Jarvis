@@ -486,6 +486,10 @@ function syncStoreWithConfig(cfg: JarvisConfig): void {
     draft.routingConfig.nvidiaBaseUrl = cfg.ai.nvidiaBaseUrl;
     draft.routingConfig.ollamaKeepAlive = cfg.ai.ollamaKeepAlive ?? '5m';
     draft.routingConfig.defaultContextWindow = cfg.ai.defaultContextWindow ?? 8192;
+    draft.routingConfig.ollamaThinkMode = cfg.ai.ollamaThinkMode ?? 'off';
+    draft.routingConfig.ollamaInitialTimeoutMs = cfg.ai.ollamaInitialTimeoutMs;
+    draft.routingConfig.ollamaStallTimeoutMs = cfg.ai.ollamaStallTimeoutMs;
+    draft.routingConfig.ollamaDiagnosticsTimeoutMs = cfg.ai.ollamaDiagnosticsTimeoutMs;
     if (cfg.ai.activeLocalModelId) {
       draft.routingConfig.activeLocalModelId = cfg.ai.activeLocalModelId;
     }
@@ -1833,6 +1837,9 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
     signal: chatAbortController.signal,
     keepAlive: state.routingConfig.ollamaKeepAlive,
     contextWindow: state.routingConfig.defaultContextWindow,
+    thinkMode: state.routingConfig.ollamaThinkMode,
+    initialTimeoutMs: state.routingConfig.ollamaInitialTimeoutMs,
+    stallTimeoutMs: state.routingConfig.ollamaStallTimeoutMs,
   });
 
   const checkedAt = new Date().toISOString();
@@ -1851,9 +1858,17 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
       }
     });
 
-    // If real web research or local hardware probe succeeded, return the honest telemetry/citation report even when no LLM is running
+    // If real web research or local hardware probe succeeded, return the honest telemetry/citation report
+    // while explicitly preserving the underlying model error as fallbackWarning so failures are never hidden.
     const fallbackOfflineText = fallbackHardwareSummary || fallbackResearchSummary;
     if (fallbackOfflineText && aiResult.errorCode !== 'aborted') {
+      const fallbackWarning = {
+        message: aiResult.error,
+        errorCode: aiResult.errorCode,
+        retryable: aiResult.retryable,
+        providerId: aiResult.providerId,
+        modelId: route.modelId,
+      };
       const groundedMsg: ChatMessage = {
         id: `msg-${crypto.randomUUID().slice(0, 8)}`,
         role: 'assistant',
@@ -1864,8 +1879,10 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
         source,
         routing: {
           ...route,
+          errorCode: aiResult.errorCode,
           executedBy: fallbackHardwareSummary ? 'local:hardware_telemetry' : 'local:web_research',
         },
+        fallbackWarning,
         researchMeta,
         toolActions,
       };
@@ -1874,7 +1891,14 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
         draft.jarvisState = 'IDLE';
       });
       syncClients();
-      res.json({ message: groundedMsg, state: enrichStateWithSecurity() });
+      res.json({
+        message: groundedMsg,
+        warning: aiResult.error,
+        modelErrorCode: aiResult.errorCode,
+        modelRetryable: aiResult.retryable,
+        fallbackWarning,
+        state: enrichStateWithSecurity(),
+      });
       return;
     }
 
@@ -2323,10 +2347,16 @@ app.post('/api/models/diagnostics', async (req: AuthenticatedRequest, res) => {
     typeof req.body?.provider === 'string' && req.body.provider.trim()
       ? (req.body.provider.trim() as any)
       : undefined;
+  const rawTimeoutMs = Number(req.body?.timeoutMs);
+  const timeoutMs =
+    Number.isFinite(rawTimeoutMs) && rawTimeoutMs >= 10_000 && rawTimeoutMs <= 600_000
+      ? Math.round(rawTimeoutMs)
+      : undefined;
   const report = await runModelDiagnostics({
     state: store.getState(),
     modelId: modelId || undefined,
     provider,
+    timeoutMs,
   });
   store.update((draft) => {
     const target = draft.models.find((m) => m.id === report.modelId);

@@ -18,6 +18,7 @@ import {
   resolveActiveAgent,
   resolveAgentTheme,
 } from './shared/agentThemes';
+import { selectModelRoute } from './shared/core';
 import {
   persistActiveTab,
   persistSidebarCollapsed,
@@ -68,6 +69,7 @@ export default function App() {
     error,
     setError,
     sending,
+    sendStartedAt,
     lastChatError,
     sendCommand,
     cancelCommand,
@@ -423,25 +425,16 @@ export default function App() {
 
   const activeAiInfo: ActiveAiContextSummary = (() => {
     const rc = state.routingConfig;
-    const isManual = rc.selectionMode === 'manual';
-    const targetModelId = isManual
-      ? rc.manualModelId || rc.activeLocalModelId || rc.activeCloudModelId
-      : rc.preferLocal
-        ? rc.activeLocalModelId || rc.activeCloudModelId
-        : rc.activeCloudModelId || rc.activeLocalModelId;
-    const model = state.models.find((m) => m.id === targetModelId);
-    const provider: 'ollama' | 'cloud' =
-      model?.provider === 'cloud' ||
-      (isManual && rc.manualProvider && rc.manualProvider !== 'ollama')
-        ? 'cloud'
-        : 'ollama';
+    const routed = selectModelRoute('status', state.models, rc, {
+      hasImage: false,
+      consentGranted: rc.cloudEnabled,
+    });
+    const model = state.models.find((m) => m.id === routed.modelId);
+    const provider: 'ollama' | 'cloud' = routed.provider === 'cloud' ? 'cloud' : 'ollama';
     const providerId =
+      routed.providerId ??
       model?.providerId ??
-      (isManual && rc.manualProvider && rc.manualProvider !== 'cloud'
-        ? rc.manualProvider
-        : provider === 'ollama'
-          ? 'ollama'
-          : 'cloud');
+      (provider === 'ollama' ? 'ollama' : 'cloud');
     const providerLabel =
       providerId === 'nvidia'
         ? 'NVIDIA NIM'
@@ -452,10 +445,14 @@ export default function App() {
             : providerId === 'ollama'
               ? 'Ollama (Local)'
               : 'Cloud AI';
+    const isBlocked = routed.provider === 'blocked';
     return {
       provider,
       providerLabel,
-      modelName: model?.name || targetModelId || 'Auto',
+      modelName: routed.modelName || model?.name || routed.modelId || 'Auto',
+      executionTier: routed.executionTier,
+      warning: isBlocked ? routed.reason : routed.warning,
+      blocked: isBlocked,
     };
   })();
 
@@ -723,6 +720,8 @@ export default function App() {
           <ChatView
             state={state}
             sending={sending}
+            sendStartedAt={sendStartedAt}
+            lastChatError={lastChatError}
             activeAgentId={activeAgent.id}
             activeAgentName={activeAgent.name}
             activeAiInfo={activeAiInfo}

@@ -139,6 +139,8 @@ export interface RoutingDecision {
   errorCode?: AiErrorCode;
   fallbackApplied?: boolean;
   compatibility?: ModelCompatibilityStatus;
+  executionTier?: ModelExecutionTier;
+  warning?: string;
   memoryEstimateGb?: number;
 }
 
@@ -173,6 +175,14 @@ export type ModelCompatibilityStatus =
   | 'incompatible'
   | 'unknown';
 
+export type ModelExecutionTier =
+  | 'vram'
+  | 'offload'
+  | 'exceeds_ram'
+  | 'unavailable';
+
+export type OllamaThinkMode = 'off' | 'auto' | 'on';
+
 export interface OllamaRuntimeModel {
   id: string;
   name: string;
@@ -190,6 +200,11 @@ export interface DiscoveredOllamaModel {
   family: string;
   digest?: string;
   modifiedAt?: string;
+  capabilities?: string[];
+  supportsVision?: boolean;
+  supportsTools?: boolean;
+  supportsThinking?: boolean;
+  contextLength?: number;
 }
 
 export interface OllamaProbeResult {
@@ -248,6 +263,8 @@ export interface ModelInfo {
   compatReasons?: string[];
   supportsVision?: boolean;
   supportsTools?: boolean;
+  supportsThinking?: boolean;
+  capabilities?: string[];
   source?: 'discovered' | 'catalog' | 'cloud';
   parameterSize?: string | null;
   estimatedRamGb?: number | null;
@@ -261,6 +278,7 @@ export interface ModelInfo {
   lastError?: string | null;
   availabilityStatus?: ModelAvailabilityStatus;
   compatibility?: ModelCompatibilityStatus;
+  executionTier?: ModelExecutionTier;
   compatibilityReason?: string;
 }
 
@@ -279,6 +297,10 @@ export interface AiRoutingConfig {
   manualProvider?: 'ollama' | 'cloud' | AiProviderId | null;
   ollamaKeepAlive?: string;
   defaultContextWindow?: number;
+  ollamaThinkMode?: OllamaThinkMode;
+  ollamaInitialTimeoutMs?: number;
+  ollamaStallTimeoutMs?: number;
+  ollamaDiagnosticsTimeoutMs?: number;
   lastOllamaStatus?: 'unknown' | 'running' | 'offline' | 'error';
   lastOllamaError?: string | null;
   lastOllamaProbeAt?: string | null;
@@ -350,6 +372,13 @@ export interface ChatMessage {
   attachmentName?: string;
   errorCode?: AiErrorCode;
   retryable?: boolean;
+  fallbackWarning?: {
+    message: string;
+    errorCode?: AiErrorCode;
+    retryable?: boolean;
+    providerId?: AiProviderId;
+    modelId?: string;
+  };
   researchMeta?: ChatResearchMeta;
   browserContext?: ChatBrowserContext;
   toolActions?: Array<{

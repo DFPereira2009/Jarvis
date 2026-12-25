@@ -20,9 +20,17 @@ export interface PendingBrowserPageContext {
   truncated: boolean;
 }
 
+export interface ChatErrorBanner {
+  message: string;
+  errorCode?: string;
+  retryable: boolean;
+}
+
 interface ChatViewProps {
   state: OpenJarvisState;
   sending: boolean;
+  sendStartedAt?: number | null;
+  lastChatError?: ChatErrorBanner | null;
   activeAgentId: string;
   activeAgentName: string;
   activeAiInfo: ActiveAiContextSummary;
@@ -37,9 +45,19 @@ interface ChatViewProps {
   onOpenInBrowser: (url: string) => void;
 }
 
+export function formatElapsedSeconds(elapsedMs: number): string {
+  const safeSeconds = Math.max(0, Math.floor(elapsedMs / 1000));
+  if (safeSeconds < 60) return `${safeSeconds}s`;
+  const mins = Math.floor(safeSeconds / 60);
+  const secs = safeSeconds % 60;
+  return `${mins}m ${String(secs).padStart(2, '0')}s`;
+}
+
 export function ChatView({
   state,
   sending,
+  sendStartedAt = null,
+  lastChatError = null,
   activeAgentName,
   activeAiInfo,
   browserContext,
@@ -50,11 +68,23 @@ export function ChatView({
   onOpenInBrowser,
 }: ChatViewProps) {
   const [draft, setDraft] = useState('');
+  const [elapsedMs, setElapsedMs] = useState(0);
   const endRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [state.messages.length, sending]);
+
+  useEffect(() => {
+    if (!sending || !sendStartedAt) {
+      setElapsedMs(0);
+      return;
+    }
+    const update = () => setElapsedMs(Math.max(0, Date.now() - sendStartedAt));
+    update();
+    const timer = window.setInterval(update, 500);
+    return () => window.clearInterval(timer);
+  }, [sending, sendStartedAt]);
 
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -142,21 +172,61 @@ export function ChatView({
     );
   };
 
+  const executionTierLabel =
+    activeAiInfo.executionTier === 'vram'
+      ? 'Fits in VRAM'
+      : activeAiInfo.executionTier === 'offload'
+        ? 'VRAM + RAM offload'
+        : activeAiInfo.executionTier === 'exceeds_ram'
+          ? 'Exceeds est. RAM'
+          : activeAiInfo.executionTier === 'unavailable'
+            ? 'Unavailable'
+            : null;
+
+  const isColdLoadWait = sending && activeAiInfo.provider === 'ollama' && elapsedMs >= 10_000;
+
   return (
     <div className="flex h-[calc(100vh-5.5rem)] min-h-[520px] flex-col rounded-xl border border-slate-300/60 bg-white/70 overflow-hidden dark:border-sky-200/12 dark:bg-slate-950/75">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-300/60 px-5 py-3 dark:border-sky-200/10">
-        <div>
+        <div className="min-w-0">
           <h1 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
             AI Chat · {activeAgentName}
           </h1>
-          <div className="mt-0.5 flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-            <ShieldCheck className="h-3.5 w-3.5" />
+          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
+            <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
             <span>
               {activeAiInfo.provider === 'ollama' ? 'Local processing' : 'Cloud processing'} ·{' '}
               {activeAiInfo.providerLabel} ({activeAiInfo.modelName})
             </span>
+            {executionTierLabel && (
+              <span
+                className={`font-medium ${
+                  activeAiInfo.executionTier === 'unavailable'
+                    ? 'text-rose-600 dark:text-rose-300'
+                    : activeAiInfo.executionTier === 'exceeds_ram'
+                      ? 'text-amber-600 dark:text-amber-300'
+                      : activeAiInfo.executionTier === 'offload'
+                        ? 'text-amber-700 dark:text-amber-200'
+                        : 'text-emerald-700 dark:text-emerald-300'
+                }`}
+              >
+                · {executionTierLabel}
+              </span>
+            )}
           </div>
+          {activeAiInfo.warning && (
+            <div
+              className={`mt-1 flex items-center gap-1.5 text-[11px] ${
+                activeAiInfo.blocked
+                  ? 'text-rose-600 dark:text-rose-300'
+                  : 'text-amber-700 dark:text-amber-300'
+              }`}
+            >
+              <AlertTriangle className="h-3 w-3 shrink-0" />
+              <span className="truncate">{activeAiInfo.warning}</span>
+            </div>
+          )}
         </div>
         <button
           type="button"
@@ -210,6 +280,32 @@ export function ChatView({
                   </span>
                 </div>
 
+                {msg.fallbackWarning && (
+                  <div
+                    role="alert"
+                    className="mb-2 flex flex-wrap items-start justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/12 px-3 py-2 text-[11px] text-amber-900 dark:text-amber-200"
+                  >
+                    <div className="flex min-w-0 items-start gap-1.5">
+                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        <strong>Model response unavailable (fallback shown):</strong>{' '}
+                        {msg.fallbackWarning.message}
+                        {msg.fallbackWarning.errorCode ? ` [${msg.fallbackWarning.errorCode}]` : ''}
+                      </span>
+                    </div>
+                    {msg.fallbackWarning.retryable !== false && (
+                      <button
+                        type="button"
+                        onClick={() => void onRetryLast()}
+                        className="inline-flex shrink-0 items-center gap-1 font-medium underline"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        Retry
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 {msg.browserContext && (
                   <div className="mb-2 flex items-center gap-1.5 rounded-lg border border-slate-300/60 bg-slate-100/70 px-2.5 py-1.5 text-[11px] text-slate-600 dark:border-sky-200/10 dark:bg-slate-950/60 dark:text-slate-400">
                     <Globe className="h-3 w-3 shrink-0" />
@@ -244,17 +340,51 @@ export function ChatView({
 
         {sending && (
           <div className="flex justify-start">
-            <div className="inline-flex items-center gap-2 rounded-2xl border border-slate-300/60 bg-white/80 px-4 py-2.5 text-xs text-slate-600 dark:border-sky-200/10 dark:bg-slate-900/60 dark:text-slate-300">
+            <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-slate-300/60 bg-white/80 px-4 py-2.5 text-xs text-slate-600 dark:border-sky-200/10 dark:bg-slate-900/60 dark:text-slate-300">
               <RefreshCw className="h-3.5 w-3.5 animate-spin text-sky-500" />
-              <span>Thinking &amp; verifying sources...</span>
+              <span>
+                {isColdLoadWait
+                  ? 'Loading large local model into memory & generating...'
+                  : 'Thinking & verifying sources...'}
+              </span>
+              {sendStartedAt && (
+                <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                  {formatElapsedSeconds(elapsedMs)}
+                </span>
+              )}
             </div>
           </div>
         )}
         <div ref={endRef} />
       </div>
 
-      {/* Browser context chip + composer */}
+      {/* Browser context chip + error banner + composer */}
       <div className="border-t border-slate-300/60 bg-white/85 px-4 py-3 dark:border-sky-200/10 dark:bg-slate-950/85">
+        {lastChatError && !sending && (
+          <div
+            role="alert"
+            className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-900 dark:text-rose-200"
+          >
+            <div className="flex min-w-0 items-start gap-2">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span className="break-words">
+                {lastChatError.message}
+                {lastChatError.errorCode ? ` [${lastChatError.errorCode}]` : ''}
+              </span>
+            </div>
+            {lastChatError.retryable && (
+              <button
+                type="button"
+                onClick={() => void onRetryLast()}
+                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-rose-500/35 px-2 py-1 text-[11px] font-medium hover:bg-rose-500/15"
+              >
+                <RefreshCw className="h-3 w-3" />
+                Retry
+              </button>
+            )}
+          </div>
+        )}
+
         {browserContext && (
           <div className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-sky-400/40 bg-sky-500/10 px-3 py-1.5 text-xs text-sky-900 dark:text-sky-200">
             <div className="flex min-w-0 items-center gap-2">

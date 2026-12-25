@@ -401,7 +401,11 @@ async function bootBackend() {
           .ensureRunning()
           .then((res) => {
             if (res && res.ok && backendManager?.activeUrl) {
-              return syncOllamaModelsWithBackend(backendManager.activeUrl, configuredEndpoint || ollamaRuntime.endpoint);
+              return syncOllamaModelsWithBackend(
+                backendManager.activeUrl,
+                configuredEndpoint || ollamaRuntime.endpoint,
+                manager.desktopAuthToken
+              );
             }
             return null;
           })
@@ -449,35 +453,53 @@ function readConfiguredOllamaUrl(dataDir) {
   return DEFAULT_OLLAMA_ENDPOINT;
 }
 
-function syncOllamaModelsWithBackend(backendUrl, ollamaEndpoint) {
+function syncOllamaModelsWithBackend(backendUrl, ollamaEndpoint, desktopAuthToken) {
   return new Promise((resolve) => {
     try {
       const target = new URL('/api/models/ollama/probe', backendUrl);
       const httpMod = target.protocol === 'https:' ? require('node:https') : require('node:http');
       const payload = JSON.stringify({ url: ollamaEndpoint });
+      const headers = {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(payload),
+        'X-Requested-With': 'JarvisClient',
+      };
+      if (typeof desktopAuthToken === 'string' && desktopAuthToken.trim()) {
+        headers.Authorization = `Bearer ${desktopAuthToken.trim()}`;
+      }
       const req = httpMod.request(
         target,
         {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Content-Length': Buffer.byteLength(payload),
-          },
-          timeout: 5000,
+          headers,
+          timeout: 8000,
         },
         (res) => {
+          const status = res.statusCode || 0;
           res.resume();
-          res.on('end', () => resolve(res.statusCode >= 200 && res.statusCode < 300));
+          res.on('end', () => {
+            if (status < 200 || status >= 300) {
+              console.warn(`[Ollama] Background model sync returned HTTP ${status}.`);
+              resolve(false);
+              return;
+            }
+            resolve(true);
+          });
         }
       );
-      req.on('error', () => resolve(false));
+      req.on('error', (err) => {
+        console.warn(`[Ollama] Background model sync failed: ${err && err.code ? err.code : 'network_error'}`);
+        resolve(false);
+      });
       req.on('timeout', () => {
         req.destroy();
+        console.warn('[Ollama] Background model sync timed out.');
         resolve(false);
       });
       req.write(payload);
       req.end();
     } catch {
+      console.warn('[Ollama] Background model sync failed: invalid_request');
       resolve(false);
     }
   });

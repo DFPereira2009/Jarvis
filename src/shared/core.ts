@@ -2,6 +2,7 @@ import type {
   AiProviderId,
   AiRoutingConfig,
   MemoryItem,
+  ModelExecutionTier,
   ModelInfo,
   PermissionLevel,
   PermissionRule,
@@ -88,6 +89,8 @@ export interface ModelMemoryEstimate {
   kvCacheGb: number;
   vramVerified: boolean;
   compatibility: 'recommended' | 'compatible' | 'tight' | 'incompatible' | 'unknown';
+  executionTier?: ModelExecutionTier;
+  warning?: string;
   reason: string;
 }
 
@@ -132,6 +135,8 @@ export function estimateModelMemoryRequirement(
       kvCacheGb: 0,
       vramVerified: false,
       compatibility: 'unknown',
+      executionTier: 'offload',
+      warning: 'Model size metadata is unavailable; performance and memory fit cannot be confirmed.',
       reason: 'Model size metadata is unavailable; refresh Ollama to inspect real memory requirements.',
     };
   }
@@ -162,7 +167,8 @@ export function estimateModelMemoryRequirement(
       kvCacheGb,
       vramVerified: true,
       compatibility: 'recommended',
-      reason: `Fits measured VRAM (~${estimatedVramGb} GB est. incl. ${effectiveCtx} ctx vs ${effectiveVramBudget.toFixed(1)} GB VRAM).`,
+      executionTier: 'vram',
+      reason: `Fits in VRAM (~${estimatedVramGb} GB est. incl. ${effectiveCtx} ctx vs ${effectiveVramBudget.toFixed(1)} GB VRAM).`,
     };
   }
 
@@ -173,54 +179,76 @@ export function estimateModelMemoryRequirement(
       kvCacheGb,
       vramVerified: true,
       compatibility: 'tight',
+      executionTier: 'vram',
+      warning: `Tight VRAM fit (~${estimatedVramGb} GB est. vs ${effectiveVramBudget.toFixed(1)} GB free VRAM).`,
       reason: `Tight VRAM fit (~${estimatedVramGb} GB est. vs ${effectiveVramBudget.toFixed(1)} GB measured VRAM); consider lower context or closing GPU apps.`,
     };
   }
 
   if (hardware.ramGb > 0 && estimatedRamGb > hardware.ramGb * 0.92) {
+    const warning = `Likely exceeds available system memory (~${estimatedRamGb} GB est. vs ${hardware.ramGb.toFixed(1)} GB RAM). Loading may be slow, swap heavily, or fail — execution is not guaranteed.`;
     return {
       estimatedRamGb,
       estimatedVramGb,
       kvCacheGb,
       vramVerified: vramMeasured,
       compatibility: 'incompatible',
-      reason: `Requires ~${estimatedRamGb} GB est. RAM (weights ${weightGb.toFixed(1)} GB + KV ${kvCacheGb} GB), exceeding ${hardware.ramGb.toFixed(1)} GB system RAM.`,
+      executionTier: 'exceeds_ram',
+      warning,
+      reason: `Likely exceeds system RAM (~${estimatedRamGb} GB est. — weights ${weightGb.toFixed(1)} GB + KV ${kvCacheGb} GB vs ${hardware.ramGb.toFixed(1)} GB RAM). VRAM + RAM offload or heavy swapping expected; execution is not guaranteed.`,
     };
   }
 
   if (hardware.vramGb > 0 && !vramMeasured) {
     const fitsRam = effectiveRamBudget >= estimatedRamGb;
+    const needsOffload = estimatedVramGb > hardware.vramGb;
+    const warning = needsOffload
+      ? `Requires VRAM + RAM offloading (~${estimatedVramGb} GB est. vs ${hardware.vramGb.toFixed(1)} GB VRAM); responses and cold loading may be slower.`
+      : undefined;
     return {
       estimatedRamGb,
       estimatedVramGb,
       kvCacheGb,
       vramVerified: false,
       compatibility: fitsRam ? 'compatible' : 'tight',
-      reason: `VRAM availability is unverified; estimated ~${estimatedVramGb} GB VRAM or ~${estimatedRamGb} GB system RAM (incl. ${effectiveCtx} ctx).`,
+      executionTier: needsOffload ? 'offload' : 'vram',
+      ...(warning ? { warning } : {}),
+      reason: needsOffload
+        ? `Requires VRAM + RAM offloading (~${estimatedVramGb} GB est. vs ${hardware.vramGb.toFixed(1)} GB VRAM, ~${estimatedRamGb} GB system RAM incl. ${effectiveCtx} ctx).`
+        : `VRAM availability is unverified; estimated ~${estimatedVramGb} GB VRAM or ~${estimatedRamGb} GB system RAM (incl. ${effectiveCtx} ctx).`,
     };
   }
 
   if (effectiveRamBudget >= estimatedRamGb + 2) {
+    const warning =
+      hardware.vramGb > 0
+        ? `Requires VRAM + RAM offloading (~${estimatedRamGb} GB est. vs ${hardware.vramGb.toFixed(1)} GB VRAM); cold loading and generation may be slower.`
+        : undefined;
     return {
       estimatedRamGb,
-      estimatedVramGb: 0,
+      estimatedVramGb: hardware.vramGb > 0 ? estimatedVramGb : 0,
       kvCacheGb,
-      vramVerified: false,
+      vramVerified: vramMeasured,
       compatibility: hardware.vramGb > 0 ? 'compatible' : 'recommended',
+      executionTier: hardware.vramGb > 0 ? 'offload' : 'vram',
+      ...(warning ? { warning } : {}),
       reason:
         hardware.vramGb > 0
-          ? `Exceeds measured VRAM; CPU/RAM offload viable (~${estimatedRamGb} GB est. vs ${hardware.ramGb.toFixed(1)} GB RAM).`
+          ? `Requires VRAM + RAM offloading (~${estimatedRamGb} GB est. vs ${hardware.vramGb.toFixed(1)} GB VRAM and ${hardware.ramGb.toFixed(1)} GB RAM).`
           : `Fits system RAM for CPU inference (~${estimatedRamGb} GB est. vs ${hardware.ramGb.toFixed(1)} GB RAM).`,
     };
   }
 
+  const warning = `Requires VRAM + RAM offloading with tight memory headroom (~${estimatedRamGb} GB est. vs ${effectiveRamBudget.toFixed(1)} GB available RAM).`;
   return {
     estimatedRamGb,
     estimatedVramGb,
     kvCacheGb,
     vramVerified: vramMeasured,
     compatibility: 'tight',
-    reason: `Memory headroom is tight (~${estimatedRamGb} GB est. vs ${effectiveRamBudget.toFixed(1)} GB available RAM).`,
+    executionTier: 'offload',
+    warning,
+    reason: `Memory headroom is tight (~${estimatedRamGb} GB est. vs ${effectiveRamBudget.toFixed(1)} GB available RAM); offloading may slow responses.`,
   };
 }
 
@@ -333,6 +361,7 @@ export function selectModelRoute(
           complexity,
           selectionMode: 'manual',
           errorCode: 'connection_failed',
+          executionTier: 'unavailable',
           fallbackApplied: false,
           reason: `Manually selected local model "${manualModel.name}" cannot run because Ollama is offline at ${config.ollamaUrl}.`,
           requiresConsent: false,
@@ -349,6 +378,7 @@ export function selectModelRoute(
           complexity,
           selectionMode: 'manual',
           errorCode: 'not_installed',
+          executionTier: 'unavailable',
           fallbackApplied: false,
           reason: `Manually selected model "${manualModel.id}" is not installed in Ollama. Run \`ollama pull ${manualModel.id}\` and refresh.`,
           requiresConsent: false,
@@ -370,6 +400,8 @@ export function selectModelRoute(
         selectionMode: 'manual',
         fallbackApplied: false,
         compatibility: estimate.compatibility,
+        executionTier: estimate.executionTier,
+        ...(estimate.warning ? { warning: estimate.warning } : {}),
         memoryEstimateGb: estimate.estimatedRamGb,
         reason: `Manual selection: using ${manualModel.name} (${estimate.reason})`,
         requiresConsent: false,
@@ -430,14 +462,15 @@ export function selectModelRoute(
     };
   }
 
-  const localCandidates = models
+  const installedLocal = models
     .filter((m) => m.provider === 'ollama' && m.installed)
-    .filter((m) =>
-      config.hardwareAwareRouting
-        ? m.vramRequiredGb <= vramBudget && m.ramRequiredGb <= ramBudget
-        : true
-    )
     .filter((m) => (options.hasImage ? Boolean(m.supportsVision) : true));
+
+  const localCandidates = installedLocal.filter((m) =>
+    config.hardwareAwareRouting
+      ? m.vramRequiredGb <= vramBudget && m.ramRequiredGb <= ramBudget
+      : true
+  );
 
   const preferred = options.preferredModelId
     ? models.find((m) => m.id === options.preferredModelId)
@@ -445,6 +478,11 @@ export function selectModelRoute(
 
   if (preferred) {
     if (preferred.provider === 'ollama' && preferred.installed) {
+      const estimate = estimateModelMemoryRequirement(
+        preferred,
+        { vramGb: vramBudget, ramGb: ramBudget, vramMeasured: preferred.vramVerified },
+        config.defaultContextWindow
+      );
       return {
         provider: 'ollama',
         providerId: 'ollama',
@@ -453,10 +491,14 @@ export function selectModelRoute(
         complexity,
         selectionMode: 'auto',
         fallbackApplied: false,
-        reason: `Explicitly assigned local model (${preferred.vramRequiredGb} GB VRAM within ${vramBudget > 0 ? `${vramBudget} GB VRAM` : `${ramBudget} GB system RAM`} budget).`,
+        compatibility: estimate.compatibility,
+        executionTier: estimate.executionTier,
+        ...(estimate.warning ? { warning: estimate.warning } : {}),
+        memoryEstimateGb: estimate.estimatedRamGb,
+        reason: `Explicitly assigned local model (${estimate.reason})`,
         requiresConsent: false,
         sensitiveDetected,
-        estimatedVramGb: preferred.vramRequiredGb,
+        estimatedVramGb: estimate.estimatedVramGb,
       };
     }
     if (preferred.provider === 'cloud' && !config.cloudEnabled) {
@@ -468,6 +510,7 @@ export function selectModelRoute(
         complexity,
         selectionMode: 'auto',
         errorCode: 'policy_blocked',
+        executionTier: 'unavailable',
         fallbackApplied: false,
         reason: 'Cloud provider is disabled by local-first policy. Enable cloud fallback in AI Control Center.',
         requiresConsent: false,
@@ -479,6 +522,7 @@ export function selectModelRoute(
 
   // Pick best local model based on task complexity
   let chosenLocal: ModelInfo | undefined;
+  let usedOffloadFallback = false;
   if (config.preferLocal && localCandidates.length > 0) {
     if (complexity === 'vision') {
       chosenLocal = localCandidates.find((m) => m.supportsVision);
@@ -496,6 +540,42 @@ export function selectModelRoute(
         localCandidates.find((m) => m.id === config.activeLocalModelId) ??
         [...localCandidates].sort((a, b) => a.vramRequiredGb - b.vramRequiredGb)[0];
     }
+  } else if (
+    config.preferLocal &&
+    installedLocal.length > 0 &&
+    complexity !== 'vision' &&
+    !options.hasImage
+  ) {
+    // Hardware-aware routing should not silently exclude installed local models that can offload to RAM
+    // or are the only installed local option; prefer offload-viable models over exceeds_ram, then smallest RAM footprint.
+    const tierRank: Record<ModelExecutionTier, number> = {
+      vram: 0,
+      offload: 1,
+      exceeds_ram: 2,
+      unavailable: 3,
+    };
+    const ranked = installedLocal
+      .map((model) => ({
+        model,
+        estimate: estimateModelMemoryRequirement(
+          model,
+          { vramGb: vramBudget, ramGb: ramBudget, vramMeasured: model.vramVerified },
+          config.defaultContextWindow
+        ),
+      }))
+      .sort((a, b) => {
+        const rankDiff =
+          tierRank[a.estimate.executionTier ?? 'offload'] -
+          tierRank[b.estimate.executionTier ?? 'offload'];
+        if (rankDiff !== 0) return rankDiff;
+        if (a.model.id === config.activeLocalModelId) return -1;
+        if (b.model.id === config.activeLocalModelId) return 1;
+        return a.estimate.estimatedRamGb - b.estimate.estimatedRamGb;
+      });
+    if (ranked[0]) {
+      chosenLocal = ranked[0].model;
+      usedOffloadFallback = true;
+    }
   }
 
   if (chosenLocal) {
@@ -504,6 +584,13 @@ export function selectModelRoute(
       { vramGb: vramBudget, ramGb: ramBudget, vramMeasured: chosenLocal.vramVerified },
       config.defaultContextWindow
     );
+    const reasonPrefix = usedOffloadFallback
+      ? `Local-first route (${estimate.executionTier === 'exceeds_ram' ? 'exceeds estimated RAM' : 'VRAM + RAM offload'}): `
+      : 'Local-first route: ';
+    const defaultWarning = usedOffloadFallback
+      ? estimate.warning ??
+        `Model "${chosenLocal.name}" exceeds the ${vramBudget} GB VRAM budget; offloading to RAM may be slow and is not guaranteed.`
+      : estimate.warning;
     return {
       provider: 'ollama',
       providerId: 'ollama',
@@ -513,11 +600,13 @@ export function selectModelRoute(
       selectionMode: 'auto',
       fallbackApplied: false,
       compatibility: estimate.compatibility,
+      executionTier: estimate.executionTier,
+      ...(defaultWarning ? { warning: defaultWarning } : {}),
       memoryEstimateGb: estimate.estimatedRamGb,
-      reason: `Local-first route: ${chosenLocal.name} handles ${complexity} tasks locally using ~${chosenLocal.vramRequiredGb} GB / ${vramBudget} GB VRAM.`,
+      reason: `${reasonPrefix}${chosenLocal.name} (${estimate.reason})`,
       requiresConsent: false,
       sensitiveDetected,
-      estimatedVramGb: chosenLocal.vramRequiredGb,
+      estimatedVramGb: estimate.estimatedVramGb,
     };
   }
 

@@ -10,6 +10,7 @@ import type {
   ModelDiagnosticsStep,
   ModelInfo,
   OllamaProbeResult,
+  OllamaThinkMode,
   OpenJarvisState,
   WorkflowNode,
 } from '../src/shared/types';
@@ -17,6 +18,70 @@ import { GoogleGenAI } from '@google/genai';
 import { estimateModelMemoryRequirement, resolveModelProviderId, selectModelRoute } from '../src/shared/core';
 import { getCloudProviderAdapter } from './ai-providers/registry';
 import { createStructuredError } from './ai-providers/types';
+
+export const DEFAULT_OLLAMA_INITIAL_TIMEOUT_MS = 180_000;
+export const DEFAULT_OLLAMA_STALL_TIMEOUT_MS = 60_000;
+export const DEFAULT_OLLAMA_DIAGNOSTICS_TIMEOUT_MS = 120_000;
+export const DEFAULT_OLLAMA_THINK_MODE: OllamaThinkMode = 'off';
+
+export interface OllamaLogEntry {
+  event:
+    | 'request_start'
+    | 'first_chunk'
+    | 'stream_progress'
+    | 'thinking_retry'
+    | 'think_param_unsupported'
+    | 'timeout'
+    | 'aborted'
+    | 'completed'
+    | 'failed';
+  requestId: string;
+  model: string;
+  endpointOrigin?: string;
+  stream?: boolean;
+  think?: boolean | 'auto';
+  numCtx?: number;
+  firstChunkMs?: number;
+  elapsedMs?: number;
+  chunks?: number;
+  contentChars?: number;
+  thinkingChars?: number;
+  doneReason?: string;
+  evalCount?: number;
+  errorCode?: AiErrorCode;
+  reason?: string;
+  retry?: number;
+}
+
+function logOllamaEvent(entry: OllamaLogEntry, customLogger?: (entry: OllamaLogEntry) => void): void {
+  if (customLogger) {
+    try {
+      customLogger(entry);
+    } catch {
+      // Never let a logger failure break inference
+    }
+    return;
+  }
+  const line = `[Ollama] ${JSON.stringify(entry)}`;
+  if (entry.event === 'failed' || entry.event === 'timeout') {
+    console.warn(line);
+  } else {
+    console.info(line);
+  }
+}
+
+function likelyThinkingModel(modelId: string, supportsThinking?: boolean): boolean {
+  if (typeof supportsThinking === 'boolean') return supportsThinking;
+  return /^(qwen3|qwen4|deepseek-r1|qwq|magistral|gpt-oss)/i.test(modelId.trim());
+}
+
+function formatMsShort(ms: number): string {
+  if (ms >= 1000) {
+    const secs = ms / 1000;
+    return Number.isInteger(secs) ? `${secs}s` : `${secs.toFixed(1)}s`;
+  }
+  return `${Math.round(ms)}ms`;
+}
 
 let cachedClient: { key: string; client: GoogleGenAI } | null = null;
 let runtimeApiKeyResolver: (() => string | null) | null = null;
@@ -113,7 +178,7 @@ function classifyFetchError(
         retryable: true,
       };
     }
-    if (/ ECONNREFUSED | ENOTFOUND | EHOSTUNREACH |fetch failed/i.test(err.message)) {
+    if (/\b(ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ECONNRESET|ETIMEDOUT)\b|fetch failed/i.test(err.message)) {
       return {
         error: 'Ollama daemon is unreachable. Start Ollama (`ollama serve`) and click Refresh Ollama.',
         errorCode: 'connection_failed',
@@ -235,6 +300,47 @@ export async function probeOllamaServer(
     let psAvailable = false;
 
     if (options.includeRunning !== false) {
+      // Optional best-effort /api/show enrichment for model capabilities and context length (bounded)
+      await Promise.all(
+        detailedModels.slice(0, 6).map(async (dm) => {
+          try {
+            const showController = new AbortController();
+            const showTimer = setTimeout(() => showController.abort(), Math.min(2000, timeoutMs));
+            const showResp = await fetch(`${endpoint}/api/show`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ model: dm.id }),
+              signal: showController.signal,
+            });
+            clearTimeout(showTimer);
+            if (!showResp.ok) return;
+            const showData = (await showResp.json()) as {
+              capabilities?: unknown;
+              model_info?: Record<string, unknown>;
+            };
+            if (Array.isArray(showData.capabilities)) {
+              const caps = showData.capabilities
+                .filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+                .map((c) => c.trim().toLowerCase());
+              dm.capabilities = caps;
+              dm.supportsVision = caps.includes('vision');
+              dm.supportsTools = caps.includes('tools');
+              dm.supportsThinking = caps.includes('thinking');
+            }
+            if (showData.model_info && typeof showData.model_info === 'object') {
+              for (const [k, v] of Object.entries(showData.model_info)) {
+                if (k.endsWith('.context_length') && typeof v === 'number' && Number.isFinite(v) && v >= 512) {
+                  dm.contextLength = Math.trunc(v);
+                  break;
+                }
+              }
+            }
+          } catch {
+            // Older Ollama versions or mock servers may not implement /api/show
+          }
+        })
+      );
+
       try {
         const psController = new AbortController();
         const psTimer = setTimeout(() => psController.abort(), Math.min(2500, timeoutMs));
@@ -365,6 +471,14 @@ export function syncOllamaModelsIntoState(
       if (details?.family && details.family !== 'unknown') {
         existing.family = details.family;
       }
+      if (details?.capabilities) existing.capabilities = details.capabilities;
+      if (typeof details?.supportsVision === 'boolean') existing.supportsVision = details.supportsVision;
+      if (typeof details?.supportsTools === 'boolean') existing.supportsTools = details.supportsTools;
+      if (typeof details?.supportsThinking === 'boolean') existing.supportsThinking = details.supportsThinking;
+      if (typeof details?.contextLength === 'number' && details.contextLength >= 512) {
+        existing.contextLength = details.contextLength;
+      }
+      existing.providerId = 'ollama';
       const est = estimateModelMemoryRequirement(
         existing,
         effectiveHardware,
@@ -373,6 +487,7 @@ export function syncOllamaModelsIntoState(
       existing.estimatedRamGb = est.estimatedRamGb;
       existing.vramVerified = est.vramVerified;
       existing.compatibility = est.compatibility;
+      existing.executionTier = est.executionTier;
       existing.compatibilityReason = est.reason;
     } else {
       const family = details?.family && details.family !== 'unknown' ? details.family : 'ollama';
@@ -390,7 +505,7 @@ export function syncOllamaModelsIntoState(
         sizeGb,
         vramRequiredGb: sizeGb > 0 ? Number((sizeGb * 1.15).toFixed(1)) : 0,
         ramRequiredGb: sizeGb > 0 ? Number((sizeGb * 1.25).toFixed(1)) : 0,
-        contextLength: 8192,
+        contextLength: details?.contextLength && details.contextLength >= 512 ? details.contextLength : 8192,
         strengths: ['general', 'chat', 'code'],
         installed: true,
         loaded: isRuntimeLoaded,
@@ -404,6 +519,10 @@ export function syncOllamaModelsIntoState(
         provider: 'ollama',
         providerId: 'ollama',
         lastCheckedAt: checkedAt,
+        ...(details?.capabilities ? { capabilities: details.capabilities } : {}),
+        ...(typeof details?.supportsVision === 'boolean' ? { supportsVision: details.supportsVision } : {}),
+        ...(typeof details?.supportsTools === 'boolean' ? { supportsTools: details.supportsTools } : {}),
+        ...(typeof details?.supportsThinking === 'boolean' ? { supportsThinking: details.supportsThinking } : {}),
       };
       const est = estimateModelMemoryRequirement(
         newModel,
@@ -413,6 +532,7 @@ export function syncOllamaModelsIntoState(
       newModel.estimatedRamGb = est.estimatedRamGb;
       newModel.vramVerified = est.vramVerified;
       newModel.compatibility = est.compatibility;
+      newModel.executionTier = est.executionTier;
       newModel.compatibilityReason = est.reason;
       newModel.compatReasons = [est.reason];
       draft.models.push(newModel);
@@ -468,17 +588,59 @@ export async function unloadOllamaModel(
   }
 }
 
+export interface ReadOllamaStreamOptions {
+  initialTimeoutMs?: number;
+  stallTimeoutMs?: number;
+  onToken?: (token: string) => void;
+  onFirstChunk?: (latencyMs: number) => void;
+  onProgress?: (stats: { chunks: number; contentChars: number; thinkingChars: number; elapsedMs: number }) => void;
+  externalSignal?: AbortSignal;
+  userSignal?: AbortSignal;
+}
+
 export async function readOllamaChatResponse(
   body: ReadableStream<Uint8Array> | null,
-  onToken?: (token: string) => void,
-  externalSignal?: AbortSignal
+  onTokenOrOptions?: ((token: string) => void) | ReadOllamaStreamOptions,
+  externalSignalArg?: AbortSignal
 ): Promise<
-  | { ok: true; content: string; thinking?: string; actualModelId?: string; doneReason?: string; evalCount?: number }
-  | { ok: false; error: string; errorCode: AiErrorCode; retryable: boolean }
+  | {
+      ok: true;
+      content: string;
+      thinking?: string;
+      actualModelId?: string;
+      doneReason?: string;
+      evalCount?: number;
+      firstChunkMs?: number;
+      chunks: number;
+    }
+  | {
+      ok: false;
+      error: string;
+      errorCode: AiErrorCode;
+      retryable: boolean;
+      timeoutKind?: 'initial' | 'stall' | 'overall';
+      firstChunkMs?: number;
+      chunks: number;
+    }
 > {
+  const opts: ReadOllamaStreamOptions =
+    typeof onTokenOrOptions === 'function'
+      ? { onToken: onTokenOrOptions, externalSignal: externalSignalArg }
+      : { ...(onTokenOrOptions ?? {}), externalSignal: onTokenOrOptions?.externalSignal ?? externalSignalArg };
+
   if (!body) {
-    return { ok: false, error: 'Empty Ollama response stream.', errorCode: 'provider_error', retryable: true };
+    return {
+      ok: false,
+      error: 'Empty Ollama response stream.',
+      errorCode: 'provider_error',
+      retryable: true,
+      chunks: 0,
+    };
   }
+
+  const initialTimeoutMs = Math.max(50, opts.initialTimeoutMs ?? DEFAULT_OLLAMA_INITIAL_TIMEOUT_MS);
+  const stallTimeoutMs = Math.max(50, opts.stallTimeoutMs ?? DEFAULT_OLLAMA_STALL_TIMEOUT_MS);
+  const startedAt = Date.now();
 
   const reader = body.getReader();
   const decoder = new TextDecoder('utf-8');
@@ -488,17 +650,86 @@ export async function readOllamaChatResponse(
   let detectedModelId: string | undefined;
   let doneReason: string | undefined;
   let evalCount: number | undefined;
+  let chunkCount = 0;
+  let firstChunkMs: number | undefined;
+  let receivedAnyData = false;
+  let cancelReason: 'initial_timeout' | 'stall_timeout' | 'overall_timeout' | 'aborted' | null = null;
+  let abortReasonText = 'Request cancelled by user.';
 
-  const stallTimeoutMs = 35000;
-  let lastActivityTime = Date.now();
+  let initialTimer: ReturnType<typeof setTimeout> | null = null;
+  let stallTimer: ReturnType<typeof setTimeout> | null = null;
 
-  const stallTimer = setInterval(() => {
-    if (Date.now() - lastActivityTime > stallTimeoutMs) {
-      try {
-        reader.cancel('Ollama inference stream stalled.');
-      } catch {}
+  const clearTimers = () => {
+    if (initialTimer) {
+      clearTimeout(initialTimer);
+      initialTimer = null;
     }
-  }, 2000);
+    if (stallTimer) {
+      clearTimeout(stallTimer);
+      stallTimer = null;
+    }
+  };
+
+  const triggerCancel = (kind: 'initial_timeout' | 'stall_timeout' | 'overall_timeout' | 'aborted') => {
+    if (cancelReason) return;
+    cancelReason = kind;
+    clearTimers();
+    try {
+      void reader.cancel(kind);
+    } catch {
+      // Ignore reader cancel race
+    }
+  };
+
+  const armStallTimer = () => {
+    if (stallTimer) clearTimeout(stallTimer);
+    stallTimer = setTimeout(() => {
+      triggerCancel('stall_timeout');
+    }, stallTimeoutMs);
+  };
+
+  const handleUserAbort = () => {
+    abortReasonText =
+      typeof opts.userSignal?.reason === 'string' && opts.userSignal.reason.trim()
+        ? opts.userSignal.reason.trim()
+        : 'Request cancelled by user.';
+    triggerCancel('aborted');
+  };
+
+  const handleExternalAbort = () => {
+    if (opts.userSignal?.aborted) {
+      handleUserAbort();
+      return;
+    }
+    const reason = opts.externalSignal?.reason;
+    if (reason === 'overall_timeout' || reason === 'initial_timeout') {
+      triggerCancel(reason);
+      return;
+    }
+    abortReasonText =
+      typeof reason === 'string' && reason.trim()
+        ? reason.trim()
+        : 'Request aborted.';
+    triggerCancel('aborted');
+  };
+
+  if (opts.userSignal?.aborted) {
+    handleUserAbort();
+  } else if (opts.externalSignal?.aborted) {
+    handleExternalAbort();
+  } else {
+    initialTimer = setTimeout(() => {
+      if (!receivedAnyData) {
+        triggerCancel('initial_timeout');
+      }
+    }, initialTimeoutMs);
+    if (opts.userSignal) {
+      opts.userSignal.addEventListener('abort', handleUserAbort, { once: true });
+    }
+    if (opts.externalSignal && opts.externalSignal !== opts.userSignal) {
+      opts.externalSignal.addEventListener('abort', handleExternalAbort, { once: true });
+    }
+  }
 
   const parseChunkLine = (
     rawLine: string
@@ -509,6 +740,7 @@ export async function readOllamaChatResponse(
       const parsed = JSON.parse(trimmed) as {
         message?: { role?: string; content?: string; thinking?: string };
         response?: string;
+        thinking?: string;
         done?: boolean;
         done_reason?: string;
         eval_count?: number;
@@ -523,14 +755,14 @@ export async function readOllamaChatResponse(
         detectedModelId = parsed.model.trim();
       }
       const chunkText = parsed.message?.content ?? parsed.response ?? '';
-      const chunkThinking = parsed.message?.thinking ?? '';
+      const chunkThinking = parsed.message?.thinking ?? parsed.thinking ?? '';
 
       if (chunkThinking) {
         accumulatedThinking += chunkThinking;
       }
       if (chunkText) {
         accumulatedText += chunkText;
-        if (onToken) onToken(chunkText);
+        if (opts.onToken) opts.onToken(chunkText);
       }
       if (parsed.done || parsed.done_reason) {
         doneReason = parsed.done_reason;
@@ -542,32 +774,108 @@ export async function readOllamaChatResponse(
     return null;
   };
 
+  const buildCancelResult = () => {
+    if (cancelReason === 'initial_timeout') {
+      return {
+        ok: false as const,
+        error: `Ollama did not produce a first response within ${formatMsShort(initialTimeoutMs)} while loading the model. Large models may need more time or lower context.`,
+        errorCode: 'timeout' as const,
+        timeoutKind: 'initial' as const,
+        retryable: true,
+        firstChunkMs,
+        chunks: chunkCount,
+      };
+    }
+    if (cancelReason === 'stall_timeout') {
+      return {
+        ok: false as const,
+        error: `Ollama response stream stalled (no data received for ${formatMsShort(stallTimeoutMs)}).`,
+        errorCode: 'timeout' as const,
+        timeoutKind: 'stall' as const,
+        retryable: true,
+        firstChunkMs,
+        chunks: chunkCount,
+      };
+    }
+    if (cancelReason === 'overall_timeout') {
+      return {
+        ok: false as const,
+        error: 'Ollama request exceeded the overall timeout.',
+        errorCode: 'timeout' as const,
+        timeoutKind: 'overall' as const,
+        retryable: true,
+        firstChunkMs,
+        chunks: chunkCount,
+      };
+    }
+    return {
+      ok: false as const,
+      error: abortReasonText,
+      errorCode: 'aborted' as const,
+      retryable: true,
+      firstChunkMs,
+      chunks: chunkCount,
+    };
+  };
+
   try {
+    if (cancelReason) {
+      return buildCancelResult();
+    }
+
     while (true) {
-      if (externalSignal?.aborted) {
-        return { ok: false, error: 'Request aborted.', errorCode: 'aborted', retryable: true };
+      if (cancelReason) {
+        return buildCancelResult();
       }
       const { value, done } = await reader.read();
+      // Always check explicit cancellation flags BEFORE treating done:true as success
+      if (cancelReason) {
+        return buildCancelResult();
+      }
       if (done) break;
-      lastActivityTime = Date.now();
-      buffer += decoder.decode(value, { stream: true });
 
+      chunkCount += 1;
+      if (!receivedAnyData) {
+        receivedAnyData = true;
+        if (initialTimer) {
+          clearTimeout(initialTimer);
+          initialTimer = null;
+        }
+        firstChunkMs = Date.now() - startedAt;
+        opts.onFirstChunk?.(firstChunkMs);
+      }
+      armStallTimer();
+
+      buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split('\n');
       buffer = lines.pop() ?? '';
 
       for (const line of lines) {
         const lineErr = parseChunkLine(line);
         if (lineErr) {
-          return { ok: false, ...lineErr };
+          return { ok: false, ...lineErr, firstChunkMs, chunks: chunkCount };
         }
       }
+
+      if (opts.onProgress && (chunkCount === 1 || chunkCount % 25 === 0)) {
+        opts.onProgress({
+          chunks: chunkCount,
+          contentChars: accumulatedText.length,
+          thinkingChars: accumulatedThinking.length,
+          elapsedMs: Date.now() - startedAt,
+        });
+      }
+    }
+
+    if (cancelReason) {
+      return buildCancelResult();
     }
 
     buffer += decoder.decode();
     if (buffer.trim()) {
       const trailingErr = parseChunkLine(buffer);
       if (trailingErr) {
-        return { ok: false, ...trailingErr };
+        return { ok: false, ...trailingErr, firstChunkMs, chunks: chunkCount };
       }
     }
 
@@ -578,12 +886,30 @@ export async function readOllamaChatResponse(
       actualModelId: detectedModelId,
       doneReason,
       evalCount,
+      firstChunkMs,
+      chunks: chunkCount,
     };
   } catch (err) {
-    const classified = classifyFetchError(err, externalSignal);
-    return { ok: false, error: classified.error, errorCode: classified.errorCode, retryable: classified.retryable };
+    if (cancelReason) {
+      return buildCancelResult();
+    }
+    const classified = classifyFetchError(err, opts.userSignal ?? opts.externalSignal);
+    return {
+      ok: false,
+      error: classified.error,
+      errorCode: classified.errorCode,
+      retryable: classified.retryable,
+      firstChunkMs,
+      chunks: chunkCount,
+    };
   } finally {
-    clearInterval(stallTimer);
+    clearTimers();
+    if (opts.userSignal) {
+      opts.userSignal.removeEventListener('abort', handleUserAbort);
+    }
+    if (opts.externalSignal && opts.externalSignal !== opts.userSignal) {
+      opts.externalSignal.removeEventListener('abort', handleExternalAbort);
+    }
   }
 }
 
@@ -594,12 +920,18 @@ export async function generateOllamaCompletion(
   userPrompt: string,
   options: {
     timeoutMs?: number;
+    initialTimeoutMs?: number;
+    stallTimeoutMs?: number;
+    thinkMode?: OllamaThinkMode;
+    modelSupportsThinking?: boolean;
+    allowThinkingRetry?: boolean;
     signal?: AbortSignal;
     onToken?: (token: string) => void;
     skipProbe?: boolean;
     keepAlive?: string;
     contextWindow?: number;
     history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+    logger?: (entry: OllamaLogEntry) => void;
   } = {}
 ): Promise<
   | {
@@ -608,6 +940,7 @@ export async function generateOllamaCompletion(
       thinking?: string;
       actualModelId: string;
       latencyMs: number;
+      firstChunkMs?: number;
       doneReason?: string;
       evalCount?: number;
     }
@@ -621,7 +954,11 @@ export async function generateOllamaCompletion(
     }
 > {
   const startedAt = Date.now();
+  const requestId = `oll-${startedAt.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   const cleanModelId = modelId.trim();
+  const log = (entry: Omit<OllamaLogEntry, 'requestId' | 'model'>) =>
+    logOllamaEvent({ requestId, model: cleanModelId || 'none', ...entry }, options.logger);
+
   if (!cleanModelId) {
     const msg = 'No Ollama model ID provided.';
     return {
@@ -642,9 +979,10 @@ export async function generateOllamaCompletion(
 
   if (options.signal?.aborted) {
     const msg =
-      typeof options.signal.reason === 'string'
-        ? options.signal.reason
+      typeof options.signal.reason === 'string' && options.signal.reason.trim()
+        ? options.signal.reason.trim()
         : 'Ollama completion cancelled before execution.';
+    log({ event: 'aborted', reason: msg, errorCode: 'aborted', elapsedMs: 0 });
     return {
       ok: false,
       error: msg,
@@ -680,16 +1018,38 @@ export async function generateOllamaCompletion(
       latencyMs: Date.now() - startedAt,
     };
   }
-  let endpoint = endpointCheck.endpoint;
+  const endpoint = endpointCheck.endpoint;
+
+  const hasExplicitTimeout = typeof options.timeoutMs === 'number' && options.timeoutMs > 0;
+  const rawInitial = options.initialTimeoutMs ?? DEFAULT_OLLAMA_INITIAL_TIMEOUT_MS;
+  const rawStall = options.stallTimeoutMs ?? DEFAULT_OLLAMA_STALL_TIMEOUT_MS;
+  const initialTimeoutMs = Math.max(
+    50,
+    hasExplicitTimeout ? Math.min(rawInitial, options.timeoutMs!) : rawInitial
+  );
+  const stallTimeoutMs = Math.max(
+    50,
+    hasExplicitTimeout ? Math.min(rawStall, options.timeoutMs!) : rawStall
+  );
+  const overallTimeoutMs = Math.max(
+    50,
+    hasExplicitTimeout
+      ? options.timeoutMs!
+      : Math.max(initialTimeoutMs + stallTimeoutMs, DEFAULT_OLLAMA_INITIAL_TIMEOUT_MS + DEFAULT_OLLAMA_STALL_TIMEOUT_MS)
+  );
+  const thinkMode: OllamaThinkMode = options.thinkMode ?? 'auto';
+  const shouldDefaultThinkOff =
+    thinkMode === 'off' && likelyThinkingModel(cleanModelId, options.modelSupportsThinking);
 
   if (!options.skipProbe) {
     const probe = await probeOllamaServer(endpoint, {
-      timeoutMs: Math.min(3500, options.timeoutMs ?? 3500),
+      timeoutMs: Math.min(3500, overallTimeoutMs),
       includeRunning: false,
     });
     if (!probe.reachable) {
       const errCode = probe.errorCode ?? 'connection_failed';
       const errMsg = probe.error ?? 'Ollama unreachable.';
+      log({ event: 'failed', endpointOrigin: endpoint, errorCode: errCode, reason: errMsg, elapsedMs: Date.now() - startedAt });
       return {
         ok: false,
         error: errMsg,
@@ -715,6 +1075,7 @@ export async function generateOllamaCompletion(
         thinking?: string;
         actualModelId: string;
         latencyMs: number;
+        firstChunkMs?: number;
         doneReason?: string;
         evalCount?: number;
       }
@@ -727,7 +1088,10 @@ export async function generateOllamaCompletion(
         latencyMs: number;
       };
 
-  const executeRun = async (forceThinkOff: boolean): Promise<OllamaCompletionOutcome> => {
+  const executeRun = async (
+    thinkFlag: boolean | 'auto',
+    retryIndex: number
+  ): Promise<OllamaCompletionOutcome & { thinkRejected?: boolean; firstChunkMs?: number; doneReason?: string }> => {
     const messages: Array<{ role: string; content: string }> = [];
     if (systemPrompt) {
       messages.push({ role: 'system', content: systemPrompt });
@@ -756,14 +1120,29 @@ export async function generateOllamaCompletion(
     if (options.keepAlive) {
       payload.keep_alive = options.keepAlive;
     }
-    if (forceThinkOff) {
-      payload.think = false;
+    if (typeof thinkFlag === 'boolean') {
+      payload.think = thinkFlag;
     }
 
-    const timeoutMs = options.timeoutMs ?? 90000;
+    const remainingOverallMs = Math.max(50, overallTimeoutMs - (Date.now() - startedAt));
+    const effectiveInitialMs = Math.min(initialTimeoutMs, remainingOverallMs);
+    const effectiveStallMs = Math.min(stallTimeoutMs, remainingOverallMs);
+    const attemptStartedAt = Date.now();
+
+    log({
+      event: 'request_start',
+      endpointOrigin: endpoint,
+      stream: true,
+      think: thinkFlag,
+      numCtx: typeof payloadOptions.num_ctx === 'number' ? payloadOptions.num_ctx : undefined,
+      retry: retryIndex,
+    });
+
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    const onExternalAbort = () => controller.abort(options.signal?.reason);
+    const timer = setTimeout(() => {
+      controller.abort('overall_timeout');
+    }, remainingOverallMs);
+    const onExternalAbort = () => controller.abort(options.signal?.reason ?? 'aborted');
     if (options.signal) {
       options.signal.addEventListener('abort', onExternalAbort, { once: true });
     }
@@ -778,9 +1157,23 @@ export async function generateOllamaCompletion(
 
       if (!resp.ok) {
         const bodyText = await resp.text().catch(() => '');
+        const thinkRejected =
+          resp.status === 400 &&
+          typeof thinkFlag === 'boolean' &&
+          /think/i.test(bodyText);
+        if (thinkRejected) {
+          log({
+            event: 'think_param_unsupported',
+            endpointOrigin: endpoint,
+            think: thinkFlag,
+            elapsedMs: Date.now() - startedAt,
+            retry: retryIndex,
+          });
+        }
         const classified = classifyOllamaHttpError(resp.status, bodyText, cleanModelId);
         return {
           ok: false,
+          thinkRejected,
           error: classified.error,
           errorCode: classified.errorCode,
           structuredError: createStructuredError({
@@ -797,10 +1190,47 @@ export async function generateOllamaCompletion(
         };
       }
 
-      const readRes = await readOllamaChatResponse(resp.body, options.onToken, options.signal);
+      const elapsedBeforeBody = Date.now() - attemptStartedAt;
+      const bodyInitialTimeoutMs = Math.max(50, effectiveInitialMs - elapsedBeforeBody);
+
+      const readRes = await readOllamaChatResponse(resp.body, {
+        initialTimeoutMs: bodyInitialTimeoutMs,
+        stallTimeoutMs: effectiveStallMs,
+        onToken: options.onToken,
+        onFirstChunk: (fcMs) => {
+          log({
+            event: 'first_chunk',
+            endpointOrigin: endpoint,
+            firstChunkMs: elapsedBeforeBody + fcMs,
+            elapsedMs: Date.now() - startedAt,
+            retry: retryIndex,
+          });
+        },
+        onProgress: (stats) => {
+          log({
+            event: 'stream_progress',
+            chunks: stats.chunks,
+            contentChars: stats.contentChars,
+            thinkingChars: stats.thinkingChars,
+            elapsedMs: Date.now() - startedAt,
+            retry: retryIndex,
+          });
+        },
+        externalSignal: controller.signal,
+        userSignal: options.signal,
+      });
       const latencyMs = Date.now() - startedAt;
 
       if (!readRes.ok) {
+        log({
+          event: readRes.errorCode === 'aborted' ? 'aborted' : 'timeout',
+          errorCode: readRes.errorCode,
+          reason: readRes.timeoutKind || readRes.errorCode,
+          firstChunkMs: readRes.firstChunkMs !== undefined ? elapsedBeforeBody + readRes.firstChunkMs : undefined,
+          chunks: readRes.chunks,
+          elapsedMs: latencyMs,
+          retry: retryIndex,
+        });
         return {
           ok: false,
           error: readRes.error,
@@ -818,15 +1248,62 @@ export async function generateOllamaCompletion(
         };
       }
 
+      const totalFirstChunkMs =
+        readRes.firstChunkMs !== undefined ? elapsedBeforeBody + readRes.firstChunkMs : undefined;
+
       return {
         ok: true,
         text: readRes.content,
         thinking: readRes.thinking,
         actualModelId: readRes.actualModelId || cleanModelId,
         latencyMs,
+        firstChunkMs: totalFirstChunkMs,
         doneReason: readRes.doneReason,
         evalCount: readRes.evalCount,
       };
+    } catch (err) {
+      if (options.signal?.aborted) {
+        const msg =
+          typeof options.signal.reason === 'string' && options.signal.reason.trim()
+            ? options.signal.reason.trim()
+            : 'Request cancelled by user.';
+        log({ event: 'aborted', errorCode: 'aborted', reason: msg, elapsedMs: Date.now() - startedAt, retry: retryIndex });
+        return {
+          ok: false,
+          error: msg,
+          errorCode: 'aborted',
+          structuredError: createStructuredError({
+            category: 'aborted',
+            errorCode: 'aborted',
+            provider: 'ollama',
+            modelId: cleanModelId,
+            message: msg,
+            retryable: true,
+          }),
+          retryable: true,
+          latencyMs: Date.now() - startedAt,
+        };
+      }
+      if (controller.signal.aborted && controller.signal.reason === 'overall_timeout') {
+        const msg = `Ollama request timed out after ${formatMsShort(overallTimeoutMs)} while loading or generating.`;
+        log({ event: 'timeout', errorCode: 'timeout', reason: 'overall_timeout', elapsedMs: Date.now() - startedAt, retry: retryIndex });
+        return {
+          ok: false,
+          error: msg,
+          errorCode: 'timeout',
+          structuredError: createStructuredError({
+            category: 'connectivity',
+            errorCode: 'timeout',
+            provider: 'ollama',
+            modelId: cleanModelId,
+            message: msg,
+            retryable: true,
+          }),
+          retryable: true,
+          latencyMs: Date.now() - startedAt,
+        };
+      }
+      throw err;
     } finally {
       clearTimeout(timer);
       if (options.signal) {
@@ -836,15 +1313,60 @@ export async function generateOllamaCompletion(
   };
 
   try {
-    let result = await executeRun(false);
+    const initialThinkFlag: boolean | 'auto' =
+      thinkMode === 'on' ? true : shouldDefaultThinkOff ? false : 'auto';
+    let result = await executeRun(initialThinkFlag, 0);
 
-    // Qwen thinking model recovery: if content is empty but thinking exhausted tokens, retry once with think: false
-    if (result.ok && !result.text.trim() && result.thinking && /qwen/i.test(cleanModelId)) {
-      result = await executeRun(true);
+    // If a non-thinking model rejects the explicit `think` parameter with HTTP 400, retry once without it immediately
+    if (!result.ok && result.thinkRejected && !options.signal?.aborted) {
+      result = await executeRun('auto', 1);
+    }
+
+    // Thinking-only output handling: never expose internal reasoning as the visible answer.
+    // Only retry once with think: false when thinking was NOT already disabled, retry is allowed,
+    // remaining time budget is adequate, and the first attempt did not suffer a very long cold load.
+    const usedThinkFalse = initialThinkFlag === false && !result.ok ? false : initialThinkFlag === false;
+    if (
+      result.ok &&
+      !result.text.trim() &&
+      result.thinking &&
+      !usedThinkFalse &&
+      options.allowThinkingRetry !== false &&
+      thinkMode !== 'on' &&
+      !options.signal?.aborted
+    ) {
+      const elapsedSoFar = Date.now() - startedAt;
+      const remainingMs = overallTimeoutMs - elapsedSoFar;
+      const minBudgetForRetry = Math.min(15_000, overallTimeoutMs * 0.35);
+      if (remainingMs >= minBudgetForRetry && elapsedSoFar <= 60_000) {
+        log({
+          event: 'thinking_retry',
+          think: false,
+          thinkingChars: result.thinking.length,
+          doneReason: result.doneReason,
+          elapsedMs: elapsedSoFar,
+          retry: 1,
+        });
+        result = await executeRun(false, 1);
+      }
     }
 
     if (result.ok && !result.text.trim()) {
-      const msg = `Ollama model "${cleanModelId}" returned an empty response.`;
+      const isThinkingOnly = Boolean(result.thinking);
+      const msg = isThinkingOnly
+        ? result.doneReason === 'length'
+          ? `Ollama model "${cleanModelId}" used its token limit on internal reasoning without returning a visible answer. Try setting Thinking Mode to "Off" or retry.`
+          : `Ollama model "${cleanModelId}" returned internal reasoning only without a visible answer. Try setting Thinking Mode to "Off" or retry.`
+        : `Ollama model "${cleanModelId}" returned an empty response.`;
+      log({
+        event: 'failed',
+        errorCode: 'empty_response',
+        reason: isThinkingOnly ? 'thinking_only' : 'empty_content',
+        thinkingChars: result.thinking?.length ?? 0,
+        doneReason: result.doneReason,
+        evalCount: result.evalCount,
+        elapsedMs: Date.now() - startedAt,
+      });
       return {
         ok: false,
         error: msg,
@@ -862,9 +1384,35 @@ export async function generateOllamaCompletion(
       };
     }
 
+    if (result.ok) {
+      log({
+        event: 'completed',
+        firstChunkMs: result.firstChunkMs,
+        contentChars: result.text.length,
+        thinkingChars: result.thinking?.length ?? 0,
+        doneReason: result.doneReason,
+        evalCount: result.evalCount,
+        elapsedMs: result.latencyMs,
+      });
+    } else {
+      log({
+        event: 'failed',
+        errorCode: result.errorCode,
+        reason: result.error,
+        elapsedMs: result.latencyMs,
+      });
+    }
+
     return result;
   } catch (err) {
     const classified = classifyFetchError(err, options.signal);
+    const latencyMs = Date.now() - startedAt;
+    log({
+      event: classified.errorCode === 'aborted' ? 'aborted' : 'failed',
+      errorCode: classified.errorCode,
+      reason: classified.error,
+      elapsedMs: latencyMs,
+    });
     return {
       ok: false,
       error: classified.error,
@@ -878,7 +1426,7 @@ export async function generateOllamaCompletion(
         retryable: classified.retryable,
       }),
       retryable: classified.retryable,
-      latencyMs: Date.now() - startedAt,
+      latencyMs,
     };
   }
 }
@@ -939,6 +1487,9 @@ export async function generateJarvisReply(params: {
   contextWindow?: number;
   maxTokens?: number;
   timeoutMs?: number;
+  initialTimeoutMs?: number;
+  stallTimeoutMs?: number;
+  thinkMode?: OllamaThinkMode;
   systemInstructionOverride?: string;
   onToken?: (token: string) => void;
   signal?: AbortSignal;
@@ -979,6 +1530,9 @@ export async function generateJarvisReply(params: {
     keepAlive,
     contextWindow,
     timeoutMs,
+    initialTimeoutMs,
+    stallTimeoutMs,
+    thinkMode,
     systemInstructionOverride,
     onToken,
     signal,
@@ -1079,6 +1633,7 @@ export async function generateJarvisReply(params: {
 
   // 1. Ollama local execution
   if (effectiveProviderId === 'ollama') {
+    const targetOllamaModel = state.models.find((m) => m.id === effectiveModelId);
     const res = await generateOllamaCompletion(
       routing.ollamaUrl,
       effectiveModelId,
@@ -1091,6 +1646,10 @@ export async function generateJarvisReply(params: {
         keepAlive: keepAlive ?? routing.ollamaKeepAlive,
         contextWindow: contextWindow ?? routing.defaultContextWindow,
         timeoutMs,
+        initialTimeoutMs: initialTimeoutMs ?? routing.ollamaInitialTimeoutMs,
+        stallTimeoutMs: stallTimeoutMs ?? routing.ollamaStallTimeoutMs,
+        thinkMode: thinkMode ?? routing.ollamaThinkMode ?? DEFAULT_OLLAMA_THINK_MODE,
+        modelSupportsThinking: targetOllamaModel?.supportsThinking,
       }
     );
 
@@ -1268,7 +1827,14 @@ export async function runModelDiagnostics(params: {
     modelId: string,
     systemPrompt: string,
     userPrompt: string,
-    options?: { timeoutMs?: number; skipProbe?: boolean }
+    options?: {
+      timeoutMs?: number;
+      initialTimeoutMs?: number;
+      stallTimeoutMs?: number;
+      thinkMode?: OllamaThinkMode;
+      modelSupportsThinking?: boolean;
+      skipProbe?: boolean;
+    }
   ) => Promise<
     | { ok: true; text: string; latencyMs: number }
     | { ok: false; error: string; errorCode: AiErrorCode; retryable: boolean; latencyMs: number }
@@ -1396,12 +1962,23 @@ export async function runModelDiagnostics(params: {
   if (apiConnected && modelAvailable) {
     if (resolvedProvider === 'ollama') {
       const completer = completeOllamaFn ?? generateOllamaCompletion;
+      const diagTimeoutMs =
+        timeoutMs ??
+        routing.ollamaDiagnosticsTimeoutMs ??
+        DEFAULT_OLLAMA_DIAGNOSTICS_TIMEOUT_MS;
       const reply = await completer(
         routing.ollamaUrl,
         modelId,
         'Diagnostic ping.',
         'Reply with exactly "OK".',
-        { timeoutMs: timeoutMs ?? 15000, skipProbe: true }
+        {
+          timeoutMs: diagTimeoutMs,
+          initialTimeoutMs: Math.min(diagTimeoutMs, routing.ollamaInitialTimeoutMs ?? DEFAULT_OLLAMA_INITIAL_TIMEOUT_MS),
+          stallTimeoutMs: Math.min(diagTimeoutMs, routing.ollamaStallTimeoutMs ?? DEFAULT_OLLAMA_STALL_TIMEOUT_MS),
+          thinkMode: 'off',
+          modelSupportsThinking: targetModel?.supportsThinking,
+          skipProbe: true,
+        }
       );
       modelResponded = reply.ok;
       if (reply.ok) {

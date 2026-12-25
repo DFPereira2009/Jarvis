@@ -67,6 +67,10 @@ export interface JarvisConfig {
     manualProvider?: 'ollama' | 'cloud' | 'openrouter' | 'nvidia' | 'gemini' | null;
     ollamaKeepAlive?: string;
     defaultContextWindow?: number;
+    ollamaThinkMode?: 'off' | 'auto' | 'on';
+    ollamaInitialTimeoutMs?: number;
+    ollamaStallTimeoutMs?: number;
+    ollamaDiagnosticsTimeoutMs?: number;
     fallbackPolicy: 'local-only' | 'local-then-cloud' | 'cloud-only';
   };
   voice: {

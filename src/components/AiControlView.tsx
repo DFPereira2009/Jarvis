@@ -17,9 +17,11 @@ import type { ClientConfigSnapshot } from '../shared/configTypes';
 import { estimateModelMemoryRequirement, resolveModelProviderId } from '../shared/core';
 import type {
   ModelDiagnosticsReport,
+  ModelExecutionTier,
   ModelInfo,
   OllamaDesktopRuntimeState,
   OllamaProbeResult,
+  OllamaThinkMode,
   OpenJarvisState,
 } from '../shared/types';
 import { apiFetch } from '../utils/apiClient';
@@ -49,10 +51,37 @@ function compatibilityBadge(status?: ModelInfo['compatibility']): {
   }
 }
 
+function executionTierBadge(tier?: ModelExecutionTier): {
+  label: string;
+  className: string;
+} | null {
+  switch (tier) {
+    case 'vram':
+      return { label: 'Fits in VRAM', className: 'text-emerald-300' };
+    case 'offload':
+      return { label: 'VRAM + RAM Offload', className: 'text-amber-300' };
+    case 'exceeds_ram':
+      return { label: 'Likely Exceeds RAM', className: 'text-rose-300' };
+    case 'unavailable':
+      return { label: 'Cannot Execute', className: 'text-rose-400' };
+    default:
+      return null;
+  }
+}
+
 export function AiControlView({ state, configSnapshot, onRefresh }: AiControlViewProps) {
   const [ollamaUrl, setOllamaUrl] = useState(state.routingConfig.ollamaUrl);
   const [nvidiaBaseUrl, setNvidiaBaseUrl] = useState(
     state.routingConfig.nvidiaBaseUrl || 'https://integrate.api.nvidia.com/v1'
+  );
+  const [ollamaInitialTimeoutSec, setOllamaInitialTimeoutSec] = useState(
+    String(Math.round((state.routingConfig.ollamaInitialTimeoutMs ?? 180_000) / 1000))
+  );
+  const [ollamaStallTimeoutSec, setOllamaStallTimeoutSec] = useState(
+    String(Math.round((state.routingConfig.ollamaStallTimeoutMs ?? 60_000) / 1000))
+  );
+  const [ollamaDiagnosticsTimeoutSec, setOllamaDiagnosticsTimeoutSec] = useState(
+    String(Math.round((state.routingConfig.ollamaDiagnosticsTimeoutMs ?? 120_000) / 1000))
   );
   const [testingProvider, setTestingProvider] = useState<string | null>(null);
   const [providerTestResult, setProviderTestResult] = useState<
@@ -550,6 +579,93 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
               );
             })()}
 
+            {/* Ollama Reliability Settings */}
+            <div className="space-y-2.5 pt-3 border-t border-sky-200/10">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-medium text-slate-300">
+                  Ollama Thinking &amp; Timeout Settings
+                </span>
+                <span className="text-[10px] text-slate-400">
+                  Applies to local models &amp; large cold loads
+                </span>
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
+                <label className="space-y-1 text-[11px] text-slate-400">
+                  <span>Thinking Mode</span>
+                  <select
+                    aria-label="Ollama Thinking Mode"
+                    value={(state.routingConfig.ollamaThinkMode ?? 'off') as OllamaThinkMode}
+                    disabled={savingConfig}
+                    onChange={(e) =>
+                      void updateConfig({
+                        ollamaThinkMode: e.target.value as OllamaThinkMode,
+                      })
+                    }
+                    className="w-full rounded-xl border border-sky-200/15 bg-[#050c19] px-2.5 py-1.5 text-xs text-slate-100 focus:border-sky-400/50 focus:outline-none"
+                  >
+                    <option value="off">Off (Recommended)</option>
+                    <option value="auto">Auto</option>
+                    <option value="on">On</option>
+                  </select>
+                </label>
+                <label className="space-y-1 text-[11px] text-slate-400">
+                  <span>Initial Load (s)</span>
+                  <input
+                    type="number"
+                    min={10}
+                    max={600}
+                    value={ollamaInitialTimeoutSec}
+                    onChange={(e) => setOllamaInitialTimeoutSec(e.target.value)}
+                    className="w-full rounded-xl border border-sky-200/15 bg-[#050c19] px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-sky-400/50 focus:outline-none"
+                  />
+                </label>
+                <label className="space-y-1 text-[11px] text-slate-400">
+                  <span>Stall Timeout (s)</span>
+                  <input
+                    type="number"
+                    min={5}
+                    max={300}
+                    value={ollamaStallTimeoutSec}
+                    onChange={(e) => setOllamaStallTimeoutSec(e.target.value)}
+                    className="w-full rounded-xl border border-sky-200/15 bg-[#050c19] px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-sky-400/50 focus:outline-none"
+                  />
+                </label>
+                <label className="space-y-1 text-[11px] text-slate-400">
+                  <span>Diagnostics (s)</span>
+                  <input
+                    type="number"
+                    min={10}
+                    max={600}
+                    value={ollamaDiagnosticsTimeoutSec}
+                    onChange={(e) => setOllamaDiagnosticsTimeoutSec(e.target.value)}
+                    className="w-full rounded-xl border border-sky-200/15 bg-[#050c19] px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:border-sky-400/50 focus:outline-none"
+                  />
+                </label>
+              </div>
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  disabled={savingConfig}
+                  onClick={() => {
+                    const initialSec = Math.min(600, Math.max(10, Number(ollamaInitialTimeoutSec) || 180));
+                    const stallSec = Math.min(300, Math.max(5, Number(ollamaStallTimeoutSec) || 60));
+                    const diagSec = Math.min(600, Math.max(10, Number(ollamaDiagnosticsTimeoutSec) || 120));
+                    setOllamaInitialTimeoutSec(String(initialSec));
+                    setOllamaStallTimeoutSec(String(stallSec));
+                    setOllamaDiagnosticsTimeoutSec(String(diagSec));
+                    void updateConfig({
+                      ollamaInitialTimeoutMs: Math.round(initialSec * 1000),
+                      ollamaStallTimeoutMs: Math.round(stallSec * 1000),
+                      ollamaDiagnosticsTimeoutMs: Math.round(diagSec * 1000),
+                    });
+                  }}
+                  className="rounded-xl border border-sky-200/15 bg-slate-900/60 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-sky-300/40 disabled:opacity-45"
+                >
+                  Save Timeout Settings
+                </button>
+              </div>
+            </div>
+
             {/* NVIDIA NIM Endpoint */}
             <div className="space-y-1.5 pt-3 border-t border-sky-200/10">
               <label className="text-xs font-medium text-slate-300" htmlFor="nvidia-url-input">
@@ -688,6 +804,24 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
                 {selectedEstimate.reason}
               </p>
 
+              {selectedModel.provider === 'ollama' && executionTierBadge(selectedEstimate.executionTier) && (
+                <div
+                  className={`flex items-start gap-2 rounded-xl border px-3 py-2 text-[11px] ${
+                    selectedEstimate.executionTier === 'exceeds_ram'
+                      ? 'border-rose-400/30 bg-rose-950/25 text-rose-200'
+                      : selectedEstimate.executionTier === 'offload'
+                        ? 'border-amber-400/30 bg-amber-950/25 text-amber-200'
+                        : 'border-emerald-400/25 bg-emerald-950/20 text-emerald-200'
+                  }`}
+                >
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    <strong>{executionTierBadge(selectedEstimate.executionTier)?.label}</strong>
+                    {selectedEstimate.warning ? ` — ${selectedEstimate.warning}` : ''}
+                  </span>
+                </div>
+              )}
+
               {selectedModel.lastError && (
                 <div className="flex items-start gap-2 rounded-xl border border-rose-400/30 bg-rose-950/25 px-3 py-2 text-[11px] text-rose-200">
                   <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
@@ -773,6 +907,7 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
               {installedLocalModels.map((m) => {
                 const isSelected = selectionMode === 'manual' && state.routingConfig.manualModelId === m.id;
                 const badge = compatibilityBadge(m.compatibility);
+                const tierBadge = executionTierBadge(m.executionTier);
                 return (
                   <div
                     key={m.id}
@@ -789,6 +924,11 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
                           {m.runtimeLoaded && (
                             <span className="font-mono text-[10px] text-emerald-300">
                               loaded{m.runtimeVramGb ? ` (${m.runtimeVramGb} GB VRAM)` : ''}
+                            </span>
+                          )}
+                          {tierBadge && (
+                            <span className={`font-mono text-[10px] ${tierBadge.className}`}>
+                              {tierBadge.label}
                             </span>
                           )}
                         </div>

@@ -1854,6 +1854,42 @@ test('packaging: separates packaging (--publish never) from tag-only GitHub Rele
   assert.match(publishJobSection, /dist-release\/release-env\.json/);
 });
 
+test('packaging: electron-builder.yml includes ollama-runtime.cjs and every local require in main.cjs', () => {
+  const yml = fs.readFileSync(path.join(ELECTRON_DIR, 'electron-builder.yml'), 'utf-8');
+  const mainCode = fs.readFileSync(path.join(ELECTRON_DIR, 'main.cjs'), 'utf-8');
+
+  assert.equal(yml.includes('- ollama-runtime.cjs'), true, 'electron-builder.yml must include ollama-runtime.cjs');
+
+  const localRequireRegex = /require\(\s*['"]\.\/([^'"]+)['"]\s*\)/g;
+  const requiredLocalFiles = new Set();
+  let match;
+  while ((match = localRequireRegex.exec(mainCode)) !== null) {
+    requiredLocalFiles.add(match[1]);
+  }
+  assert.ok(requiredLocalFiles.has('ollama-runtime.cjs'));
+
+  for (const relFile of requiredLocalFiles) {
+    assert.equal(
+      fs.existsSync(path.join(ELECTRON_DIR, relFile)),
+      true,
+      `main.cjs requires missing local file electron/${relFile}`
+    );
+    assert.equal(
+      yml.includes(`- ${relFile}`),
+      true,
+      `electron-builder.yml files list is missing "${relFile}" required by main.cjs`
+    );
+  }
+});
+
+test('main.cjs: syncOllamaModelsWithBackend authenticates with desktop Bearer token and CSRF header', () => {
+  const mainCode = fs.readFileSync(path.join(ELECTRON_DIR, 'main.cjs'), 'utf-8');
+  assert.match(mainCode, /syncOllamaModelsWithBackend\(\s*backendManager\.activeUrl,\s*configuredEndpoint \|\| ollamaRuntime\.endpoint,\s*manager\.desktopAuthToken\s*\)/);
+  assert.match(mainCode, /'X-Requested-With':\s*'JarvisClient'/);
+  assert.match(mainCode, /headers\.Authorization\s*=\s*`Bearer \$\{desktopAuthToken\.trim\(\)\}`/);
+  assert.doesNotMatch(mainCode, /console\.(log|warn|error)\([^)]*desktopAuthToken/);
+});
+
 
 
 
