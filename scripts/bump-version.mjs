@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 /**
  * Monotonic semantic version bumper for Jarvis.
- * Keeps root package.json, electron/package.json, CHANGELOG.md, and build metadata synchronized.
+ * Keeps all three npm manifests (root, electron, electron/server-runtime),
+ * all three package-lock.json files (top-level version and packages[""].version),
+ * CHANGELOG.md, and build metadata strictly synchronized without modifying dependencies.
  *
  * Usage:
  *   node scripts/bump-version.mjs <patch|minor|major|X.Y.Z[-prerelease]> [--dry-run] [--allow-empty-changelog]
@@ -17,6 +19,128 @@ import { compareSemver, normalizeTagToVersion } from './prepare-release-notes.mj
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
+
+export const VERSIONED_MANIFEST_PATHS = Object.freeze([
+  'package.json',
+  path.join('electron', 'package.json'),
+  path.join('electron', 'server-runtime', 'package.json'),
+]);
+
+export const VERSIONED_LOCKFILE_PATHS = Object.freeze([
+  'package-lock.json',
+  path.join('electron', 'package-lock.json'),
+  path.join('electron', 'server-runtime', 'package-lock.json'),
+]);
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function readJsonFile(filePath, relPath) {
+  if (!fs.existsSync(filePath)) {
+    throw new Error(`Required version file is missing: ${relPath}`);
+  }
+  const raw = fs.readFileSync(filePath, 'utf8');
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(
+      `Invalid JSON in ${relPath}: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+  if (!isPlainObject(parsed)) {
+    throw new Error(`Expected JSON object in ${relPath}.`);
+  }
+  return { raw, parsed };
+}
+
+function writeFileAtomic(filePath, content) {
+  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+  try {
+    fs.writeFileSync(tmpPath, content, 'utf8');
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // Best-effort cleanup
+    }
+    throw err;
+  }
+}
+
+export function parseAndValidateManifest(filePath, relPath) {
+  const { raw, parsed } = readJsonFile(filePath, relPath);
+  const version = normalizeTagToVersion(parsed.version);
+  return { filePath, relPath, raw, json: parsed, version };
+}
+
+export function parseAndValidateLockfile(filePath, relPath) {
+  const { raw, parsed } = readJsonFile(filePath, relPath);
+  if (!Number.isInteger(parsed.lockfileVersion) || parsed.lockfileVersion < 2) {
+    throw new Error(
+      `Unsupported or invalid lockfileVersion in ${relPath} (expected integer >= 2).`
+    );
+  }
+  if (!isPlainObject(parsed.packages)) {
+    throw new Error(`Invalid lockfile structure in ${relPath}: missing "packages" object.`);
+  }
+  if (!isPlainObject(parsed.packages[''])) {
+    throw new Error(`Invalid lockfile structure in ${relPath}: missing packages[""] entry.`);
+  }
+  const version = normalizeTagToVersion(parsed.version);
+  const rootPackageVersion = normalizeTagToVersion(parsed.packages[''].version);
+  return {
+    filePath,
+    relPath,
+    raw,
+    json: parsed,
+    version,
+    rootPackageVersion,
+  };
+}
+
+export function validateVersionSync(rootDir = ROOT_DIR) {
+  const resolvedRoot = path.resolve(rootDir);
+  const manifests = VERSIONED_MANIFEST_PATHS.map((relPath) =>
+    parseAndValidateManifest(path.join(resolvedRoot, relPath), relPath)
+  );
+  const lockfiles = VERSIONED_LOCKFILE_PATHS.map((relPath) =>
+    parseAndValidateLockfile(path.join(resolvedRoot, relPath), relPath)
+  );
+
+  const expectedVersion = manifests[0].version;
+  const mismatches = [];
+
+  for (const manifest of manifests) {
+    if (manifest.version !== expectedVersion) {
+      mismatches.push(`${manifest.relPath}.version (${manifest.version})`);
+    }
+  }
+  for (const lockfile of lockfiles) {
+    if (lockfile.version !== expectedVersion) {
+      mismatches.push(`${lockfile.relPath}.version (${lockfile.version})`);
+    }
+    if (lockfile.rootPackageVersion !== expectedVersion) {
+      mismatches.push(
+        `${lockfile.relPath}.packages[""].version (${lockfile.rootPackageVersion})`
+      );
+    }
+  }
+
+  if (mismatches.length > 0) {
+    throw new Error(
+      `Cannot bump: inconsistent versions relative to package.json (${expectedVersion}): ${mismatches.join(', ')}.`
+    );
+  }
+
+  return {
+    version: expectedVersion,
+    manifests,
+    lockfiles,
+  };
+}
 
 export function computeNextVersion(currentVersion, targetSpec, options = {}) {
   const current = normalizeTagToVersion(currentVersion);
@@ -140,23 +264,17 @@ export function runBumpVersion(argv = process.argv.slice(2), options = {}) {
     }
   }
 
-  const rootPkgPath = path.join(rootDir, 'package.json');
-  const electronPkgPath = path.join(rootDir, 'electron', 'package.json');
-  const changelogPath = path.join(rootDir, 'CHANGELOG.md');
+  // Validate all 3 manifests and all 3 lockfiles BEFORE computing/writing anything
+  const syncState = validateVersionSync(rootDir);
+  const currentVersion = syncState.version;
 
-  const rootPkg = JSON.parse(fs.readFileSync(rootPkgPath, 'utf8'));
-  const electronPkg = JSON.parse(fs.readFileSync(electronPkgPath, 'utf8'));
+  const changelogPath = path.join(rootDir, 'CHANGELOG.md');
+  if (!fs.existsSync(changelogPath)) {
+    throw new Error('Required release file is missing: CHANGELOG.md');
+  }
   const changelogRaw = fs.readFileSync(changelogPath, 'utf8');
 
-  const rootVer = normalizeTagToVersion(rootPkg.version);
-  const electronVer = normalizeTagToVersion(electronPkg.version);
-  if (rootVer !== electronVer) {
-    throw new Error(
-      `Cannot bump: package.json (${rootVer}) and electron/package.json (${electronVer}) do not match.`
-    );
-  }
-
-  const nextVersion = computeNextVersion(rootVer, targetSpec, { prerelease });
+  const nextVersion = computeNextVersion(currentVersion, targetSpec, { prerelease });
   const existingTags = options.gitTags ?? listExistingGitTagVersions(rootDir);
   for (const tagVer of existingTags) {
     if (compareSemver(nextVersion, tagVer) <= 0) {
@@ -171,34 +289,33 @@ export function runBumpVersion(argv = process.argv.slice(2), options = {}) {
     allowEmptyChangelog,
   });
 
+  const updatedFiles = [
+    ...VERSIONED_MANIFEST_PATHS,
+    ...VERSIONED_LOCKFILE_PATHS,
+    'CHANGELOG.md',
+  ];
+
   if (!dryRun) {
-    rootPkg.version = nextVersion;
-    electronPkg.version = nextVersion;
-    fs.writeFileSync(rootPkgPath, `${JSON.stringify(rootPkg, null, 2)}\n`, 'utf8');
-    fs.writeFileSync(electronPkgPath, `${JSON.stringify(electronPkg, null, 2)}\n`, 'utf8');
-    for (const relLock of [
-      'package-lock.json',
-      path.join('electron', 'package-lock.json'),
-      path.join('electron', 'server-runtime', 'package-lock.json'),
-    ]) {
-      const lockPath = path.join(rootDir, relLock);
-      if (!fs.existsSync(lockPath)) continue;
-      const lockJson = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-      lockJson.version = nextVersion;
-      if (lockJson.packages && lockJson.packages['']) {
-        lockJson.packages[''].version = nextVersion;
-      }
-      fs.writeFileSync(lockPath, `${JSON.stringify(lockJson, null, 2)}\n`, 'utf8');
+    // Only mutate top-level version and packages[""].version; never alter dependencies/integrity
+    for (const manifest of syncState.manifests) {
+      manifest.json.version = nextVersion;
+      writeFileAtomic(manifest.filePath, `${JSON.stringify(manifest.json, null, 2)}\n`);
     }
-    fs.writeFileSync(changelogPath, nextChangelog, 'utf8');
+    for (const lockfile of syncState.lockfiles) {
+      lockfile.json.version = nextVersion;
+      lockfile.json.packages[''].version = nextVersion;
+      writeFileAtomic(lockfile.filePath, `${JSON.stringify(lockfile.json, null, 2)}\n`);
+    }
+    writeFileAtomic(changelogPath, nextChangelog);
     generateBuildInfo({ rootDir, writeFile: true });
   }
 
   return {
-    previousVersion: rootVer,
+    previousVersion: currentVersion,
     nextVersion,
     tag: `v${nextVersion}`,
     dryRun,
+    updatedFiles,
   };
 }
 

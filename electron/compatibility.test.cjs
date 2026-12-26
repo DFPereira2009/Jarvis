@@ -95,54 +95,151 @@ test('phase8: resolveDesktopStorage preserves NSIS, legacy OpenJarvis, Portable 
   }
 });
 
-test('phase8: manifests and all 3 lockfile headers match version 1.3.0 and bump-version preserves lockfile sync', async () => {
-  const rootPkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8'));
-  const electronPkg = JSON.parse(fs.readFileSync(path.join(ELECTRON_DIR, 'package.json'), 'utf8'));
-  const runtimePkg = JSON.parse(fs.readFileSync(path.join(ELECTRON_DIR, 'server-runtime', 'package.json'), 'utf8'));
+test('phase8: manifests and all 3 lockfile headers match version 1.3.0 and bump-version preserves strict sync', async () => {
+  const bumpMod = await import(pathToFileURL(path.join(ROOT_DIR, 'scripts', 'bump-version.mjs')).href);
 
-  assert.equal(rootPkg.version, electronPkg.version);
-  assert.equal(rootPkg.version, runtimePkg.version);
+  // Real repository must pass strict sync validation at 1.3.0
+  const realSync = bumpMod.validateVersionSync(ROOT_DIR);
+  assert.equal(realSync.version, '1.3.0');
+  assert.equal(realSync.manifests.length, 3);
+  assert.equal(realSync.lockfiles.length, 3);
 
-  for (const relLock of [
-    'package-lock.json',
-    path.join('electron', 'package-lock.json'),
-    path.join('electron', 'server-runtime', 'package-lock.json'),
-  ]) {
-    const lock = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, relLock), 'utf8'));
-    assert.equal(lock.version, rootPkg.version, `${relLock} top-level version must match package.json`);
-    assert.equal(lock.packages?.['']?.version, rootPkg.version, `${relLock} packages[""].version must match package.json`);
+  const createFixture = (overrides = {}) => {
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-p8-bump-'));
+    fs.mkdirSync(path.join(tmpRepo, 'electron', 'server-runtime'), { recursive: true });
+    fs.mkdirSync(path.join(tmpRepo, 'src', 'shared'), { recursive: true });
+    const manifests = {
+      'package.json': {
+        name: 'jarvis-desktop',
+        version: overrides.rootVer ?? '1.3.0',
+        dependencies: { express: '^5.1.0', dotenv: '^17.0.0' },
+        devDependencies: { vite: '^8.0.0' },
+      },
+      [path.join('electron', 'package.json')]: {
+        name: 'jarvis-desktop',
+        version: overrides.electronVer ?? '1.3.0',
+        dependencies: { 'electron-updater': '^6.8.0' },
+      },
+      [path.join('electron', 'server-runtime', 'package.json')]: {
+        name: 'jarvis-server-runtime',
+        version: overrides.runtimeVer ?? '1.3.0',
+        dependencies: { express: '^5.1.0', dotenv: '^17.0.0' },
+      },
+    };
+    for (const [rel, obj] of Object.entries(manifests)) {
+      fs.writeFileSync(path.join(tmpRepo, rel), `${JSON.stringify(obj, null, 2)}\n`);
+    }
+    const lockDefs = [
+      ['package-lock.json', 'jarvis-desktop', 'express', '5.1.0', 'sha512-rootdep==', overrides.rootLockVer, overrides.rootLockPkgVer],
+      [path.join('electron', 'package-lock.json'), 'jarvis-desktop', 'electron-updater', '6.8.0', 'sha512-elecdep==', overrides.electronLockVer, overrides.electronLockPkgVer],
+      [path.join('electron', 'server-runtime', 'package-lock.json'), 'jarvis-server-runtime', 'express', '5.1.0', 'sha512-rtdep==', overrides.runtimeLockVer, overrides.runtimeLockPkgVer],
+    ];
+    for (const [rel, name, dep, depVer, integrity, topVer, pkgVer] of lockDefs) {
+      const lockObj = {
+        name,
+        version: topVer ?? '1.3.0',
+        lockfileVersion: 3,
+        packages: {
+          '': {
+            name,
+            version: pkgVer ?? '1.3.0',
+            dependencies: { [dep]: `^${depVer}` },
+          },
+          [`node_modules/${dep}`]: {
+            version: depVer,
+            resolved: `https://registry.npmjs.org/${dep}/-/${dep}-${depVer}.tgz`,
+            integrity,
+          },
+        },
+      };
+      if (overrides.corruptLock === rel) {
+        delete lockObj.packages[''];
+      }
+      fs.writeFileSync(path.join(tmpRepo, rel), `${JSON.stringify(lockObj, null, 2)}\n`);
+    }
+    fs.writeFileSync(path.join(tmpRepo, 'CHANGELOG.md'), '# Changelog\n\n## [Unreleased]\n\n### Fixed\n- Test.\n');
+    return tmpRepo;
+  };
+
+  // 1. --dry-run must NOT modify any file
+  const dryRepo = createFixture();
+  try {
+    const beforeSnapshot = {};
+    for (const rel of [...bumpMod.VERSIONED_MANIFEST_PATHS, ...bumpMod.VERSIONED_LOCKFILE_PATHS, 'CHANGELOG.md']) {
+      beforeSnapshot[rel] = fs.readFileSync(path.join(dryRepo, rel), 'utf8');
+    }
+    const dryRes = bumpMod.runBumpVersion(['patch', '--dry-run'], {
+      rootDir: dryRepo,
+      gitTags: ['1.3.0'],
+      releaseDate: '2026-12-26',
+    });
+    assert.equal(dryRes.dryRun, true);
+    assert.equal(dryRes.nextVersion, '1.3.1');
+    for (const [rel, raw] of Object.entries(beforeSnapshot)) {
+      assert.equal(fs.readFileSync(path.join(dryRepo, rel), 'utf8'), raw, `--dry-run must not mutate ${rel}`);
+    }
+    assert.equal(fs.existsSync(path.join(dryRepo, 'electron', 'build-info.json')), false);
+  } finally {
+    fs.rmSync(dryRepo, { recursive: true, force: true });
   }
 
-  // Verify bump-version updates lockfile header versions in an isolated temp repo
-  const bumpMod = await import(pathToFileURL(path.join(ROOT_DIR, 'scripts', 'bump-version.mjs')).href);
-  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-p8-bump-'));
+  // 2. Real bump updates ALL 3 manifests + ALL 3 lockfiles (top-level & packages[""]) without changing dependencies/integrity
+  const syncRepo = createFixture();
   try {
-    fs.mkdirSync(path.join(tmpRepo, 'electron', 'server-runtime'), { recursive: true });
-    fs.writeFileSync(path.join(tmpRepo, 'package.json'), JSON.stringify({ name: 'jarvis', version: '1.3.0' }, null, 2));
-    fs.writeFileSync(path.join(tmpRepo, 'electron', 'package.json'), JSON.stringify({ name: 'jarvis', version: '1.3.0' }, null, 2));
-    fs.writeFileSync(path.join(tmpRepo, 'CHANGELOG.md'), '# Changelog\n\n## [Unreleased]\n\n### Fixed\n- Test.\n');
-    for (const relLock of [
-      'package-lock.json',
-      path.join('electron', 'package-lock.json'),
-      path.join('electron', 'server-runtime', 'package-lock.json'),
-    ]) {
-      fs.writeFileSync(
-        path.join(tmpRepo, relLock),
-        JSON.stringify({ name: 'jarvis', version: '1.3.0', lockfileVersion: 3, packages: { '': { version: '1.3.0' } } }, null, 2)
-      );
+    const beforeLocks = {};
+    for (const rel of bumpMod.VERSIONED_LOCKFILE_PATHS) {
+      beforeLocks[rel] = JSON.parse(fs.readFileSync(path.join(syncRepo, rel), 'utf8'));
     }
-    bumpMod.runBumpVersion(['patch'], { rootDir: tmpRepo, gitTags: ['1.3.0'], releaseDate: '2026-12-26' });
-    for (const relLock of [
-      'package-lock.json',
-      path.join('electron', 'package-lock.json'),
-      path.join('electron', 'server-runtime', 'package-lock.json'),
-    ]) {
-      const updated = JSON.parse(fs.readFileSync(path.join(tmpRepo, relLock), 'utf8'));
-      assert.equal(updated.version, '1.3.1');
-      assert.equal(updated.packages[''].version, '1.3.1');
+    const beforeManifests = {};
+    for (const rel of bumpMod.VERSIONED_MANIFEST_PATHS) {
+      beforeManifests[rel] = JSON.parse(fs.readFileSync(path.join(syncRepo, rel), 'utf8'));
+    }
+    bumpMod.runBumpVersion(['patch'], { rootDir: syncRepo, gitTags: ['1.3.0'], releaseDate: '2026-12-26' });
+
+    for (const rel of bumpMod.VERSIONED_MANIFEST_PATHS) {
+      const updated = JSON.parse(fs.readFileSync(path.join(syncRepo, rel), 'utf8'));
+      assert.equal(updated.version, '1.3.1', `${rel} must bump to 1.3.1`);
+      assert.deepEqual(updated.dependencies, beforeManifests[rel].dependencies);
+      assert.deepEqual(updated.devDependencies, beforeManifests[rel].devDependencies);
+    }
+    for (const rel of bumpMod.VERSIONED_LOCKFILE_PATHS) {
+      const updated = JSON.parse(fs.readFileSync(path.join(syncRepo, rel), 'utf8'));
+      assert.equal(updated.version, '1.3.1', `${rel} top-level version must bump to 1.3.1`);
+      assert.equal(updated.packages[''].version, '1.3.1', `${rel} packages[""].version must bump to 1.3.1`);
+      // Dependencies, resolved URLs, and integrity hashes must stay identical
+      const beforePkgs = structuredClone(beforeLocks[rel].packages);
+      const afterPkgs = structuredClone(updated.packages);
+      delete beforePkgs[''].version;
+      delete afterPkgs[''].version;
+      assert.deepEqual(afterPkgs, beforePkgs, `${rel} packages/dependencies/integrity must remain untouched`);
     }
   } finally {
-    fs.rmSync(tmpRepo, { recursive: true, force: true });
+    fs.rmSync(syncRepo, { recursive: true, force: true });
+  }
+
+  // 3. Rejects any initially inconsistent manifest or lockfile BEFORE writing anything
+  const badCases = [
+    { label: 'server-runtime manifest drift', opts: { runtimeVer: '1.2.0' }, regex: /server-runtime[\\/]package\.json\.version/i },
+    { label: 'root lockfile top-level drift', opts: { rootLockVer: '1.0.0' }, regex: /package-lock\.json\.version/i },
+    { label: 'electron lockfile packages[""] drift', opts: { electronLockPkgVer: '1.0.0' }, regex: /electron[\\/]package-lock\.json\.packages\[""\]\.version/i },
+    { label: 'server-runtime lockfile top-level drift', opts: { runtimeLockVer: '1.0.0' }, regex: /server-runtime[\\/]package-lock\.json\.version/i },
+    { label: 'missing packages[""] entry', opts: { corruptLock: 'package-lock.json' }, regex: /missing packages\[""\]/i },
+  ];
+  for (const tc of badCases) {
+    const badRepo = createFixture(tc.opts);
+    try {
+      const rootBefore = fs.readFileSync(path.join(badRepo, 'package.json'), 'utf8');
+      const elecBefore = fs.readFileSync(path.join(badRepo, 'electron', 'package.json'), 'utf8');
+      assert.throws(
+        () => bumpMod.runBumpVersion(['patch'], { rootDir: badRepo, gitTags: ['1.3.0'] }),
+        tc.regex,
+        `Expected rejection for: ${tc.label}`
+      );
+      assert.equal(fs.readFileSync(path.join(badRepo, 'package.json'), 'utf8'), rootBefore);
+      assert.equal(fs.readFileSync(path.join(badRepo, 'electron', 'package.json'), 'utf8'), elecBefore);
+    } finally {
+      fs.rmSync(badRepo, { recursive: true, force: true });
+    }
   }
 });
 

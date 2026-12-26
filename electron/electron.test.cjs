@@ -600,10 +600,33 @@ test('release: bump-version enforces monotonic SemVer, updates manifests & CHANG
 
   const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-bump-test-'));
   try {
-    fs.mkdirSync(path.join(tmpRepo, 'electron'), { recursive: true });
+    fs.mkdirSync(path.join(tmpRepo, 'electron', 'server-runtime'), { recursive: true });
     fs.mkdirSync(path.join(tmpRepo, 'src', 'shared'), { recursive: true });
-    fs.writeFileSync(path.join(tmpRepo, 'package.json'), JSON.stringify({ name: 'jarvis', version: '1.1.0' }, null, 2));
-    fs.writeFileSync(path.join(tmpRepo, 'electron', 'package.json'), JSON.stringify({ name: 'jarvis-desktop', version: '1.1.0' }, null, 2));
+    fs.writeFileSync(path.join(tmpRepo, 'package.json'), JSON.stringify({ name: 'jarvis', version: '1.1.0', dependencies: { express: '^5.0.0' } }, null, 2));
+    fs.writeFileSync(path.join(tmpRepo, 'electron', 'package.json'), JSON.stringify({ name: 'jarvis-desktop', version: '1.1.0', dependencies: { 'electron-updater': '^6.0.0' } }, null, 2));
+    fs.writeFileSync(path.join(tmpRepo, 'electron', 'server-runtime', 'package.json'), JSON.stringify({ name: 'jarvis-server-runtime', version: '1.1.0', dependencies: { express: '^5.0.0' } }, null, 2));
+    for (const [relLock, name, depName] of [
+      ['package-lock.json', 'jarvis', 'express'],
+      [path.join('electron', 'package-lock.json'), 'jarvis-desktop', 'electron-updater'],
+      [path.join('electron', 'server-runtime', 'package-lock.json'), 'jarvis-server-runtime', 'express'],
+    ]) {
+      fs.writeFileSync(
+        path.join(tmpRepo, relLock),
+        JSON.stringify(
+          {
+            name,
+            version: '1.1.0',
+            lockfileVersion: 3,
+            packages: {
+              '': { name, version: '1.1.0', dependencies: { [depName]: '^5.0.0' } },
+              [`node_modules/${depName}`]: { version: '5.0.0', integrity: 'sha512-test==' },
+            },
+          },
+          null,
+          2
+        )
+      );
+    }
     fs.writeFileSync(
       path.join(tmpRepo, 'CHANGELOG.md'),
       '# Changelog\n\n## [Unreleased]\n\n### Added\n- New desktop diagnostics.\n\n## [1.1.0] - 2026-12-22\n\n- Prior release.\n'
@@ -625,12 +648,23 @@ test('release: bump-version enforces monotonic SemVer, updates manifests & CHANG
 
     const nextRoot = JSON.parse(fs.readFileSync(path.join(tmpRepo, 'package.json'), 'utf8'));
     const nextElectron = JSON.parse(fs.readFileSync(path.join(tmpRepo, 'electron', 'package.json'), 'utf8'));
+    const nextRuntime = JSON.parse(fs.readFileSync(path.join(tmpRepo, 'electron', 'server-runtime', 'package.json'), 'utf8'));
     const nextBuildInfo = JSON.parse(fs.readFileSync(path.join(tmpRepo, 'electron', 'build-info.json'), 'utf8'));
     const nextChangelog = fs.readFileSync(path.join(tmpRepo, 'CHANGELOG.md'), 'utf8');
 
     assert.equal(nextRoot.version, '1.2.0');
     assert.equal(nextElectron.version, '1.2.0');
+    assert.equal(nextRuntime.version, '1.2.0');
     assert.equal(nextBuildInfo.version, '1.2.0');
+    for (const relLock of [
+      'package-lock.json',
+      path.join('electron', 'package-lock.json'),
+      path.join('electron', 'server-runtime', 'package-lock.json'),
+    ]) {
+      const nextLock = JSON.parse(fs.readFileSync(path.join(tmpRepo, relLock), 'utf8'));
+      assert.equal(nextLock.version, '1.2.0');
+      assert.equal(nextLock.packages[''].version, '1.2.0');
+    }
     assert.match(nextChangelog, /## \[1\.2\.0\] - 2026-12-23/);
     assert.match(nextChangelog, /New desktop diagnostics/);
   } finally {
