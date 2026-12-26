@@ -105,11 +105,19 @@ export interface JarvisConfig {
     homeUrl: string;
     searchEngineUrl: string;
     persistSession: boolean;
+    contextSharingDefault?: 'ask' | 'off' | 'session_local';
+    maxContextChars?: number;
+    autoRefreshLocal?: boolean;
   };
   research?: {
     autoResearchEnabled: boolean;
     maxSources: number;
     fallbackEnabled: boolean;
+    /**
+     * Reserved/deprecated compatibility field. The integrated Electron browser is
+     * strictly user-controlled (manual page-context attachment only) and does NOT
+     * perform autonomous browsing or search fallback.
+     */
     allowBrowserFallback: boolean;
   };
   devices: Record<string, DeviceSpecificConfig>;

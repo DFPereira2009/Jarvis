@@ -356,29 +356,222 @@ function sanitizeDownloadFilename(rawName) {
   return cleaned || 'download.bin';
 }
 
-function sanitizePageContent(raw) {
+const ISOLATED_EXTRACTION_WORLD_ID = 9417;
+const MIN_EXTRACTED_TEXT_CHARS = 200;
+const MAX_ALLOWED_EXTRACTED_TEXT_CHARS = 48_000;
+
+const SENSITIVE_PAGE_TEXT_PATTERNS = [
+  { regex: /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gi, replacement: 'Bearer [REDACTED]' },
+  { regex: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9._-]{8,}\b/g, replacement: '[REDACTED_JWT]' },
+  { regex: /\bsk-(?:proj-|or-v1-|ant-)?[A-Za-z0-9_-]{16,}\b/g, replacement: '[REDACTED_API_KEY]' },
+  { regex: /\btvly-[A-Za-z0-9_-]{16,}\b/g, replacement: '[REDACTED_API_KEY]' },
+  { regex: /\bBSA_[A-Za-z0-9_-]{16,}\b/g, replacement: '[REDACTED_API_KEY]' },
+  { regex: /\bAIza[0-9A-Za-z_-]{20,}\b/g, replacement: '[REDACTED_API_KEY]' },
+  { regex: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, replacement: '[REDACTED_TOKEN]' },
+  { regex: /\bgithub_pat_[A-Za-z0-9_]{22,}\b/g, replacement: '[REDACTED_TOKEN]' },
+  { regex: /\bxox[baprs]-[A-Za-z0-9-]{16,}\b/g, replacement: '[REDACTED_TOKEN]' },
+  { regex: /\bnvapi-[A-Za-z0-9_-]{16,}\b/g, replacement: '[REDACTED_API_KEY]' },
+  { regex: /\bAKIA[0-9A-Z]{16}\b/g, replacement: '[REDACTED_AWS_KEY]' },
+  {
+    regex: /([?&](?:api[_-]?key|apikey|token|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|secret|password|passwd|pwd|auth|key|signature|sig)=)[^&#\s"'<>]{4,}/gi,
+    replacement: '$1[REDACTED]',
+  },
+  {
+    regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    replacement: '[REDACTED_PRIVATE_KEY]',
+  },
+];
+
+function redactSensitiveText(text) {
+  let result = String(text || '');
+  let redactedCount = 0;
+  for (const { regex, replacement } of SENSITIVE_PAGE_TEXT_PATTERNS) {
+    regex.lastIndex = 0;
+    result = result.replace(regex, (_match, group1) => {
+      redactedCount += 1;
+      if (replacement.includes('$1')) {
+        return `${group1 || ''}[REDACTED]`;
+      }
+      return replacement;
+    });
+  }
+  return { text: result, redactedCount };
+}
+
+function normalizeExtractScope(scope) {
+  if (scope === 'selection' || scope === 'metadata') return scope;
+  return 'page';
+}
+
+function clampExtractMaxChars(rawMax) {
+  const num = Number(rawMax);
+  if (!Number.isFinite(num) || num <= 0) return MAX_EXTRACTED_TEXT_CHARS;
+  return Math.max(MIN_EXTRACTED_TEXT_CHARS, Math.min(MAX_ALLOWED_EXTRACTED_TEXT_CHARS, Math.floor(num)));
+}
+
+function buildReadOnlyExtractionScript(scope, maxChars) {
+  const safeScope = normalizeExtractScope(scope);
+  const safeLimit = clampExtractMaxChars(maxChars);
+  if (safeScope === 'selection') {
+    return `(() => {
+      const sel = typeof window.getSelection === 'function' ? window.getSelection() : null;
+      let text = '';
+      if (sel && sel.rangeCount > 0 && !sel.isCollapsed) {
+        const anchorEl = sel.anchorNode && sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode && sel.anchorNode.parentElement;
+        const focusEl = sel.focusNode && sel.focusNode.nodeType === 1 ? sel.focusNode : sel.focusNode && sel.focusNode.parentElement;
+        const isPrivateNode = (el) => {
+          if (!el || typeof el.closest !== 'function') return false;
+          return Boolean(el.closest('input,textarea,select,[contenteditable=""],[contenteditable="true"],[type="password"],[autocomplete^="cc-"],[autocomplete="one-time-code"],script,style,noscript,template'));
+        };
+        if (!isPrivateNode(anchorEl) && !isPrivateNode(focusEl)) {
+          text = String(sel.toString() || '');
+        }
+      }
+      const trimmed = text.trim();
+      return {
+        title: String(document.title || ''),
+        text: trimmed.slice(0, ${safeLimit + 200}),
+        selectionEmpty: trimmed.length === 0,
+        originalChars: trimmed.length
+      };
+    })()`;
+  }
+  return `(() => {
+    const EXCLUDED_TAGS = new Set([
+      'INPUT', 'TEXTAREA', 'SELECT', 'OPTION', 'BUTTON', 'SCRIPT', 'STYLE',
+      'NOSCRIPT', 'TEMPLATE', 'SVG', 'CANVAS', 'IFRAME', 'OBJECT', 'EMBED', 'HEAD'
+    ]);
+    const BLOCK_TAGS = new Set([
+      'ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'DD', 'DIV', 'DL', 'DT',
+      'FIELDSET', 'FIGCAPTION', 'FIGURE', 'FOOTER', 'FORM', 'H1', 'H2', 'H3',
+      'H4', 'H5', 'H6', 'HEADER', 'HR', 'LI', 'MAIN', 'NAV', 'OL', 'P', 'PRE',
+      'SECTION', 'TABLE', 'TD', 'TH', 'TR', 'UL'
+    ]);
+    const isHiddenElement = (el) => {
+      if (!el || el.nodeType !== 1) return false;
+      if (EXCLUDED_TAGS.has(el.tagName)) return true;
+      if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return true;
+      const ce = el.getAttribute('contenteditable');
+      if (ce === '' || ce === 'true' || ce === 'plaintext-only') return true;
+      const typeAttr = (el.getAttribute('type') || '').toLowerCase();
+      if (typeAttr === 'password' || typeAttr === 'hidden') return true;
+      const acAttr = (el.getAttribute('autocomplete') || '').toLowerCase();
+      if (acAttr.startsWith('cc-') || acAttr === 'current-password' || acAttr === 'new-password' || acAttr === 'one-time-code') return true;
+      try {
+        const cs = window.getComputedStyle(el);
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return true;
+      } catch (_e) {}
+      return false;
+    };
+    const parts = [];
+    let totalLen = 0;
+    const hardScanLimit = ${safeLimit + 4000};
+    const walk = (node) => {
+      if (!node || totalLen >= hardScanLimit) return;
+      if (node.nodeType === 3) {
+        const value = String(node.nodeValue || '').replace(/\\s+/g, ' ').trim();
+        if (value) {
+          parts.push(value);
+          totalLen += value.length + 1;
+        }
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      if (isHiddenElement(node)) return;
+      const isBlock = BLOCK_TAGS.has(node.tagName);
+      if (isBlock && parts.length > 0 && parts[parts.length - 1] !== '\\n') {
+        parts.push('\\n');
+      }
+      const children = node.childNodes;
+      for (let i = 0; i < children.length; i += 1) {
+        walk(children[i]);
+        if (totalLen >= hardScanLimit) break;
+      }
+      if (isBlock && parts.length > 0 && parts[parts.length - 1] !== '\\n') {
+        parts.push('\\n');
+      }
+    };
+    const root = document.body || document.documentElement;
+    if (root) walk(root);
+    const joined = parts
+      .join(' ')
+      .replace(/[ \\t]*\\n[ \\t]*/g, '\\n')
+      .replace(/\\n{3,}/g, '\\n\\n')
+      .trim();
+    return {
+      title: String(document.title || ''),
+      text: joined.slice(0, ${safeLimit + 200}),
+      originalChars: joined.length
+    };
+  })()`;
+}
+
+function sanitizePageContent(raw, options = {}) {
   if (!raw || typeof raw !== 'object') {
     return { ok: false, error: 'Page did not return readable content.' };
   }
-  const urlCheck = validateBrowserNavigationUrl(String(raw.url || ''), { allowBlank: false });
+  const scope = normalizeExtractScope(options.scope ?? raw.scope);
+  const maxChars = clampExtractMaxChars(options.maxChars);
+  const verifiedUrl = options.verifiedUrl || raw.url || '';
+  const urlCheck = validateBrowserNavigationUrl(String(verifiedUrl), { allowBlank: false });
   if (!urlCheck.ok) {
     return { ok: false, error: urlCheck.error || 'Cannot extract content from non-public URL.' };
   }
+  const urlRedacted = redactSensitiveText(urlCheck.url);
   const title = String(raw.title || urlCheck.url).replace(/[\u0000-\u001F\u007F]/g, ' ').trim().slice(0, 240);
-  const cleanedText = String(raw.text || '')
+  const capturedAt = typeof options.capturedAt === 'string' ? options.capturedAt : new Date().toISOString();
+  const tabId = typeof options.tabId === 'string' ? options.tabId : undefined;
+  const navigationRevision =
+    typeof options.navigationRevision === 'number' && Number.isFinite(options.navigationRevision)
+      ? Math.max(0, Math.floor(options.navigationRevision))
+      : undefined;
+
+  if (scope === 'metadata') {
+    return {
+      ok: true,
+      url: urlRedacted.text,
+      title,
+      text: '',
+      textLength: 0,
+      originalChars: 0,
+      truncated: false,
+      scope: 'metadata',
+      tabId,
+      capturedAt,
+      navigationRevision,
+      redactedCount: urlRedacted.redactedCount,
+    };
+  }
+
+  const normalizedText = String(raw.text || '')
     .replace(/\u0000/g, '')
     .replace(/\r\n/g, '\n')
     .replace(/\n{4,}/g, '\n\n\n')
     .trim();
-  const truncated = cleanedText.length > MAX_EXTRACTED_TEXT_CHARS;
-  const text = truncated ? cleanedText.slice(0, MAX_EXTRACTED_TEXT_CHARS) : cleanedText;
+  const textRedacted = redactSensitiveText(normalizedText);
+  const originalChars = Math.max(
+    textRedacted.text.length,
+    Number.isFinite(Number(raw.originalChars)) ? Math.floor(Number(raw.originalChars)) : textRedacted.text.length
+  );
+  const truncated = originalChars > maxChars || textRedacted.text.length > maxChars;
+  const text = truncated ? textRedacted.text.slice(0, maxChars) : textRedacted.text;
+  const selectionEmpty =
+    scope === 'selection' ? Boolean(raw.selectionEmpty || text.length === 0) : undefined;
+
   return {
     ok: true,
-    url: urlCheck.url,
+    url: urlRedacted.text,
     title,
     text,
-    textLength: cleanedText.length,
+    textLength: text.length,
+    originalChars,
     truncated,
+    scope,
+    tabId,
+    capturedAt,
+    navigationRevision,
+    ...(scope === 'selection' ? { selectionEmpty } : {}),
+    redactedCount: urlRedacted.redactedCount + textRedacted.redactedCount,
   };
 }
 
@@ -1006,6 +1199,7 @@ class JarvisBrowserManager extends EventEmitter {
     }
 
     const tabId = `tab-${crypto.randomUUID().slice(0, 8)}`;
+    const nowIso = new Date().toISOString();
     const meta = {
       id: tabId,
       url: target.url,
@@ -1015,7 +1209,9 @@ class JarvisBrowserManager extends EventEmitter {
       canGoForward: false,
       favicon: null,
       error: null,
-      lastUpdatedAt: new Date().toISOString(),
+      lastUpdatedAt: nowIso,
+      navigationRevision: 0,
+      lastNavigatedAt: nowIso,
     };
 
     this.tabMeta.set(tabId, meta);
@@ -1115,6 +1311,37 @@ class JarvisBrowserManager extends EventEmitter {
       meta.title = wc.getTitle() || meta.title;
       syncNavFlags();
       this.recordHistory(meta.url, meta.title);
+      this.emitState();
+    });
+
+    // Never auto-extract on navigation — only bump revision metadata so chat UI can mark context stale.
+    wc.on('did-finish-load', () => {
+      const meta = this.tabMeta.get(tabId);
+      if (!meta) return;
+      const nowIso = new Date().toISOString();
+      meta.loading = false;
+      meta.url = wc.getURL() || meta.url;
+      meta.title = wc.getTitle() || meta.title;
+      meta.navigationRevision = (meta.navigationRevision || 0) + 1;
+      meta.lastNavigatedAt = nowIso;
+      syncNavFlags();
+      this.emitState();
+    });
+
+    wc.on('did-navigate-in-page', (_e, url, isMainFrame) => {
+      if (isMainFrame === false) return;
+      const meta = this.tabMeta.get(tabId);
+      if (!meta) return;
+      const nowIso = new Date().toISOString();
+      if (typeof url === 'string' && url.trim()) {
+        meta.url = url;
+      } else {
+        meta.url = wc.getURL() || meta.url;
+      }
+      meta.title = wc.getTitle() || meta.title;
+      meta.navigationRevision = (meta.navigationRevision || 0) + 1;
+      meta.lastNavigatedAt = nowIso;
+      syncNavFlags();
       this.emitState();
     });
 
@@ -1441,28 +1668,71 @@ class JarvisBrowserManager extends EventEmitter {
     return { ok: true, state: this.getState() };
   }
 
-  async extractActivePageContent() {
-    if (!this.activeTabId) return { ok: false, error: 'No active browser tab.' };
-    const meta = this.tabMeta.get(this.activeTabId);
-    const view = this.views.get(this.activeTabId);
+  async extractActivePageContent(options = {}) {
+    const safeOpts = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+    const scope = normalizeExtractScope(safeOpts.scope);
+    const maxChars = clampExtractMaxChars(safeOpts.maxChars);
+    const targetTabId =
+      typeof safeOpts.tabId === 'string' && safeOpts.tabId.trim()
+        ? safeOpts.tabId.trim()
+        : this.activeTabId;
+    if (!targetTabId) return { ok: false, error: 'No active browser tab.' };
+    const meta = this.tabMeta.get(targetTabId);
+    const view = this.views.get(targetTabId);
     if (!view || !meta) {
-      return { ok: false, error: 'Active browser view is unavailable.' };
+      return { ok: false, error: 'Requested browser tab is unavailable.' };
     }
-    const urlCheck = validateBrowserNavigationUrl(view.webContents.getURL() || meta.url, { allowBlank: false });
+    const wc = view.webContents;
+    const verifiedUrl = (typeof wc.getURL === 'function' ? wc.getURL() : '') || meta.url;
+    const urlCheck = validateBrowserNavigationUrl(verifiedUrl, { allowBlank: false });
     if (!urlCheck.ok) {
       return { ok: false, error: urlCheck.error };
     }
-    try {
-      // Strictly read-only extraction: NEVER reads cookies, storage, passwords, or raw HTML scripts
-      const raw = await view.webContents.executeJavaScript(
-        `(() => ({
-          url: String(window.location.href || ''),
-          title: String(document.title || ''),
-          text: String((document.body && document.body.innerText) || '')
-        }))()`,
-        true
+
+    const capturedAt = new Date().toISOString();
+    const navigationRevision = typeof meta.navigationRevision === 'number' ? meta.navigationRevision : 0;
+
+    // Scope "metadata": return verified tab metadata immediately without executing any JS in the page.
+    if (scope === 'metadata') {
+      const verifiedTitle = (typeof wc.getTitle === 'function' ? wc.getTitle() : '') || meta.title || urlCheck.url;
+      return sanitizePageContent(
+        { url: urlCheck.url, title: verifiedTitle, text: '' },
+        { scope: 'metadata', maxChars, verifiedUrl: urlCheck.url, tabId: targetTabId, capturedAt, navigationRevision }
       );
-      return sanitizePageContent(raw);
+    }
+
+    try {
+      // Strictly read-only extraction in an isolated world (Electron 35) — NEVER reads cookies, storage, passwords, or form values
+      const code = buildReadOnlyExtractionScript(scope, maxChars);
+      let raw;
+      if (typeof wc.executeJavaScriptInIsolatedWorld === 'function') {
+        raw = await wc.executeJavaScriptInIsolatedWorld(
+          ISOLATED_EXTRACTION_WORLD_ID,
+          [{ code }],
+          true
+        );
+      } else {
+        raw = await wc.executeJavaScript(code, true);
+      }
+      // Always override returned URL with verified webContents.getURL()
+      const postUrl = (typeof wc.getURL === 'function' ? wc.getURL() : '') || urlCheck.url;
+      const postUrlCheck = validateBrowserNavigationUrl(postUrl, { allowBlank: false });
+      if (!postUrlCheck.ok) {
+        return { ok: false, error: postUrlCheck.error };
+      }
+      const fallbackTitle = (typeof wc.getTitle === 'function' ? wc.getTitle() : '') || meta.title || postUrlCheck.url;
+      const mergedRaw =
+        raw && typeof raw === 'object'
+          ? { ...raw, url: postUrlCheck.url, title: raw.title || fallbackTitle }
+          : null;
+      return sanitizePageContent(mergedRaw, {
+        scope,
+        maxChars,
+        verifiedUrl: postUrlCheck.url,
+        tabId: targetTabId,
+        capturedAt,
+        navigationRevision,
+      });
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : 'Unable to read active page text.' };
     }
@@ -1507,6 +1777,10 @@ module.exports = {
   sanitizeSearchEngineName,
   resolveAddressInput,
   sanitizeDownloadFilename,
+  redactSensitiveText,
+  normalizeExtractScope,
+  clampExtractMaxChars,
+  buildReadOnlyExtractionScript,
   sanitizePageContent,
   JarvisBrowserManager,
 };

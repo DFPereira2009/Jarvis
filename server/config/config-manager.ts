@@ -67,6 +67,9 @@ function deepMergeConfig(target: JarvisConfig, patch: Partial<JarvisConfig>): Ja
           homeUrl: target.browser?.homeUrl ?? 'https://duckduckgo.com',
           searchEngineUrl: target.browser?.searchEngineUrl ?? 'https://duckduckgo.com/?q={query}',
           persistSession: target.browser?.persistSession ?? true,
+          contextSharingDefault: target.browser?.contextSharingDefault ?? 'ask',
+          maxContextChars: target.browser?.maxContextChars ?? 12000,
+          autoRefreshLocal: target.browser?.autoRefreshLocal ?? false,
           ...(patch.browser ?? {}),
         }
       : undefined,

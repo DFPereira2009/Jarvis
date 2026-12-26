@@ -25,9 +25,81 @@ export function normalizeTagToVersion(tagOrVersion) {
   return cleaned;
 }
 
-export function isPrereleaseVersion(version) {
+export function classifyReleaseChannel(version) {
   const norm = normalizeTagToVersion(version);
-  return norm.includes('-');
+  const dashIdx = norm.indexOf('-');
+  if (dashIdx === -1) {
+    return {
+      channel: 'stable',
+      label: 'Stable',
+      badge: '🌟 Stable Release',
+      isPrerelease: false,
+      makeLatest: true,
+    };
+  }
+
+  const prereleaseTag = norm.slice(dashIdx + 1).toLowerCase();
+  if (/^alpha(?:[.-]|$)/.test(prereleaseTag)) {
+    return {
+      channel: 'alpha',
+      label: 'Alpha',
+      badge: '🧪 Alpha (Pre-release)',
+      isPrerelease: true,
+      makeLatest: false,
+    };
+  }
+  if (/^beta(?:[.-]|$)/.test(prereleaseTag)) {
+    return {
+      channel: 'beta',
+      label: 'Beta',
+      badge: '🧪 Beta (Pre-release)',
+      isPrerelease: true,
+      makeLatest: false,
+    };
+  }
+  if (/^rc(?:[.-]|$)/.test(prereleaseTag)) {
+    return {
+      channel: 'rc',
+      label: 'Release Candidate (RC)',
+      badge: '🔎 Release Candidate (RC — Pre-release)',
+      isPrerelease: true,
+      makeLatest: false,
+    };
+  }
+  return {
+    channel: 'prerelease',
+    label: 'Pre-release',
+    badge: '🧪 Pre-release (Preview Build)',
+    isPrerelease: true,
+    makeLatest: false,
+  };
+}
+
+export function assertReleaseChannelMatches(version, explicitChannel) {
+  const classified = classifyReleaseChannel(version);
+  if (!explicitChannel) return classified;
+  const normalizedExpected = String(explicitChannel).trim().toLowerCase();
+  const allowed = new Set(['alpha', 'beta', 'rc', 'prerelease', 'stable']);
+  if (!allowed.has(normalizedExpected)) {
+    throw new Error(
+      `Invalid release channel "${explicitChannel}". Expected one of: alpha, beta, rc, prerelease, stable.`
+    );
+  }
+  if (normalizedExpected === 'stable' && classified.isPrerelease) {
+    throw new Error(
+      `Refusing to classify pre-release version "${normalizeTagToVersion(version)}" (${classified.label}) as Stable.`
+    );
+  }
+  if (normalizedExpected !== classified.channel) {
+    throw new Error(
+      `Explicit release channel "${normalizedExpected}" does not match version "${normalizeTagToVersion(version)}" (classified as "${classified.channel}").`
+    );
+  }
+  return classified;
+}
+
+export function isPrereleaseVersion(version) {
+  return classifyReleaseChannel(version).isPrerelease;
 }
 
 export function assertReleaseVersionsMatch({ rootVersion, electronVersion, tagOrVersion }) {
@@ -132,6 +204,10 @@ export function verifyRequiredUpdaterArtifacts(installerDir, version) {
     if (!fs.existsSync(full)) {
       throw new Error(`Missing required Windows release artifact: ${name}`);
     }
+    const stat = fs.statSync(full);
+    if (!stat.isFile() || stat.size === 0) {
+      throw new Error(`Required Windows release artifact is empty: ${name}`);
+    }
   }
   const latestYmlRaw = fs.readFileSync(path.join(installerDir, 'latest.yml'), 'utf-8');
   const ymlVersionMatch = latestYmlRaw.match(/^version:\s*['"]?([^'"\r\n]+)['"]?/m);
@@ -146,6 +222,12 @@ export function verifyRequiredUpdaterArtifacts(installerDir, version) {
   const blockmaps = fs.readdirSync(installerDir).filter((f) => f.endsWith('.blockmap'));
   if (blockmaps.length === 0) {
     throw new Error(`Missing required electron-updater blockmap artifact (*.blockmap) in ${installerDir}`);
+  }
+  for (const bm of blockmaps) {
+    const stat = fs.statSync(path.join(installerDir, bm));
+    if (!stat.isFile() || stat.size === 0) {
+      throw new Error(`electron-updater blockmap artifact is empty: ${bm}`);
+    }
   }
   return { expectedSetup, expectedPortable, blockmaps };
 }
@@ -182,7 +264,7 @@ export function parseChangelogSection(changelogText, version) {
   return { heading: headingLine, body };
 }
 
-export function verifySha256Sums(installerDir) {
+export function verifySha256Sums(installerDir, options = {}) {
   const sumsPath = path.join(installerDir, 'SHA256SUMS.txt');
   if (!fs.existsSync(sumsPath)) {
     throw new Error(`Missing checksum file: ${sumsPath}`);
@@ -193,6 +275,7 @@ export function verifySha256Sums(installerDir) {
   }
 
   const entries = [];
+  const seenFiles = new Set();
   for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -202,9 +285,26 @@ export function verifySha256Sums(installerDir) {
     }
     const expectedHash = match[1].toLowerCase();
     const filename = match[2].trim();
+    if (
+      !filename ||
+      filename.includes('..') ||
+      filename.includes('/') ||
+      filename.includes('\\') ||
+      path.basename(filename) !== filename
+    ) {
+      throw new Error(`Unsafe filename in SHA256SUMS.txt: "${filename}"`);
+    }
+    if (seenFiles.has(filename)) {
+      throw new Error(`Duplicate entry in SHA256SUMS.txt: "${filename}"`);
+    }
+    seenFiles.add(filename);
     const filePath = path.join(installerDir, filename);
     if (!fs.existsSync(filePath)) {
       throw new Error(`Artifact listed in SHA256SUMS.txt is missing: ${filePath}`);
+    }
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size === 0) {
+      throw new Error(`Artifact listed in SHA256SUMS.txt is empty: ${filename}`);
     }
     const actualHash = crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
     if (actualHash !== expectedHash) {
@@ -212,7 +312,7 @@ export function verifySha256Sums(installerDir) {
         `SHA-256 mismatch for ${filename}: expected ${expectedHash}, got ${actualHash}`
       );
     }
-    const sizeMb = (fs.statSync(filePath).size / (1024 * 1024)).toFixed(2);
+    const sizeMb = (stat.size / (1024 * 1024)).toFixed(2);
     entries.push({ filename, sha256: expectedHash, sizeMb });
   }
 
@@ -220,7 +320,35 @@ export function verifySha256Sums(installerDir) {
     throw new Error('No verifiable checksum entries found in SHA256SUMS.txt.');
   }
 
+  if (Array.isArray(options.expectedFiles)) {
+    for (const expectedName of options.expectedFiles) {
+      if (!seenFiles.has(expectedName)) {
+        throw new Error(`Expected release artifact missing from SHA256SUMS.txt: ${expectedName}`);
+      }
+    }
+  }
+
   return { raw, entries };
+}
+
+const RELEASE_NOTES_SECRET_PATTERNS = [
+  { id: 'github-token', re: /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/ },
+  { id: 'api-key', re: /\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{20,}|nvapi-[A-Za-z0-9_-]{16,}|tvly-[A-Za-z0-9_-]{16,}|BSA_[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b/ },
+  { id: 'bearer-token', re: /\bBearer\s+[A-Za-z0-9._\-+=/]{20,}\b/i },
+  { id: 'private-key', re: /-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----/ },
+  { id: 'personal-windows-path', re: /[A-Za-z]:[\\/]Users[\\/](?!Public[\\/]|Default[\\/]|<[^>]+>[\\/])[^\\/\s`"']+[\\/]/i },
+];
+
+export function assertNoSecretsInReleaseNotes(markdownText) {
+  const text = String(markdownText || '');
+  for (const rule of RELEASE_NOTES_SECRET_PATTERNS) {
+    if (rule.re.test(text)) {
+      throw new Error(
+        `Release notes failed secret/PII safety check (matched rule: ${rule.id}). Remove sensitive data before publishing.`
+      );
+    }
+  }
+  return true;
 }
 
 export function buildReleaseNotes({
@@ -232,12 +360,15 @@ export function buildReleaseNotes({
   builtAt = null,
   gitSha = null,
 }) {
-  const isPrerelease = isPrereleaseVersion(version);
+  const channelInfo = classifyReleaseChannel(version);
+  const { isPrerelease, channel, label, badge } = channelInfo;
   const setupFilename = `Jarvis-Setup-${version}-x64.exe`;
   const portableFilename = `Jarvis-Portable-${version}-x64.exe`;
 
   const metaPayload = {
     version,
+    channel,
+    isPrerelease,
     buildId: buildId || null,
     builtAt: builtAt || null,
     gitSha: gitSha || null,
@@ -247,10 +378,16 @@ export function buildReleaseNotes({
 
   const sections = [
     `<!-- jarvis-release-meta:${JSON.stringify(metaPayload)} -->`,
-    `## Jarvis v${version} ${isPrerelease ? '(Pre-release)' : '— Windows Desktop Release'}`,
+    `## Jarvis v${version} ${isPrerelease ? `(${label})` : '— Windows Desktop Release'}`,
     '',
-    `> **Release Channel:** ${isPrerelease ? '🧪 Pre-release (Preview Build)' : '🌟 Stable Release'}`,
+    `> **Release Channel:** ${badge}`,
     ...(buildId ? [`> **Build ID:** \`${buildId}\`${builtAt ? ` · **Built:** \`${builtAt}\`` : ''}`] : []),
+    ...(isPrerelease
+      ? [
+          '',
+          `> **Pre-release Notice:** This is a **${label}** build intended for early testing and feedback. It is **not** marked as the latest Stable release.`,
+        ]
+      : []),
     '',
     '### Quick Windows Downloads (No Node.js, Git, or Python Required)',
     '',
@@ -268,6 +405,13 @@ export function buildReleaseNotes({
     '### What’s Included',
     '',
     changelogBody,
+    '',
+    '### System Requirements & Limitations',
+    '',
+    '- **OS & Architecture:** Windows 10 / 11 (64-bit x64).',
+    '- **End-user prerequisites:** None — Node.js, Git, and Python are not required.',
+    '- **Local & Cloud AI:** Local models run optionally via an external Ollama installation (memory/VRAM requirements depend on the chosen model). Cloud providers (OpenRouter, NVIDIA NIM, Google Gemini) require your own API keys configured inside Jarvis.',
+    '- **Browser & Hardware:** Embedded browser context extraction and native Windows audio controls run inside the Windows desktop app; web-preview builds have reduced OS integration.',
   ];
 
   if (checksumsRaw) {
@@ -282,17 +426,21 @@ export function buildReleaseNotes({
       'Verify on Windows PowerShell:',
       '```powershell',
       `Get-FileHash .\\${setupFilename} -Algorithm SHA256`,
+      `Get-FileHash .\\${portableFilename} -Algorithm SHA256`,
       '```'
     );
   }
 
-  return `${sections.join('\n')}\n`;
+  const markdown = `${sections.join('\n')}\n`;
+  assertNoSecretsInReleaseNotes(markdown);
+  return markdown;
 }
 
 function parseArgs(argv) {
   const parsed = {
     tag: null,
     version: null,
+    channel: null,
     minVersion: null,
     publishedTags: null,
     out: path.join(ROOT_DIR, 'electron', 'dist-installer', 'release-notes.md'),
@@ -309,6 +457,8 @@ function parseArgs(argv) {
       parsed.tag = argv[++i];
     } else if (arg === '--version' && argv[i + 1]) {
       parsed.version = argv[++i];
+    } else if (arg === '--channel' && argv[i + 1]) {
+      parsed.channel = argv[++i];
     } else if (arg === '--min-version' && argv[i + 1]) {
       parsed.minVersion = argv[++i];
     } else if (arg === '--published-tags' && argv[i + 1]) {
@@ -333,8 +483,8 @@ function parseArgs(argv) {
   return parsed;
 }
 
-function readEmbeddedBuildInfo() {
-  const electronInfoPath = path.join(ROOT_DIR, 'electron', 'build-info.json');
+function readEmbeddedBuildInfo(rootDir = ROOT_DIR) {
+  const electronInfoPath = path.join(rootDir, 'electron', 'build-info.json');
   if (fs.existsSync(electronInfoPath)) {
     try {
       const parsed = JSON.parse(fs.readFileSync(electronInfoPath, 'utf-8'));
@@ -350,7 +500,7 @@ function readEmbeddedBuildInfo() {
       // Fallback to TS generated module regex
     }
   }
-  const genPath = path.join(ROOT_DIR, 'src', 'shared', 'build-info.generated.ts');
+  const genPath = path.join(rootDir, 'src', 'shared', 'build-info.generated.ts');
   if (fs.existsSync(genPath)) {
     const raw = fs.readFileSync(genPath, 'utf-8');
     return {
@@ -363,19 +513,22 @@ function readEmbeddedBuildInfo() {
   return { version: null, buildId: null, builtAt: null, gitSha: null };
 }
 
-export function runPrepareReleaseNotes(argv = process.argv.slice(2)) {
+export function runPrepareReleaseNotes(argv = process.argv.slice(2), options = {}) {
+  const rootDir = options.rootDir ? path.resolve(options.rootDir) : ROOT_DIR;
   const opts = parseArgs(argv);
-  const rootPkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf-8'));
+  const rootPkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf-8'));
   const electronPkg = JSON.parse(
-    fs.readFileSync(path.join(ROOT_DIR, 'electron', 'package.json'), 'utf-8')
+    fs.readFileSync(path.join(rootDir, 'electron', 'package.json'), 'utf-8')
   );
-  const changelog = fs.readFileSync(path.join(ROOT_DIR, 'CHANGELOG.md'), 'utf-8');
+  const changelog = fs.readFileSync(path.join(rootDir, 'CHANGELOG.md'), 'utf-8');
 
   const version = assertReleaseVersionsMatch({
     rootVersion: rootPkg.version,
     electronVersion: electronPkg.version,
     tagOrVersion: opts.tag || opts.version,
   });
+
+  const channelInfo = assertReleaseChannelMatches(version, opts.channel);
 
   if (opts.minVersion) {
     assertVersionNotLowerThan(version, opts.minVersion);
@@ -388,21 +541,24 @@ export function runPrepareReleaseNotes(argv = process.argv.slice(2)) {
     });
   }
 
-  const embeddedBuild = readEmbeddedBuildInfo();
+  const embeddedBuild = readEmbeddedBuildInfo(rootDir);
   const buildId = embeddedBuild.version === version ? embeddedBuild.buildId : null;
   const builtAt = embeddedBuild.version === version ? embeddedBuild.builtAt : null;
   const gitSha = embeddedBuild.version === version ? embeddedBuild.gitSha : null;
 
   const { body } = parseChangelogSection(changelog, version);
-  const isPrerelease = isPrereleaseVersion(version);
+  const setupFile = `Jarvis-Setup-${version}-x64.exe`;
+  const portableFile = `Jarvis-Portable-${version}-x64.exe`;
 
   let checksumsRaw = null;
   if (!opts.skipArtifacts) {
+    let expectedFiles = null;
     if (opts.requireUpdaterMetadata) {
       const checked = verifyRequiredUpdaterArtifacts(opts.installerDir, version);
+      expectedFiles = [checked.expectedSetup, checked.expectedPortable];
       console.log(`==> Verified required updater artifacts (latest.yml + ${checked.blockmaps.length} blockmap file(s)).`);
     }
-    const verified = verifySha256Sums(opts.installerDir);
+    const verified = verifySha256Sums(opts.installerDir, { expectedFiles });
     checksumsRaw = verified.raw;
     console.log(`==> Verified ${verified.entries.length} release binary checksum(s).`);
   } else {
@@ -430,17 +586,21 @@ export function runPrepareReleaseNotes(argv = process.argv.slice(2)) {
     gitSha,
     platform: 'win32',
     arch: 'x64',
-    isPrerelease,
-    channel: isPrerelease ? 'prerelease' : 'stable',
+    isPrerelease: channelInfo.isPrerelease,
+    makeLatest: channelInfo.makeLatest,
+    channel: channelInfo.channel,
+    channelLabel: channelInfo.label,
     signedStatus: opts.signedStatus,
-    setupFile: `Jarvis-Setup-${version}-x64.exe`,
-    portableFile: `Jarvis-Portable-${version}-x64.exe`,
+    setupFile,
+    portableFile,
+    checksumFile: 'SHA256SUMS.txt',
+    updaterMetadataFile: 'latest.yml',
     releaseNotesPath: opts.out,
   };
   fs.mkdirSync(path.dirname(opts.envOut), { recursive: true });
   fs.writeFileSync(opts.envOut, `${JSON.stringify(metadata, null, 2)}\n`, 'utf-8');
 
-  console.log(`==> Wrote GitHub Release notes for v${version} (${metadata.channel}) to ${path.relative(ROOT_DIR, opts.out)}`);
+  console.log(`==> Wrote GitHub Release notes for v${version} (${metadata.channelLabel}) to ${path.relative(rootDir, opts.out)}`);
   return metadata;
 }
 

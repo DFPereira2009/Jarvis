@@ -29,7 +29,7 @@ import { AuthGate } from './components/AuthGate';
 import { AgentEmblem } from './components/AgentEmblem';
 import { AppSidebar } from './components/AppSidebar';
 import { BrowserView, type ActiveAiContextSummary } from './components/BrowserView';
-import { ChatView, type PendingBrowserPageContext } from './components/ChatView';
+import { ChatView } from './components/ChatView';
 import { IntegrationsView } from './components/IntegrationsView';
 import { JarvisHud } from './components/JarvisHud';
 import { DashboardView } from './components/DashboardView';
@@ -45,7 +45,18 @@ import { SettingsView } from './components/SettingsView';
 import { OnboardingWizard } from './components/OnboardingWizard';
 import { AndroidCompanionView } from './components/AndroidCompanionView';
 import { PWAInstallButton } from './components/PWAInstallButton';
-import type { AppUpdateState, WorkspaceTab } from './shared/types';
+import type {
+  AppUpdateState,
+  BrowserContextMode,
+  BrowserContextScope,
+  JarvisBrowserState,
+  WorkspaceTab,
+} from './shared/types';
+import {
+  evaluateBrowserContextFreshness,
+  type PendingBrowserPageContext,
+} from './utils/browserContext';
+import type { ChatConsentChallengeState } from './components/ChatView';
 
 export default function App() {
   const {
@@ -103,13 +114,19 @@ export default function App() {
   );
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [pendingBrowserUrl, setPendingBrowserUrl] = useState<string | null>(null);
+  const [browserState, setBrowserState] = useState<JarvisBrowserState | null>(null);
   const [pendingBrowserContext, setPendingBrowserContext] =
     useState<PendingBrowserPageContext | null>(null);
+  const [browserContextNotice, setBrowserContextNotice] = useState<string | null>(null);
+  const [autoRefreshLocal, setAutoRefreshLocal] = useState<boolean>(false);
+  const [chatConsentChallenge, setChatConsentChallenge] =
+    useState<ChatConsentChallengeState | null>(null);
   const [settingsInitialTab, setSettingsInitialTab] = useState<'system' | 'security' | 'browser' | 'updates' | undefined>(undefined);
   const [updateState, setUpdateState] = useState<AppUpdateState | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
   const mainRef = useRef<HTMLElement | null>(null);
   const [clock, setClock] = useState(new Date());
+  const autoRefreshInFlightRef = useRef(false);
 
   const setActiveTab = useCallback((tab: WorkspaceTab) => {
     setActiveTabState(tab);
@@ -154,6 +171,34 @@ export default function App() {
       typeof bridge.onUpdateStateChange === 'function'
         ? bridge.onUpdateStateChange((next) => {
             if (active && next) setUpdateState(next);
+          })
+        : () => {};
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof configSnapshot?.config.browser?.autoRefreshLocal === 'boolean') {
+      setAutoRefreshLocal(configSnapshot.config.browser.autoRefreshLocal);
+    }
+  }, [configSnapshot?.config.browser?.autoRefreshLocal]);
+
+  useEffect(() => {
+    const bridge = typeof window !== 'undefined' ? window.jarvisDesktop : undefined;
+    if (!bridge || typeof bridge.browserGetState !== 'function') return;
+    let active = true;
+    bridge
+      .browserGetState()
+      .then((next) => {
+        if (active && next) setBrowserState(next);
+      })
+      .catch(() => {});
+    const unsubscribe =
+      typeof bridge.onBrowserStateChange === 'function'
+        ? bridge.onBrowserStateChange((next) => {
+            if (active && next) setBrowserState(next);
           })
         : () => {};
     return () => {
@@ -263,6 +308,108 @@ export default function App() {
     void handleVoiceCommand(cmd);
   });
 
+  const extractContextFromActiveTab = useCallback(
+    async (
+      scope: BrowserContextScope = 'page',
+      mode: BrowserContextMode = pendingBrowserContext?.mode ?? 'one_shot',
+      explicitTabId?: string
+    ) => {
+      const policy = configSnapshot?.config.browser?.contextSharingDefault ?? 'ask';
+      if (policy === 'off') {
+        setBrowserContextNotice('A partilha de contexto do navegador está desativada nas Definições.');
+        return;
+      }
+      const bridge = typeof window !== 'undefined' ? window.jarvisDesktop : undefined;
+      if (!bridge?.browserExtractActivePage) {
+        setBrowserContextNotice(
+          'A extração direta do separador está disponível apenas na aplicação Desktop Electron. Abra o separador Browser para partilhar em modo web preview.'
+        );
+        return;
+      }
+      const maxChars = Math.max(
+        1000,
+        Math.min(48_000, Number(configSnapshot?.config.browser?.maxContextChars ?? 12_000))
+      );
+      const res = await bridge.browserExtractActivePage({
+        scope,
+        tabId: explicitTabId ?? browserState?.activeTabId ?? undefined,
+        maxChars,
+      });
+      if (!res.ok) {
+        setBrowserContextNotice(res.error || 'Não foi possível extrair o conteúdo da página.');
+        return;
+      }
+      if (scope === 'selection' && (res.selectionEmpty || !res.text?.trim())) {
+        setBrowserContextNotice(
+          'Nenhum texto selecionado na página aberta. Selecione texto no navegador ou mude o âmbito para "Página inteira".'
+        );
+        return;
+      }
+      setBrowserContextNotice(
+        res.truncated
+          ? `Conteúdo truncado ao limite configurado (${maxChars.toLocaleString()} carateres).`
+          : null
+      );
+      setPendingBrowserContext({
+        url: res.url!,
+        title: res.title || res.url!,
+        text: res.text || '',
+        truncated: Boolean(res.truncated),
+        originalChars: res.originalChars,
+        scope: res.scope ?? scope,
+        mode,
+        tabId: res.tabId ?? explicitTabId ?? browserState?.activeTabId ?? undefined,
+        capturedAt: res.capturedAt ?? new Date().toISOString(),
+        navigationRevision: res.navigationRevision,
+        redactedCount: res.redactedCount,
+        stale: false,
+      });
+    },
+    [
+      browserState?.activeTabId,
+      configSnapshot?.config.browser?.contextSharingDefault,
+      configSnapshot?.config.browser?.maxContextChars,
+      pendingBrowserContext?.mode,
+    ]
+  );
+
+  // Detect tab switch, URL change, reload, SPA navigation, or title update.
+  // Never auto-refresh for cloud providers; local auto-refresh only when user explicitly opted in AND mode is linked.
+  useEffect(() => {
+    if (!pendingBrowserContext || !browserState || !state) return;
+    const rc = state.routingConfig;
+    const routed = selectModelRoute('status', state.models, rc, {
+      hasImage: false,
+      consentGranted: rc.cloudEnabled,
+    });
+    const currentProvider: 'ollama' | 'cloud' = routed.provider === 'cloud' ? 'cloud' : 'ollama';
+    const evaluation = evaluateBrowserContextFreshness({
+      attached: pendingBrowserContext,
+      browserState,
+      provider: currentProvider,
+      autoRefreshLocal,
+    });
+    if (evaluation.changed) {
+      setPendingBrowserContext(evaluation.nextContext);
+    }
+    if (evaluation.shouldAutoRefreshLocal && !autoRefreshInFlightRef.current) {
+      autoRefreshInFlightRef.current = true;
+      void extractContextFromActiveTab(
+        pendingBrowserContext.scope ?? 'page',
+        'linked',
+        browserState.activeTabId ?? undefined
+      ).finally(() => {
+        autoRefreshInFlightRef.current = false;
+      });
+    }
+  }, [
+    autoRefreshLocal,
+    browserState,
+    extractContextFromActiveTab,
+    pendingBrowserContext,
+    state,
+  ]);
+
   const handleSend = useCallback(
     async (
       text: string,
@@ -281,6 +428,21 @@ export default function App() {
         ...opts,
         agentId: opts?.agentId ?? selectedAgentIdRef.current,
       });
+      if ('browserContextNotice' in res && res.browserContextNotice) {
+        setBrowserContextNotice(res.browserContextNotice);
+      }
+      if ('consentChallenge' in res && res.consentChallenge && opts?.source !== 'voice') {
+        setChatConsentChallenge({
+          text,
+          consentToken: res.consentChallenge.consentToken,
+          expiresAt: res.consentChallenge.expiresAt,
+          sensitiveCategories: res.consentChallenge.sensitiveCategories,
+          reason: res.consentChallenge.reason,
+          browserContext: opts?.browserContext,
+        });
+      } else if (!('consentChallenge' in res && res.consentChallenge) && opts?.consentToken) {
+        setChatConsentChallenge(null);
+      }
       if (
         opts?.source === 'voice' &&
         res.message?.text &&
@@ -703,9 +865,14 @@ export default function App() {
             onConsumePendingUrl={() => setPendingBrowserUrl(null)}
             defaultHomeUrl={configSnapshot?.config.browser?.homeUrl}
             defaultSearchEngineUrl={configSnapshot?.config.browser?.searchEngineUrl}
+            contextSharingDefault={configSnapshot?.config.browser?.contextSharingDefault ?? 'ask'}
+            maxContextChars={configSnapshot?.config.browser?.maxContextChars ?? 12_000}
             externalIntegrationsAuthorized={Boolean(configSnapshot?.config.permissions.externalIntegrationsAuthorized)}
             activeAiInfo={activeAiInfo}
-            onAskJarvisWithPage={handleAskJarvisWithPage}
+            onAskJarvisWithPage={(payload) => {
+              setBrowserContextNotice(null);
+              handleAskJarvisWithPage(payload);
+            }}
             onOpenSecuritySettings={() => {
               setSettingsInitialTab('security');
               setActiveTab('settings');
@@ -725,8 +892,65 @@ export default function App() {
             activeAgentId={activeAgent.id}
             activeAgentName={activeAgent.name}
             activeAiInfo={activeAiInfo}
+            browserState={browserState}
             browserContext={pendingBrowserContext}
-            onClearBrowserContext={() => setPendingBrowserContext(null)}
+            browserContextNotice={browserContextNotice}
+            contextSharingDefault={configSnapshot?.config.browser?.contextSharingDefault ?? 'ask'}
+            autoRefreshLocal={autoRefreshLocal}
+            consentChallenge={chatConsentChallenge}
+            onAttachActivePage={(scope) => extractContextFromActiveTab(scope ?? 'page', pendingBrowserContext?.mode ?? 'one_shot')}
+            onRefreshBrowserContext={(scope) => extractContextFromActiveTab(scope ?? pendingBrowserContext?.scope ?? 'page', pendingBrowserContext?.mode ?? 'one_shot')}
+            onChangeBrowserContextScope={(scope) => extractContextFromActiveTab(scope, pendingBrowserContext?.mode ?? 'one_shot')}
+            onChangeBrowserContextMode={(mode) => {
+              setPendingBrowserContext((prev) => (prev ? { ...prev, mode } : null));
+            }}
+            onToggleAutoRefreshLocal={(enabled) => {
+              setAutoRefreshLocal(enabled);
+              void apiFetch('/api/config', {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  patch: {
+                    browser: {
+                      homeUrl: configSnapshot?.config.browser?.homeUrl ?? 'https://duckduckgo.com',
+                      searchEngineUrl:
+                        configSnapshot?.config.browser?.searchEngineUrl ?? 'https://duckduckgo.com/?q={query}',
+                      persistSession: configSnapshot?.config.browser?.persistSession ?? true,
+                      contextSharingDefault: configSnapshot?.config.browser?.contextSharingDefault ?? 'ask',
+                      maxContextChars: configSnapshot?.config.browser?.maxContextChars ?? 12_000,
+                      autoRefreshLocal: enabled,
+                    },
+                  },
+                  overrideKeys: ['browser.autoRefreshLocal'],
+                }),
+              })
+                .then(() => refreshConfig())
+                .catch(() => {});
+            }}
+            onClearBrowserContext={() => {
+              setPendingBrowserContext(null);
+              setBrowserContextNotice(null);
+            }}
+            onAuthorizeConsent={async () => {
+              if (!chatConsentChallenge) return;
+              const pending = chatConsentChallenge;
+              setChatConsentChallenge(null);
+              await handleSend(pending.text, {
+                source: 'desktop',
+                consentToken: pending.consentToken,
+                browserContext: pending.browserContext,
+              });
+            }}
+            onDenyConsent={async () => {
+              if (!chatConsentChallenge) return;
+              const pending = chatConsentChallenge;
+              setChatConsentChallenge(null);
+              await handleSend(pending.text, {
+                source: 'desktop',
+                consentDenied: true,
+                browserContext: pending.browserContext,
+              });
+            }}
             onSend={async (text, opts) => {
               await handleSend(text, { source: 'desktop', browserContext: opts?.browserContext });
             }}

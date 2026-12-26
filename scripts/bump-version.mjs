@@ -176,6 +176,20 @@ export function runBumpVersion(argv = process.argv.slice(2), options = {}) {
     electronPkg.version = nextVersion;
     fs.writeFileSync(rootPkgPath, `${JSON.stringify(rootPkg, null, 2)}\n`, 'utf8');
     fs.writeFileSync(electronPkgPath, `${JSON.stringify(electronPkg, null, 2)}\n`, 'utf8');
+    for (const relLock of [
+      'package-lock.json',
+      path.join('electron', 'package-lock.json'),
+      path.join('electron', 'server-runtime', 'package-lock.json'),
+    ]) {
+      const lockPath = path.join(rootDir, relLock);
+      if (!fs.existsSync(lockPath)) continue;
+      const lockJson = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      lockJson.version = nextVersion;
+      if (lockJson.packages && lockJson.packages['']) {
+        lockJson.packages[''].version = nextVersion;
+      }
+      fs.writeFileSync(lockPath, `${JSON.stringify(lockJson, null, 2)}\n`, 'utf8');
+    }
     fs.writeFileSync(changelogPath, nextChangelog, 'utf8');
     generateBuildInfo({ rootDir, writeFile: true });
   }

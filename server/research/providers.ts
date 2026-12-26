@@ -6,7 +6,10 @@ import type {
   SearchProviderOptions,
 } from '../../src/shared/types';
 import { MemoryDatabase } from '../memory/db';
-import { isCurrentNewsQuery } from './decision';
+import {
+  isCurrentNewsQuery,
+  isTimeSensitiveForWikipediaExclusion,
+} from './decision';
 import {
   sanitizeLangSearchOptions,
   searchLangSearch,
@@ -51,16 +54,89 @@ export interface SearchProviderAdapter {
   >;
 }
 
+const SAFE_WIKI_LANGS = new Set([
+  'en', 'pt', 'es', 'fr', 'de', 'it', 'nl', 'pl', 'ru', 'ja', 'zh', 'sv', 'da', 'no', 'fi', 'ca', 'cs', 'ro',
+]);
+
+export function redactProviderSecrets(text: string): string {
+  return String(text || '')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, 'Bearer [REDACTED]')
+    .replace(/\b(api[_-]?key|token|access[_-]?token|key|subscription[_-]?token)=([^&\s"']+)/gi, '$1=[REDACTED]')
+    .replace(/\b(sk-[A-Za-z0-9_-]{10,}|AIza[0-9A-Za-z_-]{16,}|ghp_[A-Za-z0-9]{16,}|tvly-[A-Za-z0-9_-]{10,}|BSA[A-Za-z0-9_-]{10,})\b/g, '[REDACTED]')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+async function readErrorBodySnippet(resp: Response, maxChars = 220): Promise<string> {
+  try {
+    const raw = await resp.text();
+    if (!raw) return '';
+    // Strip HTML tags lightly if an error page was returned
+    const stripped = raw.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ');
+    const cleaned = redactProviderSecrets(stripped);
+    return cleaned.slice(0, maxChars);
+  } catch {
+    return '';
+  }
+}
+
+export function resolveLanguageCode(raw?: string): string | null {
+  const clean = String(raw || '').trim();
+  if (!clean) return null;
+  const m = clean.match(/^([A-Za-z]{2})(?:[-_]([A-Za-z]{2}))?/);
+  return m ? m[1].toLowerCase() : null;
+}
+
+export function resolveCountryCode(country?: string, locale?: string): string | null {
+  const direct = String(country || '').trim();
+  if (/^[A-Za-z]{2}$/.test(direct)) return direct.toUpperCase();
+  const fromLocale = String(locale || '').trim().match(/[-_]([A-Za-z]{2})\b/);
+  return fromLocale ? fromLocale[1].toUpperCase() : null;
+}
+
+function mapFreshnessToTimeRange(freshness?: SearchProviderOptions['freshness']): 'day' | 'week' | 'month' | 'year' | undefined {
+  if (freshness === 'oneDay') return 'day';
+  if (freshness === 'oneWeek') return 'week';
+  if (freshness === 'oneMonth') return 'month';
+  if (freshness === 'oneYear') return 'year';
+  return undefined;
+}
+
+function mapFreshnessToBraveParam(freshness?: SearchProviderOptions['freshness']): 'pd' | 'pw' | 'pm' | 'py' | undefined {
+  if (freshness === 'oneDay') return 'pd';
+  if (freshness === 'oneWeek') return 'pw';
+  if (freshness === 'oneMonth') return 'pm';
+  if (freshness === 'oneYear') return 'py';
+  return undefined;
+}
+
 export function classifyResearchError(params: {
   status?: number;
   message?: string;
   notConfigured?: boolean;
   aborted?: boolean;
+  providerId?: SearchProviderId | string;
 }): ResearchErrorCode {
   if (params.notConfigured) return 'missing_key';
   const msg = String(params.message || '').toLowerCase();
+  if (msg.includes('cancelled by user') || msg.includes('research cancelled')) {
+    return 'cancelled';
+  }
   if (params.aborted || msg.includes('timed out') || msg.includes('timeout') || msg.includes('abort')) {
     return 'timeout';
+  }
+  if (msg.includes('endpoint not configured') || msg.includes('missing endpoint')) {
+    return 'missing_endpoint';
+  }
+  if (msg.includes('invalid searxng url') || msg.includes('metadata addresses are blocked') || msg.includes('invalid endpoint')) {
+    return 'invalid_endpoint';
+  }
+  // SearXNG HTTP 403 is often caused by disabled JSON output format rather than bad credentials
+  if (params.providerId === 'searxng' && params.status === 403) {
+    if (/unauthorized|invalid token|invalid api key|bad token|auth(?:entication)? failed/i.test(msg)) {
+      return 'auth_failed';
+    }
+    return 'service_error';
   }
   if (params.status === 401 || params.status === 403 || msg.includes('invalid api key') || msg.includes('unauthorized') || msg.includes('forbidden')) {
     return 'auth_failed';
@@ -74,10 +150,21 @@ export function classifyResearchError(params: {
   if (msg.includes('not configured') || msg.includes('api key is not configured')) {
     return 'missing_key';
   }
-  if (msg.includes('invalid json') || msg.includes('unexpected content-type') || msg.includes('exceeded maximum')) {
+  if (msg.includes('invalid json') || msg.includes('malformed') || msg.includes('unexpected content-type') || msg.includes('exceeded maximum')) {
     return 'invalid_response';
   }
-  if (msg.includes('fetch failed') || msg.includes('enotfound') || msg.includes('econn') || msg.includes('network')) {
+  if (
+    msg.includes('fetch failed') ||
+    msg.includes('enotfound') ||
+    msg.includes('econn') ||
+    msg.includes('etimedout') ||
+    msg.includes('eai_again') ||
+    msg.includes('network') ||
+    msg.includes('socket hang up') ||
+    msg.includes('certificate') ||
+    msg.includes('tls') ||
+    msg.includes('dns')
+  ) {
     return 'network_error';
   }
   if (typeof params.status === 'number' && params.status >= 500) {
@@ -171,32 +258,64 @@ export function createDefaultAdapters(secretResolver?: ProviderSecretResolver): 
     {
       id: 'searxng',
       isConfigured: (p) => Boolean((p.endpoint || process.env.SEARXNG_URL || '').trim()),
-      async search(provider, query, maxResults, signal) {
+      async search(provider, query, maxResults, signal, options) {
         if (!provider.endpoint) {
-          return { ok: false, error: 'SearXNG endpoint not configured (set SEARXNG_URL or configure in UI).' };
+          return {
+            ok: false,
+            errorCode: 'missing_endpoint',
+            error: 'SearXNG endpoint not configured (set SEARXNG_URL or configure in UI).',
+          };
         }
         const endpointCheck = validateSearxngEndpoint(provider.endpoint);
         if (!endpointCheck.ok) {
-          return { ok: false, error: endpointCheck.error };
+          return { ok: false, errorCode: 'invalid_endpoint', error: endpointCheck.error };
         }
         const token = resolveKey(secretResolver, 'searxngToken', 'SEARXNG_TOKEN');
         const headers: Record<string, string> = { Accept: 'application/json' };
         if (token) headers.Authorization = `Bearer ${token}`;
 
-        const url = `${endpointCheck.endpoint}/search?q=${encodeURIComponent(query)}&format=json&safesearch=1`;
+        const params = new URLSearchParams({
+          q: query,
+          format: 'json',
+          safesearch: '1',
+        });
+        const lang = options?.language?.trim();
+        if (lang && /^[A-Za-z]{2}(?:[-_][A-Za-z]{2})?$/.test(lang)) {
+          params.set('language', lang.replace('_', '-'));
+        }
+        const timeRange = mapFreshnessToTimeRange(options?.freshness);
+        if (timeRange) {
+          params.set('time_range', timeRange);
+        }
+
+        const url = `${endpointCheck.endpoint}/search?${params.toString()}`;
         const resp = await fetch(url, { signal, redirect: 'error', headers });
         if (!resp.ok) {
+          const snippet = await readErrorBodySnippet(resp);
+          if (resp.status === 403) {
+            const isAuth = /unauthorized|invalid token|invalid api key|bad token|auth(?:entication)? failed/i.test(snippet);
+            const detail = snippet ? ` (${snippet})` : '';
+            return {
+              ok: false,
+              status: 403,
+              errorCode: isAuth ? 'auth_failed' : 'service_error',
+              error: isAuth
+                ? `SearXNG rejected authentication (HTTP 403)${detail}.`
+                : `SearXNG returned HTTP 403${detail}. Ensure search.formats includes "json" in SearXNG settings.yml or verify proxy/access rules.`,
+            };
+          }
+          const detail = snippet ? ` (${snippet})` : '';
           return {
             ok: false,
             status: resp.status,
             retryAfterSeconds: resp.status === 429 ? parseRetryAfterSeconds(resp.headers.get('retry-after')) : undefined,
-            error: `SearXNG returned HTTP ${resp.status}.`,
+            error: `SearXNG returned HTTP ${resp.status}${detail}.`,
           };
         }
         const parsed = await readJsonCapped<{
           results?: Array<{ url?: string; title?: string; content?: string; publishedDate?: string }>;
         }>(resp);
-        if (!parsed.ok) return parsed;
+        if (!parsed.ok) return { ...parsed, errorCode: 'invalid_response' };
         const rawHits: SearchResultHit[] = (parsed.data.results ?? [])
           .filter((r) => typeof r.url === 'string')
           .map((r) => ({
@@ -212,8 +331,18 @@ export function createDefaultAdapters(secretResolver?: ProviderSecretResolver): 
     {
       id: 'wikipedia',
       isConfigured: () => true,
-      async search(_provider, query, maxResults, signal) {
-        const api = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&srlimit=${maxResults}&format=json&utf8=1`;
+      async search(_provider, query, maxResults, signal, options) {
+        const langCode = resolveLanguageCode(options?.language);
+        const wikiSub = langCode && SAFE_WIKI_LANGS.has(langCode) ? langCode : 'en';
+        const params = new URLSearchParams({
+          action: 'query',
+          list: 'search',
+          srsearch: query,
+          srlimit: String(maxResults),
+          format: 'json',
+          utf8: '1',
+        });
+        const api = `https://${wikiSub}.wikipedia.org/w/api.php?${params.toString()}`;
         const resp = await fetch(api, {
           signal,
           redirect: 'error',
@@ -223,21 +352,23 @@ export function createDefaultAdapters(secretResolver?: ProviderSecretResolver): 
           },
         });
         if (!resp.ok) {
+          const snippet = await readErrorBodySnippet(resp);
+          const detail = snippet ? ` (${snippet})` : '';
           return {
             ok: false,
             status: resp.status,
             retryAfterSeconds: resp.status === 429 ? parseRetryAfterSeconds(resp.headers.get('retry-after')) : undefined,
-            error: `Wikipedia API returned HTTP ${resp.status}.`,
+            error: `Wikipedia API (${wikiSub}) returned HTTP ${resp.status}${detail}.`,
           };
         }
         const parsed = await readJsonCapped<{
           query?: { search?: Array<{ title?: string; snippet?: string; timestamp?: string }> };
         }>(resp);
-        if (!parsed.ok) return parsed;
+        if (!parsed.ok) return { ...parsed, errorCode: 'invalid_response' };
         const rawHits: SearchResultHit[] = (parsed.data.query?.search ?? [])
           .filter((r) => r.title)
           .map((r) => ({
-            url: `https://en.wikipedia.org/wiki/${encodeURIComponent(String(r.title).replace(/ /g, '_'))}`,
+            url: `https://${wikiSub}.wikipedia.org/wiki/${encodeURIComponent(String(r.title).replace(/ /g, '_'))}`,
             title: String(r.title),
             snippet: String(r.snippet || '').replace(/<[^>]+>/g, '').trim(),
             provider: 'wikipedia' as const,
@@ -249,27 +380,42 @@ export function createDefaultAdapters(secretResolver?: ProviderSecretResolver): 
     {
       id: 'brave',
       isConfigured: () => Boolean(resolveKey(secretResolver, 'braveApiKey', 'BRAVE_SEARCH_API_KEY')),
-      async search(_provider, query, maxResults, signal) {
+      async search(_provider, query, maxResults, signal, options) {
         const key = resolveKey(secretResolver, 'braveApiKey', 'BRAVE_SEARCH_API_KEY');
-        if (!key) return { ok: false, error: 'Brave Search API key is not configured.' };
-        const url = `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=${maxResults}`;
+        if (!key) {
+          return { ok: false, errorCode: 'missing_key', error: 'Brave Search API key is not configured.' };
+        }
+        const params = new URLSearchParams({
+          q: query,
+          count: String(maxResults),
+        });
+        const braveFreshness = mapFreshnessToBraveParam(options?.freshness);
+        if (braveFreshness) params.set('freshness', braveFreshness);
+        const searchLang = resolveLanguageCode(options?.language);
+        if (searchLang) params.set('search_lang', searchLang);
+        const country = resolveCountryCode(options?.country, options?.language);
+        if (country) params.set('country', country);
+
+        const url = `https://api.search.brave.com/res/v1/web/search?${params.toString()}`;
         const resp = await fetch(url, {
           signal,
           redirect: 'error',
           headers: { Accept: 'application/json', 'X-Subscription-Token': key },
         });
         if (!resp.ok) {
+          const snippet = await readErrorBodySnippet(resp);
+          const detail = snippet ? ` (${snippet})` : '';
           return {
             ok: false,
             status: resp.status,
             retryAfterSeconds: resp.status === 429 ? parseRetryAfterSeconds(resp.headers.get('retry-after')) : undefined,
-            error: `Brave Search returned HTTP ${resp.status}.`,
+            error: `Brave Search returned HTTP ${resp.status}${detail}.`,
           };
         }
         const parsed = await readJsonCapped<{
           web?: { results?: Array<{ url?: string; title?: string; description?: string; age?: string }> };
         }>(resp);
-        if (!parsed.ok) return parsed;
+        if (!parsed.ok) return { ...parsed, errorCode: 'invalid_response' };
         const rawHits: SearchResultHit[] = (parsed.data.web?.results ?? [])
           .filter((r) => typeof r.url === 'string')
           .map((r) => ({
@@ -285,33 +431,42 @@ export function createDefaultAdapters(secretResolver?: ProviderSecretResolver): 
     {
       id: 'tavily',
       isConfigured: () => Boolean(resolveKey(secretResolver, 'tavilyApiKey', 'TAVILY_API_KEY')),
-      async search(_provider, query, maxResults, signal) {
+      async search(_provider, query, maxResults, signal, options) {
         const key = resolveKey(secretResolver, 'tavilyApiKey', 'TAVILY_API_KEY');
-        if (!key) return { ok: false, error: 'Tavily API key is not configured.' };
+        if (!key) {
+          return { ok: false, errorCode: 'missing_key', error: 'Tavily API key is not configured.' };
+        }
+        const body: Record<string, unknown> = {
+          api_key: key,
+          query,
+          max_results: maxResults,
+          search_depth: 'basic',
+        };
+        const timeRange = mapFreshnessToTimeRange(options?.freshness);
+        if (timeRange) body.time_range = timeRange;
+        if (isCurrentNewsQuery(query)) body.topic = 'news';
+
         const resp = await fetch('https://api.tavily.com/search', {
           method: 'POST',
           signal,
           redirect: 'error',
           headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-          body: JSON.stringify({
-            api_key: key,
-            query,
-            max_results: maxResults,
-            search_depth: 'basic',
-          }),
+          body: JSON.stringify(body),
         });
         if (!resp.ok) {
+          const snippet = await readErrorBodySnippet(resp);
+          const detail = snippet ? ` (${snippet})` : '';
           return {
             ok: false,
             status: resp.status,
             retryAfterSeconds: resp.status === 429 ? parseRetryAfterSeconds(resp.headers.get('retry-after')) : undefined,
-            error: `Tavily returned HTTP ${resp.status}.`,
+            error: `Tavily returned HTTP ${resp.status}${detail}.`,
           };
         }
         const parsed = await readJsonCapped<{
           results?: Array<{ url?: string; title?: string; content?: string; published_date?: string }>;
         }>(resp);
-        if (!parsed.ok) return parsed;
+        if (!parsed.ok) return { ...parsed, errorCode: 'invalid_response' };
         const rawHits: SearchResultHit[] = (parsed.data.results ?? [])
           .filter((r) => typeof r.url === 'string')
           .map((r) => ({
@@ -593,6 +748,7 @@ export class SearchProviderRegistry {
             status: res.status,
             message: res.error,
             aborted: controller.signal.aborted && !externalSignal?.aborted,
+            providerId: provider.id,
           });
         if (errorCode === 'rate_limit' || res.status === 429) {
           this.setProviderHealth(
@@ -610,10 +766,11 @@ export class SearchProviderRegistry {
       this.setProviderHealth(provider.id, 'healthy', null);
       return { ok: true, hits: safeHits };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Provider request failed.';
+      const msg = redactProviderSecrets(err instanceof Error ? err.message : 'Provider request failed.');
       const errorCode = classifyResearchError({
         message: msg,
         aborted: controller.signal.aborted && !externalSignal?.aborted,
+        providerId: provider.id,
       });
       if (!externalSignal?.aborted) {
         this.setProviderHealth(provider.id, 'unavailable', msg);
@@ -773,50 +930,117 @@ export class SearchProviderRegistry {
   ): Promise<{
     hits: SearchResultHit[];
     providersUsed: string[];
+    attemptedProviders: string[];
+    emptyProviders: string[];
+    skippedProviders: Array<{ provider: string; error: string; errorCode: ResearchErrorCode }>;
+    noResultProviders: Array<{ provider: string; error: string; errorCode: 'no_results' }>;
     errors: Array<{ provider: string; error: string; errorCode?: ResearchErrorCode }>;
     fromCache: boolean;
     fallbackUsed?: boolean;
   }> {
     const cleanQuery = query.trim();
     if (!cleanQuery || signal?.aborted) {
-      return { hits: [], providersUsed: [], errors: [], fromCache: false, fallbackUsed: false };
+      return {
+        hits: [],
+        providersUsed: [],
+        attemptedProviders: [],
+        emptyProviders: [],
+        skippedProviders: [],
+        noResultProviders: [],
+        errors: signal?.aborted
+          ? [{ provider: 'search', error: 'Research search cancelled.', errorCode: 'cancelled' }]
+          : [],
+        fromCache: false,
+        fallbackUsed: false,
+      };
     }
 
     this.pruneExpiredCache();
+
+    const enabledRows = this.listProviders().filter((p) => p.enabled);
+    const configuredProviders = enabledRows.filter((p) => p.configured);
+    const skippedProviders: Array<{ provider: string; error: string; errorCode: ResearchErrorCode }> = [];
+
+    for (const p of enabledRows) {
+      if (!p.configured) {
+        if (p.id === 'searxng') {
+          skippedProviders.push({
+            provider: p.name,
+            errorCode: 'missing_endpoint',
+            error: `${p.name} skipped (no endpoint configured; set SEARXNG_URL or endpoint in Settings).`,
+          });
+        } else if (p.requiresApiKey) {
+          skippedProviders.push({
+            provider: p.name,
+            errorCode: 'missing_key',
+            error: `${p.name} skipped (API key not configured${p.envVarName ? `; set ${p.envVarName} or add in Secrets Vault` : ''}).`,
+          });
+        } else {
+          skippedProviders.push({
+            provider: p.name,
+            errorCode: 'not_configured',
+            error: `${p.name} skipped (not configured).`,
+          });
+        }
+      }
+    }
+
+    const timeSensitive = isTimeSensitiveForWikipediaExclusion(cleanQuery, options?.freshness);
+    const skippedWikipediaForFreshness =
+      timeSensitive && configuredProviders.some((p) => p.id === 'wikipedia');
+    if (skippedWikipediaForFreshness) {
+      skippedProviders.push({
+        provider: 'Wikipedia Open API',
+        errorCode: 'not_configured',
+        error: 'Skipped static Wikipedia for time-sensitive/weather/version query.',
+      });
+    }
+    const providers = timeSensitive
+      ? configuredProviders.filter((p) => p.id !== 'wikipedia')
+      : configuredProviders;
+
+    const providerFingerprint = providers
+      .map((p) => {
+        const epHash = p.endpoint
+          ? crypto.createHash('sha256').update(p.endpoint).digest('hex').slice(0, 8)
+          : '';
+        return `${p.id}:${p.priority}:${epHash}`;
+      })
+      .join('|');
 
     const cacheFingerprint = JSON.stringify({
       q: cleanQuery.toLowerCase(),
       n: maxResults,
       f: options?.freshness ?? 'default',
+      lang: options?.language ?? 'default',
+      country: resolveCountryCode(options?.country, options?.language) ?? 'default',
       inc: options?.includeDomains ?? [],
       exc: options?.excludeDomains ?? [],
       ft: options?.includeFullText ?? null,
       tr: options?.transport ?? null,
+      prov: providerFingerprint,
     });
     const cacheKey = crypto.createHash('sha256').update(cacheFingerprint).digest('hex');
     const cached = this.getCached(cacheKey);
     if (cached && cached.length > 0) {
+      const usedFromCache = [...new Set(cached.map((h) => `${h.provider} (cache)`))];
       return {
         hits: cached,
-        providersUsed: [...new Set(cached.map((h) => `${h.provider} (cache)`))],
+        providersUsed: usedFromCache,
+        attemptedProviders: usedFromCache,
+        emptyProviders: [],
+        skippedProviders,
+        noResultProviders: [],
         errors: [],
         fromCache: true,
         fallbackUsed: false,
       };
     }
 
-    const allProviders = this.listProviders().filter((p) => p.enabled && p.configured);
-    const timeSensitiveNews =
-      options?.freshness === 'oneDay' ||
-      options?.freshness === 'oneWeek' ||
-      isCurrentNewsQuery(cleanQuery);
-    const skippedWikipediaForNews =
-      timeSensitiveNews && allProviders.some((p) => p.id === 'wikipedia');
-    const providers = timeSensitiveNews
-      ? allProviders.filter((p) => p.id !== 'wikipedia')
-      : allProviders;
-
     const errors: Array<{ provider: string; error: string; errorCode?: ResearchErrorCode }> = [];
+    const noResultProviders: Array<{ provider: string; error: string; errorCode: 'no_results' }> = [];
+    const attemptedProviders: string[] = [];
+    const emptyProviders: string[] = [];
     const seenUrls = new Set<string>();
     const combined: SearchResultHit[] = [];
     const providersUsed: string[] = [];
@@ -824,7 +1048,7 @@ export class SearchProviderRegistry {
     let attemptIndex = 0;
     for (const provider of providers) {
       if (signal?.aborted) {
-        errors.push({ provider: 'search', error: 'Research search cancelled.', errorCode: 'timeout' });
+        errors.push({ provider: 'search', error: 'Research search cancelled.', errorCode: 'cancelled' });
         break;
       }
       if (this.isCoolingDown(provider)) {
@@ -837,6 +1061,7 @@ export class SearchProviderRegistry {
         if (!fallbackEnabled) break;
         continue;
       }
+      attemptedProviders.push(provider.id);
       const res = await this.executeProvider(provider, cleanQuery, maxResults, signal, options);
       if (!res.ok) {
         errors.push({ provider: provider.name, error: res.error, errorCode: res.errorCode });
@@ -855,7 +1080,8 @@ export class SearchProviderRegistry {
         // Return once primary provider yields strong results, unless < 3 results (or fallback disabled)
         if (!fallbackEnabled || combined.length >= Math.min(3, maxResults)) break;
       } else {
-        errors.push({
+        emptyProviders.push(provider.id);
+        noResultProviders.push({
           provider: provider.name,
           error: `${provider.name} returned 0 results for this query.`,
           errorCode: 'no_results',
@@ -865,18 +1091,13 @@ export class SearchProviderRegistry {
       attemptIndex += 1;
     }
 
-    if (skippedWikipediaForNews && combined.length === 0 && errors.length === 0) {
-      errors.push({
-        provider: 'wikipedia',
-        error:
-          'Skipped static Wikipedia fallback for current-news query; configure and enable LangSearch, Tavily, Brave, or SearXNG.',
-        errorCode: 'not_configured',
-      });
-    } else if (providers.length === 0 && combined.length === 0 && errors.length === 0) {
+    if (providers.length === 0 && combined.length === 0 && errors.length === 0) {
+      const skippedNames = skippedProviders.map((s) => s.provider).join(', ');
       errors.push({
         provider: 'search',
-        error:
-          'No enabled and configured search providers available. Configure LangSearch, Brave Search API, Tavily, or SearXNG in Integrations.',
+        error: skippedWikipediaForFreshness
+          ? `No live web search provider is configured for this time-sensitive query (skipped static Wikipedia; unconfigured: ${skippedNames || 'none'}). Configure SearXNG, Brave Search API, Tavily, or LangSearch.`
+          : `No enabled and configured search providers available${skippedNames ? ` (skipped: ${skippedNames})` : ''}. Configure SearXNG, Brave Search API, Tavily, or LangSearch in Integrations.`,
         errorCode: 'not_configured',
       });
     }
@@ -893,11 +1114,18 @@ export class SearchProviderRegistry {
       this.setCached(cacheKey, providersUsed[0] as SearchProviderId, combined);
     }
 
-    const fallbackUsed = attemptIndex > 0 && providersUsed.length > 0 && (errors.length > 0 || providersUsed.length > 1);
+    const fallbackUsed =
+      attemptIndex > 0 &&
+      providersUsed.length > 0 &&
+      (errors.length > 0 || noResultProviders.length > 0 || providersUsed.length > 1);
 
     return {
       hits: combined.slice(0, maxResults),
       providersUsed,
+      attemptedProviders,
+      emptyProviders,
+      skippedProviders,
+      noResultProviders,
       errors,
       fromCache: false,
       fallbackUsed,

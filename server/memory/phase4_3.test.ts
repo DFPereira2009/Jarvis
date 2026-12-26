@@ -718,6 +718,10 @@ test('research detects duplicate sources, flags snippet-only & outdated sources,
     providers.searchWithFallback = async () => ({
       hits: mockHits,
       providersUsed: ['mock-provider'],
+      attemptedProviders: ['mock-provider'],
+      emptyProviders: [],
+      skippedProviders: [],
+      noResultProviders: [],
       errors: [],
       fromCache: false,
     });
@@ -779,7 +783,16 @@ test('research job lifecycle supports start, cancellation, and startup interrupt
           );
         }
       });
-      return { hits: [], providersUsed: ['mock'], errors: [], fromCache: false };
+      return {
+        hits: [],
+        providersUsed: ['mock'],
+        attemptedProviders: ['mock'],
+        emptyProviders: ['mock'],
+        skippedProviders: [],
+        noResultProviders: [],
+        errors: [],
+        fromCache: false,
+      };
     };
 
     const { job, completion } = research.startResearchJob('latest nodejs version', {

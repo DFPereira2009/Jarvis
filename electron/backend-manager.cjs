@@ -7,17 +7,54 @@ const crypto = require('node:crypto');
 const path = require('node:path');
 const fs = require('node:fs');
 
-function findFreePort(startPort = 3000, host = '127.0.0.1') {
-  return new Promise((resolve) => {
+function tryListenPort(port, host = '127.0.0.1') {
+  return new Promise((resolve, reject) => {
     const tester = net.createServer();
-    tester.once('error', () => resolve(findFreePort(startPort + 1, host)));
+    tester.once('error', (err) => {
+      try {
+        tester.close();
+      } catch {
+        // Ignore close errors after listen failure
+      }
+      reject(err);
+    });
     tester.once('listening', () => {
       const addr = tester.address();
-      const port = typeof addr === 'object' && addr ? addr.port : startPort;
-      tester.close(() => resolve(port));
+      const boundPort = typeof addr === 'object' && addr ? addr.port : port;
+      tester.close(() => resolve(boundPort));
     });
-    tester.listen(startPort, host);
+    tester.listen(port, host);
   });
+}
+
+async function findFreePort(startPort = 3000, host = '127.0.0.1', maxAttempts = 50) {
+  const initialPort = Number.isInteger(startPort) && startPort > 0 && startPort <= 65535 ? startPort : 3000;
+  const attempts = Number.isInteger(maxAttempts) && maxAttempts > 0 ? maxAttempts : 50;
+  let lastError = null;
+
+  for (let offset = 0; offset < attempts; offset += 1) {
+    const candidate = initialPort + offset;
+    if (candidate > 65535) break;
+    try {
+      return await tryListenPort(candidate, host);
+    } catch (err) {
+      lastError = err;
+      const code = err && typeof err === 'object' ? err.code : '';
+      if (code === 'EADDRINUSE' || code === 'EACCES') {
+        continue;
+      }
+      break;
+    }
+  }
+
+  try {
+    return await tryListenPort(0, host);
+  } catch (err) {
+    const detail = err?.message || lastError?.message || 'unknown socket error';
+    throw new Error(
+      `Unable to bind local loopback port on ${host} (${detail}). Check Windows Firewall, antivirus, or Hyper-V excluded port ranges.`
+    );
+  }
 }
 
 function probeHealth(baseUrl, timeoutMs = 1200) {

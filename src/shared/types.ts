@@ -315,16 +315,36 @@ export interface AiRoutingConfig {
 
 export type ResearchErrorCode =
   | 'missing_key'
+  | 'missing_endpoint'
+  | 'invalid_endpoint'
   | 'auth_failed'
   | 'quota_exhausted'
   | 'rate_limit'
   | 'timeout'
   | 'network_error'
   | 'invalid_response'
+  | 'malformed_response'
   | 'service_error'
   | 'no_results'
   | 'blocked_policy'
-  | 'not_configured';
+  | 'not_configured'
+  | 'cancelled';
+
+export type ResearchExecutionStatus =
+  | 'not_needed'
+  | 'skipped_intent'
+  | 'blocked_policy'
+  | 'not_configured'
+  | 'executing'
+  | 'executed'
+  | 'no_results'
+  | 'partial_results'
+  | 'provider_error'
+  | 'network_error'
+  | 'timeout'
+  | 'authentication_error'
+  | 'rate_limited'
+  | 'cancelled';
 
 export interface ChatResearchSource {
   title: string;
@@ -339,7 +359,20 @@ export interface ChatResearchSource {
 export interface ChatResearchMeta {
   needed: boolean;
   status: 'ok' | 'partial' | 'failed' | 'blocked' | 'skipped';
+  executionStatus?: ResearchExecutionStatus;
+  query?: string;
+  freshness?: LangSearchFreshness;
+  locale?: string;
+  country?: string;
+  reason?: string;
   providersUsed: string[];
+  attemptedProviders?: string[];
+  emptyProviders?: string[];
+  skippedProviders?: Array<{
+    provider: string;
+    code: ResearchErrorCode;
+    message: string;
+  }>;
   fallbackUsed: boolean;
   sources: ChatResearchSource[];
   errors: Array<{
@@ -351,12 +384,32 @@ export interface ChatResearchMeta {
   durationMs?: number;
 }
 
+export type BrowserContextScope = 'page' | 'selection' | 'metadata';
+export type BrowserContextMode = 'one_shot' | 'linked';
+export type BrowserContextDefaultPolicy = 'ask' | 'off' | 'session_local';
+
+export interface BrowserExtractOptions {
+  scope?: BrowserContextScope;
+  tabId?: string;
+  maxChars?: number;
+}
+
 export interface ChatBrowserContext {
   url: string;
   title: string;
   textLength: number;
   truncated?: boolean;
+  originalChars?: number;
+  truncatedReason?: string;
   processingMode?: 'local' | 'cloud';
+  scope?: BrowserContextScope;
+  tabId?: string;
+  capturedAt?: string;
+  navigationRevision?: number;
+  stale?: boolean;
+  mode?: BrowserContextMode;
+  injectionFlags?: string[];
+  redactedCount?: number;
 }
 
 export interface ChatMessage {
@@ -471,6 +524,8 @@ export interface JarvisBrowserTab {
   favicon?: string | null;
   error?: string | null;
   lastUpdatedAt: string;
+  navigationRevision?: number;
+  lastNavigatedAt?: string;
 }
 
 export interface JarvisBrowserBookmark {
@@ -548,6 +603,13 @@ export interface JarvisBrowserPageContent {
   text?: string;
   textLength?: number;
   truncated?: boolean;
+  scope?: BrowserContextScope;
+  tabId?: string;
+  capturedAt?: string;
+  navigationRevision?: number;
+  selectionEmpty?: boolean;
+  redactedCount?: number;
+  originalChars?: number;
   error?: string;
 }
 
@@ -1645,6 +1707,20 @@ export interface MemoryOverview {
   lastIntegrityOk: boolean;
 }
 
+export type ResearchIntentCategory =
+  | 'general'
+  | 'weather'
+  | 'news'
+  | 'latest_version'
+  | 'current_event'
+  | 'encyclopedic'
+  | 'docs'
+  | 'comparison'
+  | 'memory'
+  | 'hardware'
+  | 'meta_capability'
+  | 'follow_up';
+
 export interface ResearchDecision {
   mode:
     | 'direct'
@@ -1661,6 +1737,10 @@ export interface ResearchDecision {
   compareMultipleSources: boolean;
   reason: string;
   suggestedQueries: string[];
+  intentCategory?: ResearchIntentCategory;
+  isFollowUp?: boolean;
+  isMetaQuestion?: boolean;
+  usedHistory?: boolean;
 }
 
 export type SearchProviderId = 'searxng' | 'wikipedia' | 'brave' | 'tavily' | 'langsearch';
@@ -1673,6 +1753,8 @@ export interface SearchProviderOptions {
   transport?: LangSearchTransport;
   maxResults?: number;
   freshness?: LangSearchFreshness;
+  language?: string;
+  country?: string;
   includeDomains?: string[];
   excludeDomains?: string[];
   includeFullText?: boolean;
@@ -1774,6 +1856,20 @@ export interface ResearchReport {
     errorCode: ResearchErrorCode;
     message: string;
   }>;
+  skippedProviders?: Array<{
+    provider: string;
+    errorCode: ResearchErrorCode;
+    message: string;
+  }>;
+  noResultProviders?: Array<{
+    provider: string;
+    errorCode: 'no_results';
+    message: string;
+  }>;
+  attemptedProviders?: string[];
+  emptyProviders?: string[];
+  effectiveQuery?: string;
+  executionStatus?: ResearchExecutionStatus;
   fallbackUsed?: boolean;
   contradictions: string[];
   unresolvedQuestions?: string[];
@@ -2065,7 +2161,7 @@ export interface JarvisDesktopBridge {
   browserRemoveBookmark?: (bookmarkId: string) => Promise<JarvisBrowserActionResult>;
   browserClearHistory?: () => Promise<JarvisBrowserActionResult>;
   browserClearSessionData?: (options?: { clearSearchHistory?: boolean }) => Promise<JarvisBrowserActionResult>;
-  browserExtractActivePage?: () => Promise<JarvisBrowserPageContent>;
+  browserExtractActivePage?: (options?: BrowserExtractOptions) => Promise<JarvisBrowserPageContent>;
   browserUpdateSettings?: (patch: { homeUrl?: string; defaultSearchEngineId?: string; searchEngineUrl?: string; persistSession?: boolean }) => Promise<JarvisBrowserActionResult>;
   onBrowserStateChange?: (cb: (state: JarvisBrowserState) => void) => () => void;
   // Background Ollama Runtime Manager (Electron Main)

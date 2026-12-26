@@ -207,7 +207,25 @@ contextBridge.exposeInMainWorld('jarvisDesktop', Object.freeze({
         : undefined;
     return ipcRenderer.invoke('jarvis:browser-clear-session-data', safeOptions);
   },
-  browserExtractActivePage: () => ipcRenderer.invoke('jarvis:browser-extract-active-page'),
+  browserExtractActivePage: (options) => {
+    if (options === undefined || options === null) {
+      return ipcRenderer.invoke('jarvis:browser-extract-active-page');
+    }
+    if (typeof options !== 'object' || Array.isArray(options)) {
+      return Promise.resolve({ ok: false, error: 'Invalid extraction options payload.' });
+    }
+    const safeOptions = {};
+    if (options.scope === 'page' || options.scope === 'selection' || options.scope === 'metadata') {
+      safeOptions.scope = options.scope;
+    }
+    if (typeof options.tabId === 'string' && options.tabId.trim()) {
+      safeOptions.tabId = options.tabId.trim().slice(0, 120);
+    }
+    if (typeof options.maxChars === 'number' && Number.isFinite(options.maxChars)) {
+      safeOptions.maxChars = Math.max(200, Math.min(48000, Math.floor(options.maxChars)));
+    }
+    return ipcRenderer.invoke('jarvis:browser-extract-active-page', safeOptions);
+  },
   browserUpdateSettings: (patch) => {
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
       return Promise.resolve({ ok: false, error: 'Invalid browser settings payload.' });

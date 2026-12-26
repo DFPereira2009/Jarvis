@@ -1181,6 +1181,9 @@ export function SettingsView({
                         homeUrl: cfg.browser?.homeUrl ?? 'https://duckduckgo.com',
                         searchEngineUrl: cfg.browser?.searchEngineUrl ?? 'https://duckduckgo.com/?q={query}',
                         persistSession,
+                        contextSharingDefault: cfg.browser?.contextSharingDefault ?? 'ask',
+                        maxContextChars: cfg.browser?.maxContextChars ?? 12000,
+                        autoRefreshLocal: cfg.browser?.autoRefreshLocal ?? false,
                       },
                     },
                     ['browser.persistSession']
@@ -1190,6 +1193,98 @@ export function SettingsView({
               />
               <span>Restore open tabs across restarts (URLs and titles only)</span>
             </label>
+
+            <div className="border-t border-slate-800/80 pt-4 space-y-3">
+              <div className="text-xs font-semibold text-slate-200">
+                Page Context Sharing with AI (Phase 5)
+              </div>
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <label className="block space-y-1 text-xs text-slate-400">
+                  <span>Default sharing policy</span>
+                  <select
+                    aria-label="Default page context sharing policy"
+                    value={cfg.browser?.contextSharingDefault ?? 'ask'}
+                    onChange={(e) => {
+                      const contextSharingDefault = e.target.value as 'ask' | 'off' | 'session_local';
+                      void updateConfigPatch(
+                        {
+                          browser: {
+                            homeUrl: cfg.browser?.homeUrl ?? 'https://duckduckgo.com',
+                            searchEngineUrl: cfg.browser?.searchEngineUrl ?? 'https://duckduckgo.com/?q={query}',
+                            persistSession: cfg.browser?.persistSession ?? true,
+                            contextSharingDefault,
+                            maxContextChars: cfg.browser?.maxContextChars ?? 12000,
+                            autoRefreshLocal: cfg.browser?.autoRefreshLocal ?? false,
+                          },
+                        },
+                        ['browser.contextSharingDefault']
+                      );
+                    }}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-100"
+                  >
+                    <option value="ask">Ask every time (Recommended)</option>
+                    <option value="session_local">Allow for local Ollama session (Cloud still requires consent)</option>
+                    <option value="off">Disabled (never share page context)</option>
+                  </select>
+                </label>
+
+                <label className="block space-y-1 text-xs text-slate-400">
+                  <span>Max extracted characters (1000 – 48000)</span>
+                  <input
+                    type="number"
+                    min={1000}
+                    max={48000}
+                    step={500}
+                    defaultValue={cfg.browser?.maxContextChars ?? 12000}
+                    onBlur={(e) => {
+                      const raw = Math.round(Number(e.target.value));
+                      if (!Number.isFinite(raw) || raw < 1000 || raw > 48000) {
+                        setNotice({ text: 'Max context chars must be between 1000 and 48000.', tone: 'rose' });
+                        return;
+                      }
+                      void updateConfigPatch(
+                        {
+                          browser: {
+                            homeUrl: cfg.browser?.homeUrl ?? 'https://duckduckgo.com',
+                            searchEngineUrl: cfg.browser?.searchEngineUrl ?? 'https://duckduckgo.com/?q={query}',
+                            persistSession: cfg.browser?.persistSession ?? true,
+                            contextSharingDefault: cfg.browser?.contextSharingDefault ?? 'ask',
+                            maxContextChars: raw,
+                            autoRefreshLocal: cfg.browser?.autoRefreshLocal ?? false,
+                          },
+                        },
+                        ['browser.maxContextChars']
+                      );
+                    }}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-slate-100"
+                  />
+                </label>
+              </div>
+              <label className="flex items-center gap-2.5 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={cfg.browser?.autoRefreshLocal ?? false}
+                  onChange={(e) => {
+                    const autoRefreshLocal = e.target.checked;
+                    void updateConfigPatch(
+                      {
+                        browser: {
+                          homeUrl: cfg.browser?.homeUrl ?? 'https://duckduckgo.com',
+                          searchEngineUrl: cfg.browser?.searchEngineUrl ?? 'https://duckduckgo.com/?q={query}',
+                          persistSession: cfg.browser?.persistSession ?? true,
+                          contextSharingDefault: cfg.browser?.contextSharingDefault ?? 'ask',
+                          maxContextChars: cfg.browser?.maxContextChars ?? 12000,
+                          autoRefreshLocal,
+                        },
+                      },
+                      ['browser.autoRefreshLocal']
+                    );
+                  }}
+                  className="h-4 w-4 accent-cyan-400"
+                />
+                <span>Allow automatic refresh for linked tabs when using local Ollama only (never Cloud)</span>
+              </label>
+            </div>
           </section>
 
           <section className="space-y-4 rounded-xl border border-slate-800/80 bg-[#0B111C] p-5">

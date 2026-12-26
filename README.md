@@ -1,159 +1,118 @@
 <div align="center">
 
-<img src="./public/icon.svg" alt="Jarvis Logo" width="84" height="84" />
+<img src="./public/icon.svg" alt="Logótipo do Jarvis" width="84" height="84" />
 
 # Jarvis
 
-**Local-First Personal AI Desktop Application for Windows**
+**Assistente de IA Pessoal Local-First para Windows**
 
-Install and launch Jarvis like any Windows desktop app — **no Node.js, Git, Python, terminal commands, or external database required**.
+Instale e utilize o Jarvis como qualquer aplicação Windows — **sem exigir Node.js, Git, Python, terminal ou base de dados externa aos utilizadores finais**.
 
-[![Download Windows Installer](https://img.shields.io/badge/Download-Jarvis--Setup--1.0.0--x64.exe-0ea5e9?style=for-the-badge)](https://github.com/DFPereira2009/Jarvis/releases/latest/download/Jarvis-Setup-1.0.0-x64.exe)
-[![Download Portable](https://img.shields.io/badge/Portable-Jarvis--Portable--1.0.0--x64.exe-10b981?style=for-the-badge)](https://github.com/DFPereira2009/Jarvis/releases/latest/download/Jarvis-Portable-1.0.0-x64.exe)
-[![All Releases](https://img.shields.io/badge/GitHub-Releases-1e293b?style=for-the-badge)](https://github.com/DFPereira2009/Jarvis/releases)
+[![Descarregar Instalador NSIS](https://img.shields.io/badge/Instalador-Jarvis--Setup--1.3.0--x64.exe-0ea5e9?style=for-the-badge)](https://github.com/DFPereira2009/Jarvis/releases/latest/download/Jarvis-Setup-1.3.0-x64.exe)
+[![Descarregar Portable](https://img.shields.io/badge/Portable-Jarvis--Portable--1.3.0--x64.exe-10b981?style=for-the-badge)](https://github.com/DFPereira2009/Jarvis/releases/latest/download/Jarvis-Portable-1.3.0-x64.exe)
+[![Todas as Releases](https://img.shields.io/badge/GitHub-Releases-1e293b?style=for-the-badge)](https://github.com/DFPereira2009/Jarvis/releases)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-38bdf8.svg)](./LICENSE)
-[![Platform: Windows 10/11 x64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0ea5e9.svg)](./WINDOWS_EXE_GUIDE.md)
-[![Version](https://img.shields.io/badge/Version-1.0.0-0284c7.svg)](./CHANGELOG.md)
-[![CI](https://img.shields.io/badge/CI-Lint%20%2B%20Tests%20%2B%20Build-10b981.svg)](./.github/workflows/ci.yml)
+[![Licença: MIT](https://img.shields.io/badge/Licen%C3%A7a-MIT-38bdf8.svg)](./LICENSE)
+[![Plataforma: Windows 10/11 x64](https://img.shields.io/badge/Plataforma-Windows%2010%2F11%20x64-0ea5e9.svg)](./WINDOWS_EXE_GUIDE.md)
+[![Versão](https://img.shields.io/badge/Vers%C3%A3o-1.3.0-0284c7.svg)](./CHANGELOG.md)
+[![CI](https://img.shields.io/badge/CI-Lint%20%2B%20Build%20%2B%20Tests-10b981.svg)](./.github/workflows/ci.yml)
 
 </div>
 
 ---
 
-Jarvis combines hardware-adaptive AI routing, a persistent **SQLite + FTS5 knowledge graph memory**, hardened web research, multi-agent approval controls, and optional **LAN 3D printer integration** (Klipper / Moonraker, OctoPrint, Creality Stock LAN) inside a dedicated Windows desktop window.
+## O que é o Jarvis
+
+O **Jarvis** é uma aplicação desktop **local-first e híbrida** de inteligência artificial pessoal para **Windows 10/11 (x64)**. Reúne conversa com modelos de IA locais ou cloud, **memória persistente em grafo de conhecimento (SQLite + FTS5)**, pesquisa web verificada, navegador integrado com contexto explícito para IA e integração opcional com impressoras 3D na rede local (LAN).
+
+Os seus dados, configurações e memória ficam armazenados localmente no seu computador. O uso de fornecedores cloud ou do **Ollama** (modelos locais) é opcional e depende sempre da sua escolha.
 
 > [!NOTE]
-> Looking for a published build? Visit the [Jarvis Releases page](https://github.com/DFPereira2009/Jarvis/releases) or read the comprehensive [Windows Executable Guide](./WINDOWS_EXE_GUIDE.md). If the repository maintainer has not published a tagged release yet, see [How Maintainers Publish a Release](./docs/windows-desktop.md#publishing-an-official-release) or [Build From Source](#3-build-from-source-developers).
+> **Estado atual e versão:** `1.3.0` (Windows desktop x64). A primeira publicação oficial no GitHub Releases é acionada pelo maintainer através de uma tag Git `v*` — consulte a [página de Releases](https://github.com/DFPereira2009/Jarvis/releases). Atualmente não existem capturas de ecrã estáticas incluídas neste repositório.
 
 ---
 
-## Choose Your Installation Mode
+## Escolha o Seu Modo de Utilização
 
-| Mode | Download / Command | Best For | Where Data Is Saved |
-| --- | --- | --- | --- |
-| **1. Standard Windows Installer** *(Recommended)* | [`Jarvis-Setup-1.0.0-x64.exe`](https://github.com/DFPereira2009/Jarvis/releases/latest/download/Jarvis-Setup-1.0.0-x64.exe) | Everyday Windows 10 / 11 users | `%APPDATA%\Jarvis\data` *(preserved across updates and uninstalls)* |
-| **2. Portable Windows Edition** | [`Jarvis-Portable-1.0.0-x64.exe`](https://github.com/DFPereira2009/Jarvis/releases/latest/download/Jarvis-Portable-1.0.0-x64.exe) | USB drives, no-install folders, zero admin rights | `Jarvis-Data` folder right next to `Jarvis-Portable-1.0.0-x64.exe` |
-| **3. Source Build (Developers)** | `npm run dev:desktop` | Contributors editing React / Node / Electron code | `./data` in workspace (or OS AppData in production preview) |
-
----
-
-## 1. Install Jarvis on Windows (Recommended for Users)
-
-You do **not** need Node.js, npm, Git, Python, or a command prompt.
-
-1. Download **`Jarvis-Setup-1.0.0-x64.exe`** from [GitHub Releases](https://github.com/DFPereira2009/Jarvis/releases/latest/download/Jarvis-Setup-1.0.0-x64.exe).
-2. Double-click **`Jarvis-Setup-1.0.0-x64.exe`** to start the Windows Setup Wizard.
-   - *SmartScreen notice:* Because open-source community releases are currently unsigned, Windows Defender SmartScreen may show *"Windows protected your PC"*. Click **More info → Run anyway** after verifying the file hash against `SHA256SUMS.txt` on the Releases page (`Get-FileHash .\Jarvis-Setup-1.0.0-x64.exe -Algorithm SHA256`).
-3. Choose your installation folder (per-user install by default; administrator elevation is optional) and finish installation.
-4. Launch **Jarvis** from the **Start Menu** or **Desktop shortcut**.
-5. Complete the **First-Launch Setup Wizard**:
-   - Inspects your OS, CPU, RAM, GPU, disk space, voice engine, and optional Ollama runtime **read-only**.
-   - Lets you pick your preferred language, units, AI privacy policy, and optional LAN permissions.
-   - Works out of the box even without Ollama or internet access; you can add optional API keys anytime in **Settings → API Keys & Secrets**.
-
-### Updating, Backing Up, and Uninstalling
-
-- **Updating (Installed NSIS Edition):** Open **Settings → Updates** (or click the compact update indicator in the top bar) to check GitHub Releases (`DFPereira2009/Jarvis`), read release notes, download with integrity verification, cancel before installing, and explicitly authorize installation & restart. Your configuration, encrypted secrets vault, and SQLite memory in `%APPDATA%\Jarvis` are kept intact. *(Note: end-to-end auto-updating requires validation with two real packaged Windows releases.)*
-- **Updating (Portable Edition):** Portable builds detect portable execution honestly and open the official GitHub Releases page for manual replacement—they never overwrite a running executable or pretend in-place NSIS updates ran.
-- **Backing Up:** Open **Settings → Storage & Backup → Create Local Backup** (or export a sanitized config JSON without secrets). Backups are stored inside your `backups` folder.
-- **Uninstalling:** Open Windows **Settings → Apps → Installed apps → Jarvis → Uninstall**. The uninstaller removes application binaries and shortcuts while keeping `%APPDATA%\Jarvis` safe so you never lose your memory database by accident (delete that folder manually only if you want a full wipe).
+| Modo | Ficheiro / Comando | Indicado Para | Localização dos Dados | Guia Completo |
+| --- | --- | --- | --- | --- |
+| **A. Instalação Normal (NSIS)** *(Recomendado)* | `Jarvis-Setup-1.3.0-x64.exe` | Utilização diária no Windows 10 / 11 | `%APPDATA%\Jarvis\data\` | [Guia de Instalação Windows](./WINDOWS_EXE_GUIDE.md#a-instalação-normal-nsis) |
+| **B. Versão Portable** | `Jarvis-Portable-1.3.0-x64.exe` | Execução a partir de pasta ou pen USB sem instalação | `<PastaDoExecutável>\Jarvis-Data\` *(com fallback para `%APPDATA%\Jarvis\data\` se só-leitura)* | [Guia Portable](./WINDOWS_EXE_GUIDE.md#b-versão-portable) |
+| **C. Desenvolvimento** | `npm run dev:desktop` | Contribuidores e compilação a partir do código-fonte | `./data` no workspace (ou AppData em preview de produção) | [Guia de Desenvolvimento e Releases](./docs/windows-desktop.md#desenvolvimento-a-partir-do-código-fonte) |
 
 ---
 
-## 2. Portable Mode (No Installation Required)
+## Principais Funcionalidades Implementadas
 
-1. Download **`Jarvis-Portable-1.0.0-x64.exe`** from [GitHub Releases](https://github.com/DFPereira2009/Jarvis/releases/latest/download/Jarvis-Portable-1.0.0-x64.exe).
-2. Move **`Jarvis-Portable-1.0.0-x64.exe`** into any writable folder (for example `D:\Apps\Jarvis\` or a USB SSD—avoid read-only folders like `C:\Program Files`).
-3. Double-click **`Jarvis-Portable-1.0.0-x64.exe`**.
-4. Jarvis automatically creates a **`Jarvis-Data`** folder next to the executable containing your `config`, `database` (SQLite memory), `backups`, `logs`, `devices`, and `window-state.json`. Move the folder to another Windows PC and your workspace moves with it.
-
----
-
-## System Requirements & Compatibility
-
-| Component | Minimum | Recommended | Notes |
-| --- | --- | --- | --- |
-| **Operating System** | Windows 10 (64-bit, build 19041+) | Windows 11 (64-bit) | 64-bit (`x64`) architecture required. |
-| **Processor** | 4-core x86_64 CPU | 8+ core modern x86_64 CPU | Higher core counts improve local inference and FTS5 indexing. |
-| **Memory (RAM)** | 8 GB | 16 GB – 32 GB+ | Required RAM scales with any local AI models you choose to run. |
-| **Graphics (GPU)** | Not required (CPU mode supported) | NVIDIA CUDA or AMD/Intel DirectML GPU (8+ GB VRAM) | Optional; detected automatically and used for local model recommendations. |
-| **Disk Space** | ~450 MB for Jarvis + user data | 10 GB+ free if storing local LLM models | Core app stays lightweight; Ollama model weights are stored separately by Ollama. |
-| **Internet** | Optional | Broadband for cloud AI / web search | Core workspace, memory, optimization, and local Ollama work completely offline. |
-| **Ollama** | Optional | Ollama installed locally | Never required at launch and never auto-downloads huge models without permission. |
-
----
-
-## Troubleshooting (End Users)
-
-- **Windows SmartScreen says "Windows protected your PC"**: Click **More info → Run anyway** (or verify `Get-FileHash .\Jarvis-Setup-x64.exe -Algorithm SHA256` against `SHA256SUMS.txt` on the release page).
-- **Windows Firewall prompts on first launch**: Jarvis binds locally to `127.0.0.1` by default. Allow Private network access only if you enable the optional Android LAN Companion or LAN 3D printer discovery.
-- **No local AI models detected**: Install [Ollama](https://ollama.com) and pull a model that matches the tier shown in your Setup Wizard, or configure an optional cloud provider (**OpenRouter**, **NVIDIA NIM**, or **Google Gemini**) under **Settings → API Keys & Secrets** and switch models directly from the HUD quick model selector.
-- **Portable `.exe` did not create `Jarvis-Data` next to the file**: Make sure the folder containing `Jarvis-Portable-x64.exe` is writable (Windows protects `Program Files` and certain system folders; move it to Desktop, Documents, or another drive).
+- **IA Local e Cloud (Híbrida):**
+  - Integração opcional com **Ollama** local (deteção automática de estado, hardware e modelos instalados, sem descarregar modelos automaticamente).
+  - Adaptadores opcionais para **OpenRouter**, **NVIDIA NIM** e **Google Gemini**, utilizando apenas as chaves API que configurar em **Settings → API Keys & Secrets**.
+  - Seletor rápido de modelo no HUD e proteção de consentimento explícito antes de enviar conteúdo sensível para fornecedores cloud.
+- **Memória Persistente Local (`SQLite + FTS5`):**
+  - Grafo de conhecimento local com entidades, relações temporais, pesquisa BM25 + semântica, deteção de contradições e backups locais.
+- **Navegador Integrado e Contexto de Página para IA (v1.3.0):**
+  - Navegador `WebContentsView` embutido no Electron com controlo explícito de partilha de página (**`page`**, **`selection`** ou **`metadata`**) e modos **`one_shot`** ou **`linked`**.
+  - Isolamento contra injeção de prompts, redação automática de segredos e aviso antes de enviar contexto para fornecedores cloud.
+- **Pesquisa Web Verificada:**
+  - Suporte a **SearXNG**, **Wikipedia**, **Brave Search**, **Tavily** e **LangSearch** (REST API e MCP Streamable HTTP), com proteção contra SSRF e comunicação clara de erros/fallback.
+- **Central de Integrações e MCP:**
+  - Catálogo unificado com estado real dos fornecedores de IA, pesquisa web e servidores MCP. *(Integrações de terceiros listadas na UI como **Planned** ainda **não** estão implementadas.)*
+- **3D Print Studio e Controlo de Impressoras 3D (LAN):**
+  - Editor de mesa de impressão, descoberta de modelos, integração com slicers externos e adaptadores LAN com confirmação explícita para **Klipper / Moonraker**, **OctoPrint** e **Creality Stock LAN**.
+- **Integração Nativa Windows:**
+  - Janela persistente multi-monitor, ícone no tabuleiro do sistema (*system tray*), notificações toast nativas, mixer de áudio Windows Core Audio, bloqueio de instância única e sistema de atualizações via GitHub Releases (instalação NSIS).
 
 ---
 
-## Key Capabilities
+## Arquitetura Geral (Local-First / Híbrida)
 
-- **Adaptive Multi-User Architecture**: Neutral defaults with a 6-layer configuration engine (`appDefaults → osDefaults → installDefaults → jarvis.config.json → env → runtime`), schema migrations, automatic corruption recovery, and AES-256-GCM encrypted local credentials.
-- **Local & Cloud AI Providers**: Hardware-adaptive **Ollama** local inference alongside optional **OpenRouter**, **NVIDIA NIM**, and **Google Gemini** adapters, with a quick model selector directly in the main HUD.
-- **SQLite + FTS5 Knowledge Graph**: Temporal entities and relationships, synonym normalization, contradiction detection, BM25 + semantic retrieval, and portable backups.
-- **Hardened Internet Research**: Structured search intent gate (keeping offline hardware/local queries local), **SearXNG**, **Wikipedia**, **Brave Search**, **Tavily**, and **LangSearch** (REST API & hosted MCP Streamable HTTP) adapters, source quality grading, safe clickable citations, and private-network/SSRF/redirect protections.
-- **3D Print Studio & Printer Control**: Build plate layout editor, model discovery, external slicer integration, and capability-based LAN adapters for **Klipper / Moonraker**, **OctoPrint**, and **Creality Stock LAN** on RFC 1918 networks with explicit confirmation checks.
-- **Native Windows Integration**: Persistent multi-monitor window bounds, system tray menu, native toast notifications, Windows Core Audio mixer bridge, GitHub Releases updater (NSIS), single-instance lock, and clean child-process shutdown.
+- **Shell Desktop (`electron/`):** Electron 35 com `contextBridge` endurecido, sandbox no preload, navegador `WebContentsView` isolado, gestão segura de processos filhos e atualizador nativo (`electron-updater` / GitHub Releases).
+- **Frontend (`src/`):** React 19 + TypeScript + Tailwind CSS compilados com Vite (`dist/`).
+- **Backend Local (`server.ts` e `server/`):** Express + `node:sqlite` (FTS5) empacotado com esbuild (`dist-server/server.mjs`), escutando localmente em `127.0.0.1` por omissão.
+- **Configuração em Camadas:** `appDefaults → osDefaults → installDefaults → jarvis.config.json → env → runtime`, com migrações de esquema e cofre de segredos encriptado (`secrets.vault.json`, AES-256-GCM).
 
----
-
-## 3. Build From Source (Developers)
-
-### Prerequisites
-
-- **Node.js 22 LTS** or newer (required for built-in `node:sqlite`)
-- **Git**
-
-### Setup & Run
-
-```bash
-git clone https://github.com/DFPereira2009/Jarvis.git
-cd Jarvis
-npm ci
-npm --prefix electron ci
-```
-
-> [!TIP]
-> **Windows PowerShell note:** If PowerShell blocks `npm` scripts with *"running scripts is disabled on this system"*, either use **`npm.cmd`** (e.g. `npm.cmd ci`, `npm.cmd run dev:desktop`) or run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once.
-
-### Common Developer Commands
-
-| Command | Purpose |
-| --- | --- |
-| `npm run dev:desktop` | Starts backend + Vite HMR, waits for `/api/health`, and opens the native Electron desktop window. |
-| `npm run build` | Builds frontend (`dist/`) and bundles production backend (`dist-server/server.mjs`). |
-| `npm run start:desktop` | Launches Electron against the compiled production bundle (without Vite). |
-| `npm run dev:browser` | Optional browser-only dev server for quick UI inspection. |
-| `npm run build:win` | Builds both **`Jarvis-Setup-<version>-x64.exe`** and **`Jarvis-Portable-<version>-x64.exe`** plus **`SHA256SUMS.txt`** on Windows. |
-| `npm run build:win:nsis` | Builds only the NSIS installer on Windows. |
-| `npm run build:win:portable` | Builds only the Portable executable on Windows. |
-| `npm run build:electron:prepare` | Validates bundles, runtime dependencies, and stages `electron/server-runtime/` (cross-platform). |
-| `npm run verify` | Runs TypeScript checks (`tsc --noEmit`), production build, all 16 test suites (`npm run test:all`), and Electron staging validation. |
-
-You can also double-click **`build-windows.bat`** on Windows to execute the automated `.exe` build script.
+> Para detalhes técnicos aprofundados, consulte [Arquitetura do Sistema](./docs/architecture.md).
 
 ---
 
-## Documentation
+## Plataformas Suportadas
 
-- [Windows Executable & Distribution Guide](./WINDOWS_EXE_GUIDE.md)
-- [Windows Desktop Architecture & Release Details](./docs/windows-desktop.md)
-- [System Architecture](./docs/architecture.md)
-- [Memory Graph & Internet Research](./docs/memory-and-research.md)
-- [Universal 3D Printer Integration](./docs/printer-integration.md)
-- [Contributing Guidelines](./CONTRIBUTING.md)
-- [Security Policy](./SECURITY.md)
-- [Changelog](./CHANGELOG.md)
+- **Windows 10 / 11 (64-bit x64):** Plataforma desktop principal distribuída via instalador NSIS (`Jarvis-Setup-1.3.0-x64.exe`) e executável Portable (`Jarvis-Portable-1.3.0-x64.exe`).
+- **Desenvolvimento multiplataforma:** Compilação do frontend/servidor e validação de staging (`npm run build:electron:prepare`) podem ser executadas em Windows, Linux ou macOS com Node.js 22 LTS+.
+
+*(Consulte a matriz completa de compatibilidade e requisitos em [`docs/compatibility.md`](./docs/compatibility.md).)*
 
 ---
 
-## License
+## Início Rápido
 
-Released under the [MIT License](./LICENSE).
+1. **Utilizador final (Windows):** Siga o [Guia de Instalação Windows (`WINDOWS_EXE_GUIDE.md`)](./WINDOWS_EXE_GUIDE.md) para descarregar, verificar o `SHA256SUMS.txt`, instalar (NSIS) ou executar (Portable), concluir o assistente inicial e configurar IA local (Ollama) ou cloud.
+2. **Programador:** Siga o [Guia de Desenvolvimento, Empacotamento e Releases (`docs/windows-desktop.md`)](./docs/windows-desktop.md) para clonar, instalar dependências, correr `npm run dev:desktop`, compilar binários Windows ou executar as 18 suites de testes automatizados (`npm run verify`).
+
+---
+
+## Documentação Organizada
+
+Cada documento tem uma responsabilidade clara para evitar duplicação:
+
+| Documento | Público-Alvo | Conteúdo Principal |
+| --- | --- | --- |
+| **`README.md`** *(este ficheiro)* | Todos | Apresentação, resumo de funcionalidades, modos de utilização e índice. |
+| [`WINDOWS_EXE_GUIDE.md`](./WINDOWS_EXE_GUIDE.md) | Utilizadores finais | Instalação NSIS, modo Portable, primeiro arranque, atualizações, dados/privacidade e resolução de problemas. |
+| [`docs/windows-desktop.md`](./docs/windows-desktop.md) | Programadores / Maintainers | Setup de desenvolvimento, scripts, compilação `.exe`, smoke tests Windows, mixer de áudio e GitHub Releases (canais Alpha/Beta/RC/Stable). |
+| [`docs/compatibility.md`](./docs/compatibility.md) | Todos | Matriz de compatibilidade Windows, requisitos reais, auditoria de dependências e diferenças NSIS vs. Portable. |
+| [`docs/architecture.md`](./docs/architecture.md) | Programadores | Arquitetura interna Electron, backend, segurança e fluxos de dados. |
+| [`docs/memory-and-research.md`](./docs/memory-and-research.md) | Programadores | Grafo de conhecimento SQLite + FTS5 e pipeline de pesquisa web. |
+| [`docs/printer-integration.md`](./docs/printer-integration.md) | Programadores / Makers | Adaptadores universais para impressoras 3D na rede local. |
+| [`docs/3d-print-studio.md`](./docs/3d-print-studio.md) | Programadores / Makers | Arquitetura do 3D Print Studio e decisões de slicer (ADR). |
+| [`docs/WINDOWS_VALIDATION_CHECKLIST.md`](./docs/WINDOWS_VALIDATION_CHECKLIST.md) | QA / Maintainers | Checklist final de validação manual no Windows (etapas A–E). |
+| [`docs/FINAL_RELEASE_STATUS.md`](./docs/FINAL_RELEASE_STATUS.md) | Todos | Estado final dos entregáveis (Fases 1–10), limitações e requisitos de publicação. |
+| [`CONTRIBUTING.md`](./CONTRIBUTING.md) | Contribuidores | Regras de contribuição e pull requests. |
+| [`SECURITY.md`](./SECURITY.md) | Todos | Política de segurança e reporte de vulnerabilidades. |
+| [`CHANGELOG.md`](./CHANGELOG.md) | Todos | Histórico de versões e alterações. |
+
+---
+
+## Licença
+
+Distribuído sob a licença **MIT**. Consulte o ficheiro [`LICENSE`](./LICENSE).

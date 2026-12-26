@@ -182,6 +182,9 @@ export interface ClientConfigSnapshot {
       homeUrl: string;
       searchEngineUrl: string;
       persistSession: boolean;
+      contextSharingDefault?: 'ask' | 'off' | 'session_local';
+      maxContextChars?: number;
+      autoRefreshLocal?: boolean;
     };
     research?: {
       autoResearchEnabled: boolean;

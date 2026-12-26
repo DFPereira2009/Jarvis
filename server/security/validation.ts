@@ -237,7 +237,10 @@ export function validateConfigPatch(rawBody: unknown): ValidationResult<{
   if ('browser' in patchSource) {
     const obj = assertPlainObject(patchSource.browser, 'browser');
     if (!obj.ok) return obj;
-    const err = hasForbiddenKeys(obj.value, new Set(['homeUrl', 'searchEngineUrl', 'persistSession']));
+    const err = hasForbiddenKeys(
+      obj.value,
+      new Set(['homeUrl', 'searchEngineUrl', 'persistSession', 'contextSharingDefault', 'maxContextChars', 'autoRefreshLocal'])
+    );
     if (err) return { ok: false, error: err };
     if ('homeUrl' in obj.value) {
       const cleaned = sanitizeUrl(obj.value.homeUrl, '');
@@ -252,6 +255,20 @@ export function validateConfigPatch(rawBody: unknown): ValidationResult<{
     }
     if ('persistSession' in obj.value && typeof obj.value.persistSession !== 'boolean') {
       return { ok: false, error: 'browser.persistSession must be a boolean.' };
+    }
+    if ('contextSharingDefault' in obj.value) {
+      const v = obj.value.contextSharingDefault;
+      if (v !== 'ask' && v !== 'off' && v !== 'session_local') {
+        return { ok: false, error: 'browser.contextSharingDefault must be "ask", "off", or "session_local".' };
+      }
+    }
+    if ('maxContextChars' in obj.value) {
+      const numCheck = asNumberInRange(obj.value.maxContextChars, 'browser.maxContextChars', 1000, 48000);
+      if (!numCheck.ok) return numCheck;
+      obj.value.maxContextChars = Math.round(numCheck.value);
+    }
+    if ('autoRefreshLocal' in obj.value && typeof obj.value.autoRefreshLocal !== 'boolean') {
+      return { ok: false, error: 'browser.autoRefreshLocal must be a boolean.' };
     }
     patch.browser = obj.value as JarvisConfig['browser'];
   }

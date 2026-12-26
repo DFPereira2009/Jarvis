@@ -1,128 +1,146 @@
-# Jarvis — Windows Desktop, Packaging & Release Guide
+# Jarvis — Desenvolvimento, Empacotamento Windows e Releases
 
-Jarvis uses **Electron 35 + `electron-builder`** (`scripts/build-electron.mjs`, `electron/electron-builder.yml`, `build-windows.bat`, and `.github/workflows/build-windows.yml`) to package the React frontend, bundled Express + SQLite backend, and minimal production server dependencies into standalone Windows x64 binaries. End users require **zero Node.js, Git, npm, or Python setup**.
+**Versão de referência:** `1.3.0`
 
----
+Este documento destina-se a **programadores e maintainers** do Jarvis. Para instruções de instalação e utilização destinadas a utilizadores finais (NSIS, Portable, primeiro arranque, atualizações, dados e troubleshooting), consulte [`WINDOWS_EXE_GUIDE.md`](../WINDOWS_EXE_GUIDE.md).
 
-## Installation & Runtime Modes
-
-### 1. Standard Installed Mode (`Jarvis-Setup-${version}-x64.exe`)
-
-- Per-user NSIS wizard (`perMachine: false`, `requestedExecutionLevel: asInvoker`, optional folder selection, Desktop + Start Menu shortcuts, `runAfterFinish: false`).
-- Standard versioned installer name: `Jarvis-Setup-${version}-x64.exe` (e.g., `Jarvis-Setup-1.0.0-x64.exe`).
-- Stores persistent application data (config, `secrets.vault.json`, SQLite memory, backups, device profiles, logs, and `window-state.json`) in `%APPDATA%\Jarvis\data\`.
-- Upgrade-safe: re-running the installer updates binaries in-place while keeping user data intact.
-- Uninstalling cleanly removes binaries and shortcuts while keeping `%APPDATA%\Jarvis` intact (`deleteAppDataOnUninstall: false`).
-
-### 2. Portable Mode (`Jarvis-Portable-${version}-x64.exe`)
-
-- Runs directly from any writable folder without installation or administrator rights.
-- Standard versioned portable name: `Jarvis-Portable-${version}-x64.exe` (e.g., `Jarvis-Portable-1.0.0-x64.exe`).
-- Detects `PORTABLE_EXECUTABLE_DIR` automatically and stores all application state and `window-state.json` inside **`<ExecutableFolder>\Jarvis-Data`**.
-- Falls back safely to `%APPDATA%\Jarvis\data` only if the directory containing the executable is mounted read-only.
-
-### 3. Developer Modes
-
-- **Desktop HMR mode:** `npm run dev:desktop` (or `npm.cmd run dev:desktop` in restricted PowerShell).
-- **Local production preview:** `npm run build` followed by `npm run start:desktop`.
-- **Optional browser-only server:** `npm run dev:browser`.
+O Jarvis utiliza **Electron 35 + `electron-builder`** (`scripts/build-electron.mjs`, `electron/electron-builder.yml`, `build-windows.bat` e `.github/workflows/build-windows.yml`) para empacotar o frontend React, o backend Express + `node:sqlite` (FTS5) e dependências mínimas de runtime em executáveis Windows `x64`.
 
 ---
 
-## Building Windows `.exe` Installers Locally
+## Desenvolvimento a partir do código-fonte
 
-### Prerequisites (Developers Only)
+### Pré-requisitos (apenas para programadores)
 
-- **Windows 10 / 11 (x64)**
-- **Node.js 22 LTS** or newer (native `node:sqlite` support)
+- **Node.js 22 LTS** ou superior (necessário para o módulo nativo `node:sqlite`)
 - **Git**
-- **npm** (single package manager; no Bun, Yarn, or `--legacy-peer-deps` needed)
+- **npm** (gestor único de pacotes; os `package-lock.json` estão incluídos, sem `--legacy-peer-deps`)
+- Para gerar binários Windows `.exe` localmente: **Windows 10 / 11 (x64)**
 
-### Commands
+> [!TIP]
+> **PowerShell restrito no Windows:** se o PowerShell bloquear scripts `npm`, utilize `npm.cmd` (por exemplo `npm.cmd ci`, `npm.cmd run dev:desktop`) ou execute uma vez `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
+
+### Instalação de dependências
 
 ```bash
+git clone https://github.com/DFPereira2009/Jarvis.git
+cd Jarvis
 npm ci
 npm --prefix electron ci
+```
+
+### Execução em desenvolvimento
+
+| Comando | Descrição |
+| --- | --- |
+| `npm run dev:desktop` | Inicia backend + Vite, aguarda `/api/health` e abre a janela desktop nativa Electron. |
+| `npm run build` | Gera `src/shared/build-info.generated.ts`, `electron/build-info.json`, compila frontend (`dist/`) e empacota o backend (`dist-server/server.mjs`). |
+| `npm run start:desktop` | Abre o Electron diretamente sobre o bundle de produção compilado (sem Vite). |
+| `npm run dev:browser` | Servidor de desenvolvimento opcional em modo browser para inspeção rápida de UI. |
+
+### Estrutura principal do projeto
+
+- `src/` — Frontend React 19 + TypeScript + Tailwind CSS (`components/`, `hooks/`, `shared/`, `utils/`).
+- `server.ts` e `server/` — Backend Express local, configuração/segredos (`config/`), memória SQLite + FTS5 (`memory/`), pesquisa web (`research/`), fornecedores de IA (`ai-providers/`), orquestrador (`orchestrator/`), integrações/MCP (`integrations/`), segurança (`security/`), impressoras 3D (`printers/`) e 3D Print Studio (`print-studio/`).
+- `electron/` — Processo principal Electron 35 (`main.cjs`, `preload.cjs`, `backend-manager.cjs`, `browser-manager.cjs`, `ipc-handlers.cjs`, `ollama-runtime.cjs`, `audio-mixer.cjs`, `updater.cjs`, `security.cjs`, `window-state.cjs`, `electron-builder.yml` e testes).
+- `scripts/` — Scripts de compilação, validação, versionamento e releases (`build-electron.mjs`, `bump-version.mjs`, `generate-build-info.mjs`, `prepare-release-notes.mjs`, `verify-native-deps.mjs`, `test-windows-release.ps1`).
+- `.github/workflows/` — Pipelines de CI (`ci.yml`) e build/publicação Windows (`build-windows.yml`).
+- `docs/` — Documentação técnica complementar.
+
+---
+
+## Compilação de executáveis Windows (`.exe`)
+
+```bash
 npm run build:win
 ```
 
-Or double-click **`build-windows.bat`** in File Explorer, or target a single output:
+Ou execute **`build-windows.bat`** no Explorador de Ficheiros do Windows.
 
-- `npm run build:win:nsis` → generates `electron/dist-installer/Jarvis-Setup-<version>-x64.exe` + `SHA256SUMS.txt`
-- `npm run build:win:portable` → generates `electron/dist-installer/Jarvis-Portable-<version>-x64.exe` + `SHA256SUMS.txt`
-- `npm run build:electron:prepare` → validates bundles and stages `electron/server-runtime/` on any OS without creating `.exe` binaries
+Alvos individuais:
 
-> [!NOTE]
-> If PowerShell blocks `npm` execution policy, use `npm.cmd` instead of `npm`, or run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
+- `npm run build:win:nsis` → gera `electron/dist-installer/Jarvis-Setup-<versão>-x64.exe` + `SHA256SUMS.txt`
+- `npm run build:win:portable` → gera `electron/dist-installer/Jarvis-Portable-<versão>-x64.exe` + `SHA256SUMS.txt`
+- `npm run build:win:dir` → gera apenas a pasta descompactada `electron/dist-installer/win-unpacked/`
+- `npm run build:electron:prepare` → valida bundles, dependências nativas e prepara `electron/server-runtime/` em qualquer SO (Windows/Linux/macOS) sem gerar `.exe`
 
-### Automated Pre-Packaging Checks (`scripts/build-electron.mjs`)
+*(Todos os scripts `dist:*` em `electron/package.json` incluem `--publish never` para impedir uploads acidentais fora do job de publicação.)*
 
-1. Enforces **Node.js 22+**.
-2. **Version Parity Check:** Asserts that root `package.json` version matches `electron/package.json` and any provided release tag or environment variable before packaging starts (no silent version overwrites).
-3. Builds `dist/index.html` (Vite) and `dist-server/server.mjs` (esbuild).
-4. Verifies `dist-server/server.mjs` has **zero static `vite` imports** and that every external npm package imported by the bundled server is present in `RUNTIME_DEPENDENCY_NAMES` (`@google/genai`, `dotenv`, `express`, `qrcode`, `ws`).
-5. Validates all Electron main, preload (sandbox-safe), security, IPC, `updater.cjs`, and splash/error files plus `electron/assets/icon.ico`.
-6. Stages production-only dependencies into `electron/server-runtime/node_modules` using a committed `package-lock.json` and `npm ci --omit=dev`.
-7. Excludes developer workspaces (`data/`, `.env`, `config/`) via strict `files` and `extraResources` allowlists in `electron/electron-builder.yml`.
-8. Publishes GitHub Releases updater configuration (`electron-updater`, `latest.yml`, and `*.blockmap` alongside `Jarvis-Setup-<version>-x64.exe`, `Jarvis-Portable-<version>-x64.exe`, and `SHA256SUMS.txt`).
-9. Verifies binary sizes and generates `electron/dist-installer/SHA256SUMS.txt` referencing exact versioned artifact filenames.
+### Verificações automáticas de pré-empacotamento (`scripts/build-electron.mjs`)
 
----
-
-## Automated Windows Smoke Testing
-
-The repository provides an end-to-end Windows PowerShell smoke test suite at `scripts/test-windows-release.ps1` that executes during CI:
-
-- **NSIS Silent Installation:** Verifies `/S /D=<dir>` installs without error or admin prompts.
-- **Backend Contract Probe:** Boots the packaged backend and asserts `GET /api/health` returns `ok: true`, `status: 'ready'`, and `memoryEngine: 'sqlite-fts5'` without Ollama or external models.
-- **Upgrade Data Preservation:** Creates canary configuration and secret files in `%APPDATA%\Jarvis\data`, runs an in-place upgrade, and verifies all canary data remains untouched.
-- **Clean Uninstallation:** Runs the uninstaller `/S` and asserts application binaries are removed while user data in `%APPDATA%\Jarvis` is strictly preserved.
-- **Portable Mode Isolation:** Runs the portable storage resolver and confirms data binds to `Jarvis-Data` adjacent to the executable.
-- **Integrity Verification:** Computes SHA-256 hashes for all binaries and audits against `SHA256SUMS.txt`.
+1. Exige **Node.js 22+**.
+2. **Paridade de versão:** confirma `package.json == electron/package.json` (e a tag `v*` quando definida em `GITHUB_REF_NAME` ou `JARVIS_RELEASE_TAG`).
+3. Compila `dist/index.html` (Vite) e `dist-server/server.mjs` (esbuild), salvo se `--skip-build` for passado.
+4. Confirma ausência de imports estáticos de `vite` em produção e valida que todas as dependências externas do servidor estão em `RUNTIME_DEPENDENCY_NAMES` (`@google/genai`, `dotenv`, `express`, `qrcode`, `ws`).
+5. Confirma paridade de `buildId` entre frontend, backend e `electron/build-info.json`.
+6. Valida os ficheiros obrigatórios do Electron, ausência de `require` inseguro em `preload.cjs` e presença de `electron/assets/icon.ico`.
+7. Prepara `electron/server-runtime/node_modules` em modo produção (`npm ci --omit=dev`).
+8. Empacota com listas estritas em `electron/electron-builder.yml` (excluindo `data/`, `.env` e `config/` de desenvolvimento).
+9. Verifica tamanho mínimo dos `.exe` gerados e escreve `electron/dist-installer/SHA256SUMS.txt`.
 
 ---
 
-## Native Windows System Audio Mixer
+## Testes automatizados
 
-When running in the Windows Electron desktop shell, `electron/audio-mixer.cjs` exposes real OS audio telemetry and controls to the Dashboard via `window.jarvisDesktop`:
+| Comando | O que executa |
+| --- | --- |
+| `npm run lint` | Verificação TypeScript (`tsc --noEmit`). |
+| `npm run test:all` | Executa as **18 suites** automatizadas: `test`, `test:workspace`, `test:ai`, `test:auth`, `test:config`, `test:memory`, `test:research`, `test:expansion`, `test:security`, `test:phase3`, `test:phase4`, `test:phase4_1`, `test:phase4_2`, `test:phase4_3`, `test:phase5`, `test:printer`, `test:print-studio` e `test:electron`. |
+| `npm run test:electron` | Valida Electron, navegador integrado, contexto de página (Fase 5), runtime Ollama e automação de releases (Fase 6). |
+| `npm run verify` | Executa `lint` + `build` + `test:all` + `build-electron.mjs --prepare-only`. |
 
-- **Endpoints & Master Volume/Mute**: Uses Windows Core Audio (`IMMDeviceEnumerator`, `IAudioEndpointVolume`, `IMMNotificationClient`) to enumerate real `render` (playback) and `capture` (recording) endpoints, track active default devices, read/write master output volume and mute state, and push live hardware/device-change notifications to the UI.
-- **Per-Application Sessions**: Enumerates active Windows audio sessions via `IAudioSessionManager2` / `ISimpleAudioVolume` with process display names, volume levels, and per-session mute toggles.
-- **Default Device Switching**: Uses the Windows `IPolicyConfig` COM interface when exposed by the host OS build; if unavailable on a specific Windows version, capability flags report `setDefaultPlayback: false` / `setDefaultRecording: false` cleanly rather than failing silently.
-- **Automated Verification Scope**: Unit tests in `electron/electron.test.cjs` verify IPC/preload validation, JSON-RPC worker framing, state normalization, change events, and unsupported fallback; live Windows hardware integration must be exercised on a Windows 10/11 desktop host.
+### Smoke test Windows (`scripts/test-windows-release.ps1`)
+
+Executado automaticamente no CI (`windows-latest`):
+
+- Verifica `SHA256SUMS.txt`, `latest.yml` e `*.blockmap`.
+- Testa instalação silenciosa NSIS (`/S /D=<dir>`).
+- Arranca o backend empacotado e valida `GET /api/health` (`ok: true`, `status: 'ready'`, `memoryEngine: 'sqlite-fts5'`) sem Ollama.
+- Simula upgrade sobre dados canário em `%APPDATA%\Jarvis\data` e confirma preservação.
+- Testa desinstalação silenciosa (`/S`) confirmando remoção dos binários e preservação dos dados.
+- Valida resolução de armazenamento Portable para `Jarvis-Data`.
 
 ---
 
-## Publishing an Official Release (Maintainers) {#publishing-an-official-release}
+## Mixer de áudio nativo do Windows
 
-GitHub Actions automatically builds, verifies, checksums, and publishes Windows installers on Windows runners (`windows-latest`):
+Na shell desktop Windows, `electron/audio-mixer.cjs` expõe telemetria e controlo real via `window.jarvisDesktop`:
 
-1. Update the version in `package.json` and `electron/package.json` (for example `1.0.0`) and add matching notes under `## [1.0.0]` in `CHANGELOG.md`.
-2. Run local verification and dry-run release notes generation:
+- **Endpoints e volume/mute principal:** Windows Core Audio (`IMMDeviceEnumerator`, `IAudioEndpointVolume`, `IMMNotificationClient`).
+- **Sessões por aplicação:** `IAudioSessionManager2` / `ISimpleAudioVolume`.
+- **Troca de dispositivo predefinido:** `IPolicyConfig` quando exposto pelo Windows; reporta honestamente `false` quando indisponível.
+
+---
+
+## Publicação de Releases oficiais (Maintainers) {#publishing-an-official-release}
+
+O workflow **`.github/workflows/build-windows.yml`** automatiza compilação, validação, checksums e publicação de releases ao receber uma tag Git `v*`:
+
+1. Atualize a versão em `package.json`, `electron/package.json`, `electron/build-info.json` e `CHANGELOG.md` através de `node scripts/bump-version.mjs <patch|minor|major|X.Y.Z[-canal.N]>`.
+2. Execute localmente a verificação e um dry-run das notas:
    ```bash
    npm run verify
-   node scripts/prepare-release-notes.mjs --skip-artifacts --tag v1.0.0
+   node scripts/prepare-release-notes.mjs --skip-artifacts --tag v1.3.0
    ```
-3. Commit your changes and push a version tag matching `package.json`:
+3. Quando estiver pronto para publicar, crie e envie a tag correspondente:
    ```bash
-   git tag v1.0.0
-   git push origin main v1.0.0
+   git tag v1.3.0
+   git push origin main v1.3.0
    ```
-4. GitHub Actions workflow **`.github/workflows/build-windows.yml`**:
-   - Validates that git tag matches `package.json` and `electron/package.json`.
-   - Runs `npm run lint`, `npm run build`, and `npm run test:all`.
-   - Packages versioned `Jarvis-Setup-${version}-x64.exe` and `Jarvis-Portable-${version}-x64.exe`.
-   - Executes `scripts/test-windows-release.ps1` on the `windows-latest` runner.
-   - Computes and re-verifies `SHA256SUMS.txt`.
-   - Runs `scripts/prepare-release-notes.mjs` to extract release notes from `CHANGELOG.md` with honest code-signing status.
-   - Publishes the GitHub Release:
-     - **Stable Releases** (e.g. `v1.0.0`): Published as latest (`make_latest: true`, `prerelease: false`).
-     - **Pre-releases** (e.g. `v1.0.0-beta.1`): Flagged as prerelease (`make_latest: false`, `prerelease: true`).
+4. O workflow executa:
+   - **`concurrency`** (`cancel-in-progress: false`) para evitar execuções duplicadas para a mesma tag.
+   - Validação de paridade entre tag, `package.json` e `electron/package.json`, ordenação monotónica SemVer (até 100 releases) e bloqueio de tags já publicadas.
+   - `build-and-test` (`windows-latest`, `permissions: contents: read`): `npm ci --include=optional`, `verify-native-deps.mjs`, `lint`, `build`, `test:all`, empacotamento `--publish never`, auditoria Authenticode (`WIN_CSC_LINK`/`WIN_CSC_KEY_PASSWORD` opcionais), `test-windows-release.ps1`, verificação de artefactos não vazios e `prepare-release-notes.mjs --require-updater-metadata` (incluindo verificação anti-segredos/PII).
+   - `publish-release` (`ubuntu-latest`, `permissions: contents: write`): re-verifica `sha256sum -c SHA256SUMS.txt`, valida metadados e canais, confirma que não existe release não-rascunho para a tag e publica via `softprops/action-gh-release` (`body_path: dist-release/release-notes.md`, `draft: false`, `fail_on_unmatched_files: true`).
 
-Once published, the direct download URLs become:
-- **Installer:** `https://github.com/DFPereira2009/Jarvis/releases/latest/download/Jarvis-Setup-1.0.0-x64.exe`
-- **Portable:** `https://github.com/DFPereira2009/Jarvis/releases/latest/download/Jarvis-Portable-1.0.0-x64.exe`
-- **Releases Page:** `https://github.com/DFPereira2009/Jarvis/releases`
+### Canais de lançamento
 
-You can also run manual test builds anytime without creating a tag via **GitHub → Actions → Build Jarvis Windows EXE → Run workflow**.
+| Canal | Exemplo de Tag | `prerelease` | `make_latest` |
+| --- | --- | --- | --- |
+| **Stable** | `v1.3.0` | `false` | `true` |
+| **Alpha** | `v1.4.0-alpha.1` | `true` | `false` |
+| **Beta** | `v1.4.0-beta.1` | `true` | `false` |
+| **Release Candidate (RC)** | `v1.4.0-rc.1` | `true` | `false` |
+| **Outros sufixos** | `v1.4.0-preview.1` | `true` | `false` |
 
+Também é possível disparar builds de teste manuais (sem publicar release) em **GitHub → Actions → Build Jarvis Windows EXE → Run workflow**.

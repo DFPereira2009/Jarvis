@@ -499,7 +499,7 @@ export function ResearchView({
             Internet Research
           </h1>
           <p className="mt-1 text-sm text-slate-400">
-            Decision-gated web search, cited source extraction, and isolated external-memory learning via J.O.C.A.S.T.A.
+            Decision-gated web search, cited source extraction, and isolated external-memory learning via Jarvis (and J.O.C.A.S.T.A.).
           </p>
         </div>
         <button

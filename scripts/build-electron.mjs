@@ -236,7 +236,9 @@ function assertElectronSourceFiles() {
     'preload.cjs',
     'audio-mixer.cjs',
     'backend-manager.cjs',
+    'browser-manager.cjs',
     'ipc-handlers.cjs',
+    'ollama-runtime.cjs',
     'security.cjs',
     'updater.cjs',
     'window-state.cjs',
@@ -244,6 +246,7 @@ function assertElectronSourceFiles() {
     'loading.js',
     'error.html',
     'error.js',
+    'build-info.json',
     'electron-builder.yml',
     'package.json',
   ];

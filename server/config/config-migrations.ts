@@ -284,6 +284,14 @@ export function migrateConfig(raw: unknown): ConfigMigrationResult {
           : (base.browser?.searchEngineUrl ?? 'https://duckduckgo.com/?q={query}');
       })(),
       persistSession: asBool(rawBrowser.persistSession, base.browser?.persistSession ?? true),
+      contextSharingDefault:
+        rawBrowser.contextSharingDefault === 'ask' ||
+        rawBrowser.contextSharingDefault === 'off' ||
+        rawBrowser.contextSharingDefault === 'session_local'
+          ? rawBrowser.contextSharingDefault
+          : (base.browser?.contextSharingDefault ?? 'ask'),
+      maxContextChars: asNumber(rawBrowser.maxContextChars, base.browser?.maxContextChars ?? 12000, 1000, 48000),
+      autoRefreshLocal: asBool(rawBrowser.autoRefreshLocal, base.browser?.autoRefreshLocal ?? false),
     },
     research: {
       autoResearchEnabled: asBool(rawResearch.autoResearchEnabled, base.research?.autoResearchEnabled ?? true),

@@ -23,6 +23,9 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  BrowserContextDefaultPolicy,
+  BrowserContextMode,
+  BrowserContextScope,
   JarvisBrowserBookmark,
   JarvisBrowserHistoryEntry,
   JarvisBrowserPageContent,
@@ -31,6 +34,7 @@ import type {
   JarvisSearchEngine,
   ModelExecutionTier,
 } from '../shared/types';
+import type { PendingBrowserPageContext } from '../utils/browserContext';
 import { apiFetch } from '../utils/apiClient';
 
 const WEB_BOOKMARKS_KEY = 'jarvis.browser.web.bookmarks';
@@ -57,9 +61,11 @@ interface BrowserViewProps {
   onConsumePendingUrl?: () => void;
   defaultHomeUrl?: string;
   defaultSearchEngineUrl?: string;
+  contextSharingDefault?: BrowserContextDefaultPolicy;
+  maxContextChars?: number;
   externalIntegrationsAuthorized: boolean;
   activeAiInfo: ActiveAiContextSummary;
-  onAskJarvisWithPage: (payload: { url: string; title: string; text: string; truncated: boolean }) => void;
+  onAskJarvisWithPage: (payload: PendingBrowserPageContext) => void;
   onOpenSecuritySettings: () => void;
   onOpenBrowserSettings?: () => void;
 }
@@ -104,6 +110,8 @@ export function BrowserView({
   pendingUrl = null,
   onConsumePendingUrl,
   defaultHomeUrl = 'https://duckduckgo.com',
+  contextSharingDefault = 'ask',
+  maxContextChars = 12_000,
   externalIntegrationsAuthorized,
   activeAiInfo,
   onAskJarvisWithPage,
@@ -129,8 +137,10 @@ export function BrowserView({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
 
-  // Ask Jarvis page-context consent state
+  // Ask Jarvis page-context consent state (metadata preview first; never extracts prematurely)
   const [askConsentOpen, setAskConsentOpen] = useState(false);
+  const [extractScope, setExtractScope] = useState<BrowserContextScope>('page');
+  const [extractMode, setExtractMode] = useState<BrowserContextMode>('one_shot');
   const [extracting, setExtracting] = useState(false);
   const [extractedPage, setExtractedPage] = useState<JarvisBrowserPageContent | null>(null);
 
@@ -344,28 +354,102 @@ export function BrowserView({
     }
   };
 
-  const handleOpenAskJarvis = async () => {
+  const handleOpenAskJarvis = () => {
+    setErrorMsg(null);
+    setExtractedPage(null);
+    setExtracting(false);
+    setExtractScope('page');
+    setExtractMode('one_shot');
+    setAskConsentOpen(true);
+  };
+
+  const handleConfirmAndAttachPage = async () => {
+    if (contextSharingDefault === 'off') {
+      setExtractedPage({
+        ok: false,
+        error: 'A partilha de contexto do navegador está desativada nas Definições.',
+      });
+      return;
+    }
     setErrorMsg(null);
     setExtracting(true);
-    setAskConsentOpen(true);
     setExtractedPage(null);
     try {
+      const safeLimit = Math.max(1000, Math.min(48_000, Number(maxContextChars) || 12_000));
+      let result: JarvisBrowserPageContent;
       if (isNativeBrowser && bridge?.browserExtractActivePage) {
-        const result = await bridge.browserExtractActivePage();
-        setExtractedPage(result);
-        if (!result.ok) setErrorMsg(result.error || 'Unable to extract page text.');
-      } else if (webPage) {
-        setExtractedPage({
-          ok: true,
-          url: webPage.url,
-          title: webPage.title,
-          text: webPage.text.slice(0, 12_000),
-          textLength: webPage.text.length,
-          truncated: webPage.text.length > 12_000,
+        result = await bridge.browserExtractActivePage({
+          scope: extractScope,
+          tabId: activeTab?.id,
+          maxChars: safeLimit,
         });
+      } else if (webPage) {
+        if (extractScope === 'selection') {
+          result = {
+            ok: false,
+            error: 'A extração de seleção em tempo real não está disponível no modo web preview. Utilize a app Desktop Electron ou escolha "Página inteira" / "Apenas metadados".',
+          };
+        } else if (extractScope === 'metadata') {
+          result = {
+            ok: true,
+            url: webPage.url,
+            title: webPage.title,
+            text: '',
+            textLength: 0,
+            originalChars: 0,
+            truncated: false,
+            scope: 'metadata',
+            capturedAt: new Date().toISOString(),
+          };
+        } else {
+          const text = webPage.text.slice(0, safeLimit);
+          result = {
+            ok: true,
+            url: webPage.url,
+            title: webPage.title,
+            text,
+            textLength: text.length,
+            originalChars: webPage.text.length,
+            truncated: webPage.text.length > safeLimit,
+            scope: 'page',
+            capturedAt: new Date().toISOString(),
+          };
+        }
       } else {
-        setExtractedPage({ ok: false, error: 'Open a public webpage first before asking Jarvis.' });
+        result = { ok: false, error: 'Abra primeiro uma página web pública antes de partilhar com o Jarvis.' };
       }
+
+      if (!result.ok) {
+        setExtractedPage(result);
+        setErrorMsg(result.error || 'Unable to extract page content.');
+        return;
+      }
+
+      if (extractScope === 'selection' && (result.selectionEmpty || !result.text?.trim())) {
+        setExtractedPage({
+          ok: false,
+          scope: 'selection',
+          selectionEmpty: true,
+          error: 'Nenhum texto selecionado na página. Selecione texto no navegador ou escolha "Página inteira".',
+        });
+        return;
+      }
+
+      setAskConsentOpen(false);
+      onAskJarvisWithPage({
+        url: result.url!,
+        title: result.title || result.url!,
+        text: result.text || '',
+        truncated: Boolean(result.truncated),
+        originalChars: result.originalChars,
+        scope: result.scope ?? extractScope,
+        mode: extractMode,
+        tabId: result.tabId ?? activeTab?.id,
+        capturedAt: result.capturedAt ?? new Date().toISOString(),
+        navigationRevision: result.navigationRevision ?? activeTab?.navigationRevision,
+        redactedCount: result.redactedCount,
+        stale: false,
+      });
     } catch (err) {
       setExtractedPage({
         ok: false,
@@ -1150,7 +1234,7 @@ export function BrowserView({
                     Share Active Page with Jarvis
                   </h3>
                   <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                    Only the visible page text, title, and URL are shared. Cookies, passwords, storage, and scripts are never extracted.
+                    Escolha o que partilhar antes da extração. Cookies, palavras-passe, campos de formulário, storage e scripts nunca são lidos.
                   </p>
                 </div>
                 <button
@@ -1163,69 +1247,157 @@ export function BrowserView({
                 </button>
               </div>
 
-              {extracting && (
-                <div className="mt-5 flex items-center gap-2 text-xs text-slate-500">
-                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                  <span>Extracting visible text from page...</span>
+              <div className="mt-4 space-y-3">
+                {/* Metadata preview (no body extraction yet) */}
+                <div className="rounded-lg border border-slate-300/70 bg-slate-50 p-3 text-xs dark:border-sky-200/10 dark:bg-slate-900/70">
+                  <div className="font-medium text-slate-900 dark:text-slate-100">
+                    {(isNativeBrowser ? activeTab?.title : webPage?.title) || 'Sem título'}
+                  </div>
+                  <div className="mt-0.5 truncate font-mono text-[11px] text-slate-500">
+                    {(isNativeBrowser ? activeTab?.url : webPage?.url) || 'Nenhuma página pública aberta'}
+                  </div>
+                  <div className="mt-1.5 text-[10px] text-slate-500 dark:text-slate-400">
+                    Pré-visualização apenas de metadados — o conteúdo ainda não foi extraído.
+                  </div>
                 </div>
-              )}
 
-              {!extracting && extractedPage && extractedPage.ok && (
-                <div className="mt-4 space-y-3">
-                  <div className="rounded-lg border border-slate-300/70 bg-slate-50 p-3 text-xs dark:border-sky-200/10 dark:bg-slate-900/70">
-                    <div className="font-medium text-slate-900 dark:text-slate-100">{extractedPage.title}</div>
-                    <div className="mt-0.5 truncate font-mono text-[11px] text-slate-500">{extractedPage.url}</div>
-                    <div className="mt-2 text-[11px] text-slate-600 dark:text-slate-400">
-                      Extracted {(extractedPage.text?.length ?? 0).toLocaleString()} characters
-                      {extractedPage.truncated ? ' (truncated to safety cap)' : ''}
+                {/* Scope selector */}
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                    Âmbito de extração
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    {(
+                      [
+                        { id: 'page', label: 'Página inteira', desc: 'Texto legível' },
+                        { id: 'selection', label: 'Apenas seleção', desc: isNativeBrowser ? 'Texto selecionado' : 'Só Desktop' },
+                        { id: 'metadata', label: 'Só metadados', desc: 'Título e URL' },
+                      ] as const
+                    ).map((opt) => {
+                      const disabled = opt.id === 'selection' && !isNativeBrowser;
+                      const selected = extractScope === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={disabled}
+                          onClick={() => {
+                            setExtractScope(opt.id);
+                            setExtractedPage(null);
+                          }}
+                          className={`rounded-lg border px-2.5 py-2 text-left text-[11px] transition-colors ${
+                            selected
+                              ? 'border-sky-500 bg-sky-500/12 text-sky-900 dark:text-sky-100'
+                              : 'border-slate-300/70 bg-white/60 text-slate-700 hover:border-sky-400/50 dark:border-sky-200/12 dark:bg-slate-900/60 dark:text-slate-300'
+                          } disabled:cursor-not-allowed disabled:opacity-45`}
+                        >
+                          <div className="font-semibold">{opt.label}</div>
+                          <div className="text-[10px] opacity-75">{opt.desc}</div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {!isNativeBrowser && (
+                    <div className="text-[10px] text-amber-700 dark:text-amber-300">
+                      Modo web preview: a extração de seleção em tempo real está disponível apenas na aplicação Desktop Electron.
                     </div>
-                  </div>
+                  )}
+                </div>
 
-                  <div
-                    className={`rounded-lg border px-3 py-2 text-xs ${
-                      activeAiInfo.provider === 'ollama'
-                        ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-900 dark:text-emerald-200'
-                        : 'border-amber-500/35 bg-amber-500/10 text-amber-900 dark:text-amber-200'
-                    }`}
+                {/* Sharing mode selector */}
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                    Duração na conversa
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setExtractMode('one_shot')}
+                      className={`rounded-lg border px-2.5 py-2 text-left text-[11px] transition-colors ${
+                        extractMode === 'one_shot'
+                          ? 'border-sky-500 bg-sky-500/12 text-sky-900 dark:text-sky-100'
+                          : 'border-slate-300/70 bg-white/60 text-slate-700 dark:border-sky-200/12 dark:bg-slate-900/60 dark:text-slate-300'
+                      }`}
+                    >
+                      <div className="font-semibold">Apenas próxima mensagem</div>
+                      <div className="text-[10px] opacity-75">Remove automaticamente após enviar</div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setExtractMode('linked')}
+                      className={`rounded-lg border px-2.5 py-2 text-left text-[11px] transition-colors ${
+                        extractMode === 'linked'
+                          ? 'border-sky-500 bg-sky-500/12 text-sky-900 dark:text-sky-100'
+                          : 'border-slate-300/70 bg-white/60 text-slate-700 dark:border-sky-200/12 dark:bg-slate-900/60 dark:text-slate-300'
+                      }`}
+                    >
+                      <div className="font-semibold">Vincular à conversa</div>
+                      <div className="text-[10px] opacity-75">Mantém até atualizar ou desvincular</div>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Destination notice */}
+                <div
+                  className={`rounded-lg border px-3 py-2 text-xs ${
+                    activeAiInfo.provider === 'ollama'
+                      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-900 dark:text-emerald-200'
+                      : 'border-amber-500/35 bg-amber-500/10 text-amber-900 dark:text-amber-200'
+                  }`}
+                >
+                  <strong>
+                    {activeAiInfo.provider === 'ollama' ? 'Local processing:' : 'Cloud processing:'}
+                  </strong>{' '}
+                  {activeAiInfo.provider === 'ollama'
+                    ? `Processado localmente por ${activeAiInfo.providerLabel} (${activeAiInfo.modelName}).`
+                    : `Será enviado para ${activeAiInfo.providerLabel} (${activeAiInfo.modelName}) mediante autorização de consentimento.`}
+                </div>
+
+                {contextSharingDefault === 'off' && (
+                  <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-800 dark:text-rose-200">
+                    A partilha de páginas está desativada nas Definições (Navegador e Pesquisa).
+                  </div>
+                )}
+
+                {extracting && (
+                  <div className="flex items-center gap-2 text-xs text-slate-500">
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                    <span>A extrair contexto selecionado...</span>
+                  </div>
+                )}
+
+                {!extracting && extractedPage && !extractedPage.ok && (
+                  <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-800 dark:text-rose-200">
+                    {extractedPage.error || 'Could not extract readable page content.'}
+                  </div>
+                )}
+
+                <div className="flex justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setAskConsentOpen(false)}
+                    className="rounded-lg border border-slate-300/80 px-3 py-1.5 text-xs font-medium text-slate-700 dark:border-sky-200/15 dark:text-slate-300"
                   >
-                    <strong>
-                      {activeAiInfo.provider === 'ollama' ? 'Local processing:' : 'Cloud processing:'}
-                    </strong>{' '}
-                    Page text will be sent to {activeAiInfo.providerLabel} ({activeAiInfo.modelName}).
-                  </div>
-
-                  <div className="flex justify-end gap-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => setAskConsentOpen(false)}
-                      className="rounded-lg border border-slate-300/80 px-3 py-1.5 text-xs font-medium text-slate-700 dark:border-sky-200/15 dark:text-slate-300"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setAskConsentOpen(false);
-                        onAskJarvisWithPage({
-                          url: extractedPage.url!,
-                          title: extractedPage.title || extractedPage.url!,
-                          text: extractedPage.text || '',
-                          truncated: Boolean(extractedPage.truncated),
-                        });
-                      }}
-                      className="rounded-lg bg-sky-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400"
-                    >
-                      Attach to AI Chat
-                    </button>
-                  </div>
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={
+                      extracting ||
+                      contextSharingDefault === 'off' ||
+                      !(isNativeBrowser ? activeTab?.url : webPage?.url)
+                    }
+                    onClick={() => void handleConfirmAndAttachPage()}
+                    className="rounded-lg bg-sky-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-45"
+                  >
+                    {extractScope === 'metadata'
+                      ? 'Anexar metadados'
+                      : extractScope === 'selection'
+                        ? 'Extrair seleção e anexar'
+                        : 'Extrair e anexar ao Chat'}
+                  </button>
                 </div>
-              )}
-
-              {!extracting && extractedPage && !extractedPage.ok && (
-                <div className="mt-4 rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-800 dark:text-rose-200">
-                  {extractedPage.error || 'Could not extract readable page content.'}
-                </div>
-              )}
+              </div>
             </div>
           </div>
         )}

@@ -580,11 +580,37 @@ function createIpcHandlers(deps) {
       return browser.clearSessionData(options);
     },
 
-    'jarvis:browser-extract-active-page': async (event) => {
+    'jarvis:browser-extract-active-page': async (event, rawOptions) => {
       assertTrusted(event);
       const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
       if (!browser) return { ok: false, error: 'Browser manager unavailable.' };
-      return browser.extractActivePageContent();
+      if (rawOptions === undefined || rawOptions === null) {
+        return browser.extractActivePageContent();
+      }
+      if (typeof rawOptions !== 'object' || Array.isArray(rawOptions)) {
+        return { ok: false, error: 'Invalid extraction options payload.' };
+      }
+      const cleanOptions = {};
+      if (rawOptions.scope !== undefined) {
+        if (rawOptions.scope !== 'page' && rawOptions.scope !== 'selection' && rawOptions.scope !== 'metadata') {
+          return { ok: false, error: 'Invalid extraction scope. Use "page", "selection", or "metadata".' };
+        }
+        cleanOptions.scope = rawOptions.scope;
+      }
+      if (rawOptions.tabId !== undefined) {
+        if (typeof rawOptions.tabId !== 'string' || !rawOptions.tabId.trim() || rawOptions.tabId.trim().length > 120) {
+          return { ok: false, error: 'Invalid tabId.' };
+        }
+        cleanOptions.tabId = rawOptions.tabId.trim();
+      }
+      if (rawOptions.maxChars !== undefined) {
+        const n = Number(rawOptions.maxChars);
+        if (!Number.isFinite(n) || n < 200 || n > 48000) {
+          return { ok: false, error: 'maxChars must be a number between 200 and 48000.' };
+        }
+        cleanOptions.maxChars = Math.floor(n);
+      }
+      return browser.extractActivePageContent(cleanOptions);
     },
 
     'jarvis:browser-update-settings': async (event, patch) => {

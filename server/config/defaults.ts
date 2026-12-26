@@ -67,6 +67,9 @@ export function getApplicationDefaults(): JarvisConfig {
       homeUrl: 'https://duckduckgo.com',
       searchEngineUrl: 'https://duckduckgo.com/?q={query}',
       persistSession: true,
+      contextSharingDefault: 'ask',
+      maxContextChars: 12000,
+      autoRefreshLocal: false,
     },
     research: {
       autoResearchEnabled: true,

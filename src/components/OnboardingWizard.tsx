@@ -402,7 +402,7 @@ export function OnboardingWizard({
                 <div>
                   <div className="font-medium">Authorize external web research tools</div>
                   <p className="mt-0.5 text-[11px] text-slate-400">
-                    Allows J.O.C.A.S.T.A. to query public search providers when web lookup is requested.
+                    Allows J.A.R.V.I.S. and J.O.C.A.S.T.A. to query public search providers when web lookup is requested.
                   </p>
                 </div>
                 <input

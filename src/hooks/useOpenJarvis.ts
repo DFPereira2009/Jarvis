@@ -412,6 +412,14 @@ export function useOpenJarvis() {
           title: string;
           text: string;
           truncated?: boolean;
+          originalChars?: number;
+          scope?: 'page' | 'selection' | 'metadata';
+          mode?: 'one_shot' | 'linked';
+          tabId?: string;
+          capturedAt?: string;
+          navigationRevision?: number;
+          stale?: boolean;
+          redactedCount?: number;
         };
       } = {}
     ) => {
@@ -470,6 +478,7 @@ export function useOpenJarvis() {
           errorCode?: string;
           retryable?: boolean;
           warning?: string;
+          browserContextNotice?: string;
           modelErrorCode?: string;
           modelRetryable?: boolean;
           fallbackWarning?: {

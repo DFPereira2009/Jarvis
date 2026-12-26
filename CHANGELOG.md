@@ -6,6 +6,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-26
+
+### Added
+- **Integrated Browser Page Context for AI (Phase 5)**:
+  - Explicit extraction scopes (`page`, `selection`, `metadata`) and attachment modes (`one_shot`, `linked`) via `electron/browser-manager.cjs`, `electron/ipc-handlers.cjs`, and `electron/preload.cjs` (`jarvis:browser-extract-active-page` / `browserExtractActivePage(options?)`) with full zero-argument backward compatibility.
+  - Metadata-first **"Share Active Page with Jarvis"** dialog in `BrowserView.tsx` with scope selector, mode selector, destination banner (local vs. cloud), and honest disabling of `selection` in web preview.
+  - Chat browser context bar and **"Usar página aberta"** action in `ChatView.tsx`, displaying tab label, URL, active/stale freshness status, scope/mode controls, local-only `autoRefreshLocal` toggle, manual refresh, unlink, notices, per-message context metadata (`scope`, domain, char count, processing mode, stale/truncation/redaction/injection flags), and inline cloud consent authorization/cancel challenge UI.
+  - New Phase 5 browser context settings under `Settings → Browser` (`browser.contextSharingDefault`: `'ask' | 'off' | 'session_local'`, `browser.maxContextChars`: `1000–48000`, `browser.autoRefreshLocal`: default `false`) validated and migrated across `server/config/` and `server/security/validation.ts`.
+  - Pure frontend context policy and freshness helper (`src/utils/browserContext.ts`) tracking tab switches, URL changes, `navigationRevision`, and title changes — never auto-refreshing for cloud destinations.
+  - Adaptive model context budgeting (`computeBrowserContextCharBudget`) and `[UNTRUSTED BROWSER PAGE CONTEXT]` system instruction grounding in `server/ai.ts` across Ollama, OpenRouter, NVIDIA, and Gemini.
+  - Deictic PT/EN browser-context detection (`isDeicticBrowserContextQuery`) in `server/research/decision.ts` to skip redundant web searches when the user asks about the attached page while preserving explicit web search requests.
+  - Automated Phase 5 unit and integration test suites (`server/research/phase5-browser-context.test.ts` and `electron/browser-context.test.cjs`) registered under `test:phase5`, `test:electron`, and `test:all`.
+
+### Fixed
+- Closed a critical cloud-consent binding gap in `POST /api/chat` by passing fenced `browserContext` inside `consentPayload.extraContext` to `consentManager.evaluateCloudRequest()`, ensuring SHA-256 payload binding and sensitive-data detection cover attached browser page content.
+- Eliminated premature extraction in the browser share flow before the user selects a scope and confirms.
+- Prevented `selection` scope from falling back to full-page text when no text is selected.
+- Skipped JavaScript injection entirely for `metadata` scope and enforced verified `wc.getURL()` over script-reported URLs.
+- Prevented full browser page text from being persisted inside chat message history (persisting lightweight `ChatBrowserContext` metadata only).
+
+### Security
+- Hardened DOM extraction in `electron/browser-manager.cjs` to run in an isolated world (`executeJavaScriptInIsolatedWorld(9417, ...)`) on Electron 35 and exclude sensitive/hidden/executable elements (`INPUT`, `TEXTAREA`, `SELECT`, `BUTTON`, `SCRIPT`, `STYLE`, `NOSCRIPT`, `TEMPLATE`, `SVG`, `CANVAS`, `IFRAME`, `OBJECT`, `EMBED`, `HEAD`, `[hidden]`, `[aria-hidden="true"]`, `[contenteditable]`, password/autocomplete `cc-*`/`one-time-code` fields, and `display:none`/`visibility:hidden`).
+- Expanded PT/EN prompt-injection detection (`INJECTION_PATTERNS`), added boundary-tag breakout escaping (`escapeBoundaryTags`), sensitive secret redaction (`redactSensitivePageText` / `redactSensitiveText`), and `fenceUntrustedBrowserContext()` in `server/research/security.ts`.
+- Logged `prompt_injection_flagged` audit events in `POST /api/chat` when untrusted browser context triggers injection heuristics.
+
 ## [1.2.0] - 2026-12-24
 
 ### Added
