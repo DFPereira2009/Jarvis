@@ -339,21 +339,82 @@ export function extractStructuredContent(html: string, url: string): {
     if (rows.length > 0) tables.push(rows);
   }
 
-  // Prefer <main> or <article> body if present
+  // Prefer <main> or <article> body if present, and strip tables before block extraction
+  // so table data is not duplicated outside [Extracted Tables].
   const mainMatch = cleaned.match(/<(?:main|article)[^>]*>([\s\S]*?)<\/(?:main|article)>/i);
   const bodyHtml = mainMatch ? mainMatch[1] : cleaned;
+  const bodyHtmlWithoutTables = bodyHtml.replace(/<table[\s\S]*?<\/table>/gi, ' ');
+
+  const UNIT_VALUE_RE =
+    /\d+(?:[.,]\d+)?\s*(?:°\s*[cf]?|º\s*[cf]?|%|km\/h|mph|m\/s|mm|cm|hpa|mb|gb|tb|kb|w|kw|v|hz|ghz|mhz)(?=$|[\s,.;:)/])/i;
 
   const textBlocks: string[] = [];
+  const seenBlocks = new Set<string>();
+  const pushUniqueBlock = (raw: string): void => {
+    const normalized = raw.replace(/\s+/g, ' ').trim();
+    if (!normalized) return;
+    const key = normalized.toLowerCase();
+    if (seenBlocks.has(key)) return;
+    seenBlocks.add(key);
+    textBlocks.push(normalized);
+  };
+
   const blockRegex = /<(?:h1|h2|h3|p|li|pre)[^>]*>([\s\S]*?)<\/(?:h1|h2|h3|p|li|pre)>/gi;
   let match: RegExpExecArray | null;
-  while ((match = blockRegex.exec(bodyHtml)) !== null && textBlocks.length < 120) {
+  while ((match = blockRegex.exec(bodyHtmlWithoutTables)) !== null && textBlocks.length < 120) {
     const block = stripTags(match[1]);
-    if (block.length >= 20) textBlocks.push(block);
+    if (block.length >= 20 || (block.length >= 3 && UNIT_VALUE_RE.test(block))) {
+      pushUniqueBlock(block);
+    }
   }
 
-  const contentText = (
-    textBlocks.length > 0 ? textBlocks.join('\n\n') : stripTags(bodyHtml)
-  ).slice(0, 14_000);
+  // Second pass: capture compact unit-bearing leaf elements (weather/spec badges, spans, dd/dt, and innermost divs)
+  const NESTED_BLOCK_RE = /<(?:table|tr|td|th|ul|ol|p|h1|h2|h3|div|section|article)\b/i;
+  const pushLeafCandidate = (innerHtml: string): void => {
+    if (NESTED_BLOCK_RE.test(innerHtml)) return;
+    const leafText = stripTags(innerHtml);
+    if (leafText.length >= 3 && leafText.length <= 140 && UNIT_VALUE_RE.test(leafText)) {
+      const normalizedKey = leafText.replace(/\s+/g, ' ').trim().toLowerCase();
+      const alreadyIncluded = [...seenBlocks].some(
+        (existing) => existing === normalizedKey || existing.includes(normalizedKey)
+      );
+      if (!alreadyIncluded) {
+        pushUniqueBlock(leafText);
+      }
+    }
+  };
+
+  // Pass A: inline leaf elements (never blocked by outer container <div>s)
+  const inlineLeafRegex =
+    /<(span|strong|dd|dt|small|b)(?:\s[^>]*)?>((?:(?!<\1\b)[\s\S]){1,350}?)<\/\1>/gi;
+  let inlineMatch: RegExpExecArray | null;
+  while ((inlineMatch = inlineLeafRegex.exec(bodyHtmlWithoutTables)) !== null && textBlocks.length < 140) {
+    pushLeafCandidate(inlineMatch[2]);
+  }
+
+  // Pass B: innermost <div> elements without nested block elements
+  const innerDivRegex = /<div(?:\s[^>]*)?>((?:(?!<div\b)[\s\S]){1,350}?)<\/div>/gi;
+  let divMatch: RegExpExecArray | null;
+  while ((divMatch = innerDivRegex.exec(bodyHtmlWithoutTables)) !== null && textBlocks.length < 140) {
+    pushLeafCandidate(divMatch[1]);
+  }
+
+  const tableLines: string[] = [];
+  for (const tbl of tables.slice(0, 2)) {
+    const formattedRows = tbl
+      .slice(0, 10)
+      .map((row) => row.map((cell) => cell.trim()).filter(Boolean).join(' | '))
+      .filter(Boolean);
+    if (formattedRows.length > 0) {
+      tableLines.push(formattedRows.join('\n'));
+    }
+  }
+  const baseText =
+    textBlocks.length > 0 ? textBlocks.join('\n\n') : stripTags(bodyHtmlWithoutTables);
+  const combinedText =
+    tableLines.length > 0 ? `${baseText}\n\n[Extracted Tables]\n${tableLines.join('\n---\n')}` : baseText;
+
+  const contentText = combinedText.slice(0, 14_000);
   const excerpt = contentText.slice(0, 360).trim();
 
   const textInjectionFlags = detectPromptInjection(contentText);

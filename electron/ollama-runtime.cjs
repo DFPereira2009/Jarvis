@@ -721,63 +721,147 @@ class OllamaRuntimeManager extends EventEmitter {
   async _terminateOwnedChild() {
     const child = this.ownedChild;
     const pid = this.ownedPid;
-    this.ownedChild = null;
-    this.ownedPid = null;
 
     if (!child || child.exitCode !== null) {
-      return { exited: true, forced: false };
+      this.ownedChild = null;
+      this.ownedPid = null;
+      return { exited: true, forced: false, accessDenied: false };
     }
 
-    return new Promise((resolve) => {
+    const runWinTaskkill = (args) =>
+      new Promise((resolve) => {
+        let settled = false;
+        let killer;
+        let stderr = '';
+        let stdout = '';
+        const finish = (outcome) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(killTimer);
+          resolve(outcome);
+        };
+        const killTimer = setTimeout(() => {
+          finish({ exitCode: null, timedOut: true, stderr, stdout });
+        }, 4000);
+        try {
+          killer = this.spawnImpl('taskkill', args, {
+            windowsHide: true,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            shell: false,
+          });
+          if (killer.stdout && typeof killer.stdout.on === 'function') {
+            killer.stdout.on('data', (chunk) => {
+              if (stdout.length < 1024) stdout += String(chunk);
+            });
+          }
+          if (killer.stderr && typeof killer.stderr.on === 'function') {
+            killer.stderr.on('data', (chunk) => {
+              if (stderr.length < 1024) stderr += String(chunk);
+            });
+          }
+          killer.once('exit', (code) => finish({ exitCode: code, timedOut: false, stderr, stdout }));
+          killer.once('error', (err) =>
+            finish({ exitCode: -1, timedOut: false, stderr: stderr || err.message, stdout })
+          );
+        } catch (err) {
+          finish({
+            exitCode: -1,
+            timedOut: false,
+            stderr: err instanceof Error ? err.message : String(err),
+            stdout,
+          });
+        }
+      });
+
+    const result = await new Promise((resolve) => {
       let settled = false;
-      const done = (result) => {
+      const done = (outcome) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        resolve(result);
+        resolve(outcome);
       };
 
-      child.once('exit', () => done({ exited: true, forced: false }));
+      child.once('exit', () => done({ exited: true, forced: false, accessDenied: false }));
 
+      let killError = null;
       try {
         child.kill('SIGTERM');
-      } catch {
+      } catch (err) {
+        killError = err;
         try {
           child.kill();
-        } catch {
-          done({ exited: true, forced: false });
-          return;
+          killError = null;
+        } catch (err2) {
+          killError = err2;
         }
       }
 
-      const timer = setTimeout(() => {
+      const forceTerminate = async () => {
         if (child.exitCode !== null) {
-          done({ exited: true, forced: false });
+          done({ exited: true, forced: false, accessDenied: false });
           return;
         }
-        // Kill ONLY our exact tracked PID (never by process name)
+
+        let accessDenied = Boolean(
+          killError && /eperm|access is denied|denied/i.test(String(killError.code || killError.message || ''))
+        );
+
         if (this.platform === 'win32' && typeof pid === 'number' && pid > 0) {
-          try {
-            const killer = this.spawnImpl('taskkill', ['/PID', String(pid), '/T', '/F'], {
-              windowsHide: true,
-              stdio: 'ignore',
-              shell: false,
-            });
-            killer.once('exit', () => done({ exited: true, forced: true }));
-            killer.once('error', () => done({ exited: true, forced: true }));
+          const treeRes = await runWinTaskkill(['/PID', String(pid), '/T', '/F']);
+          const treeMsg = `${treeRes.stderr || ''} ${treeRes.stdout || ''}`.trim();
+          const treeDenied = /access is denied|acesso negado|eperm/i.test(treeMsg);
+          if (treeDenied) accessDenied = true;
+
+          if (treeRes.exitCode === 0 && !treeRes.timedOut) {
+            done({ exited: true, forced: true, accessDenied: false });
             return;
-          } catch {
-            // Fall through to SIGKILL
+          }
+
+          if (treeRes.exitCode !== 0 && !treeRes.timedOut) {
+            this.appendLog(
+              'TERM_WARN',
+              `taskkill /T /F (pid=${pid}) exited ${treeRes.exitCode}: ${sanitizeLogLine(treeMsg || 'unknown error')}`
+            );
+            // Retry targeting just the root PID without /T in case a protected runner child caused Access Denied
+            const directRes = await runWinTaskkill(['/PID', String(pid), '/F']);
+            const directMsg = `${directRes.stderr || ''} ${directRes.stdout || ''}`.trim();
+            if (/access is denied|acesso negado|eperm/i.test(directMsg)) accessDenied = true;
+            if (directRes.exitCode === 0) {
+              done({ exited: true, forced: true, accessDenied });
+              return;
+            }
+            if (directRes.exitCode !== 0) {
+              this.appendLog(
+                'TERM_WARN',
+                `taskkill /F (pid=${pid}) exited ${directRes.exitCode}: ${sanitizeLogLine(directMsg || 'unknown error')}`
+              );
+            }
           }
         }
+
         try {
           child.kill('SIGKILL');
-        } catch {
-          // Ignore race
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/eperm|access is denied|denied/i.test(msg)) accessDenied = true;
         }
-        done({ exited: true, forced: true });
-      }, this.shutdownTimeoutMs);
+
+        done({
+          exited: child.exitCode !== null,
+          forced: true,
+          accessDenied,
+        });
+      };
+
+      const timer = setTimeout(() => {
+        void forceTerminate();
+      }, killError ? 0 : this.shutdownTimeoutMs);
     });
+
+    this.ownedChild = null;
+    this.ownedPid = null;
+    return result;
   }
 
   async stop() {
@@ -791,11 +875,18 @@ class OllamaRuntimeManager extends EventEmitter {
     const result = await this._terminateOwnedChild();
     this.ownership = 'none';
     this.status = this.binaryInstalled ? 'installed_stopped' : 'not_installed';
-    this.error = null;
-    this.guidance = 'Jarvis-managed Ollama server stopped.';
-    this.appendLog('STOP', `Stopped Jarvis-managed Ollama process (pid=${pid ?? 'unknown'}, forced=${result.forced}).`);
+    this.error = result.accessDenied && !result.exited
+      ? `Windows denied permission to terminate a child process (pid=${pid ?? 'unknown'}).`
+      : null;
+    this.guidance = result.accessDenied && !result.exited
+      ? 'Ollama runner process closed or remains protected by OS permissions. Check Task Manager if Ollama stays resident.'
+      : 'Jarvis-managed Ollama server stopped.';
+    this.appendLog(
+      'STOP',
+      `Stopped Jarvis-managed Ollama process (pid=${pid ?? 'unknown'}, exited=${result.exited}, forced=${result.forced}${result.accessDenied ? ', accessDenied=true' : ''}).`
+    );
     this.emitState();
-    return { ok: true, stopped: true, forced: result.forced, state: this.getState() };
+    return { ok: true, stopped: true, forced: result.forced, exited: result.exited, accessDenied: Boolean(result.accessDenied), state: this.getState() };
   }
 
   async dispose() {

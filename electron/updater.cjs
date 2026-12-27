@@ -255,7 +255,7 @@ function evaluateReleaseCompatibility(rel, assets, options = {}) {
   const platform = String(options.platform || 'win32').toLowerCase();
   const arch = String(options.arch || 'x64').toLowerCase();
   const installMode = options.installMode || 'installed';
-  const currentVersion = options.currentVersion || '1.0.0';
+  const currentVersion = options.currentVersion || require('./package.json').version;
   const parsedSemver = options.parsedSemver || parseSemver(rel?.tag_name || '');
   const meta = {
     ...extractReleaseMetadata(rel, parsedSemver),
@@ -515,7 +515,7 @@ function tryLoadElectronUpdater() {
 class UpdaterService extends EventEmitter {
   constructor(options = {}) {
     super();
-    this.currentVersion = String(options.appVersion || '1.2.0');
+    this.currentVersion = String(options.appVersion || require('./package.json').version);
     this.currentBuildId =
       typeof options.currentBuildId === 'string' && options.currentBuildId.trim()
         ? options.currentBuildId.trim()

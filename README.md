@@ -8,13 +8,13 @@
 
 Instale e utilize o Jarvis como qualquer aplicação Windows — **sem exigir Node.js, Git, Python, terminal ou base de dados externa aos utilizadores finais**.
 
-[![Descarregar Instalador NSIS](https://img.shields.io/badge/Instalador-Jarvis--Setup--1.3.0--x64.exe-0ea5e9?style=for-the-badge)](https://github.com/DFPereira2009/Jarvis/releases/latest/download/Jarvis-Setup-1.3.0-x64.exe)
-[![Descarregar Portable](https://img.shields.io/badge/Portable-Jarvis--Portable--1.3.0--x64.exe-10b981?style=for-the-badge)](https://github.com/DFPereira2009/Jarvis/releases/latest/download/Jarvis-Portable-1.3.0-x64.exe)
+[![Descarregar Instalador NSIS](https://img.shields.io/badge/Instalador-Jarvis--Setup--1.4.0--x64.exe-0ea5e9?style=for-the-badge)](https://github.com/DFPereira2009/Jarvis/releases/latest/download/Jarvis-Setup-1.4.0-x64.exe)
+[![Descarregar Portable](https://img.shields.io/badge/Portable-Jarvis--Portable--1.4.0--x64.exe-10b981?style=for-the-badge)](https://github.com/DFPereira2009/Jarvis/releases/latest/download/Jarvis-Portable-1.4.0-x64.exe)
 [![Todas as Releases](https://img.shields.io/badge/GitHub-Releases-1e293b?style=for-the-badge)](https://github.com/DFPereira2009/Jarvis/releases)
 
 [![Licença: MIT](https://img.shields.io/badge/Licen%C3%A7a-MIT-38bdf8.svg)](./LICENSE)
 [![Plataforma: Windows 10/11 x64](https://img.shields.io/badge/Plataforma-Windows%2010%2F11%20x64-0ea5e9.svg)](./WINDOWS_EXE_GUIDE.md)
-[![Versão](https://img.shields.io/badge/Vers%C3%A3o-1.3.0-0284c7.svg)](./CHANGELOG.md)
+[![Versão](https://img.shields.io/badge/Vers%C3%A3o-1.4.0-0284c7.svg)](./CHANGELOG.md)
 [![CI](https://img.shields.io/badge/CI-Lint%20%2B%20Build%20%2B%20Tests-10b981.svg)](./.github/workflows/ci.yml)
 
 </div>
@@ -28,7 +28,7 @@ O **Jarvis** é uma aplicação desktop **local-first e híbrida** de inteligên
 Os seus dados, configurações e memória ficam armazenados localmente no seu computador. O uso de fornecedores cloud ou do **Ollama** (modelos locais) é opcional e depende sempre da sua escolha.
 
 > [!NOTE]
-> **Estado atual e versão:** `1.3.0` (Windows desktop x64). A primeira publicação oficial no GitHub Releases é acionada pelo maintainer através de uma tag Git `v*` — consulte a [página de Releases](https://github.com/DFPereira2009/Jarvis/releases). Atualmente não existem capturas de ecrã estáticas incluídas neste repositório.
+> **Estado atual e versão:** `1.4.0` (Windows desktop x64 — em validação antes da release final). A publicação oficial no GitHub Releases é acionada pelo maintainer através de uma tag Git `v*` — consulte a [página de Releases](https://github.com/DFPereira2009/Jarvis/releases). Atualmente não existem capturas de ecrã estáticas incluídas neste repositório.
 
 ---
 
@@ -36,8 +36,8 @@ Os seus dados, configurações e memória ficam armazenados localmente no seu co
 
 | Modo | Ficheiro / Comando | Indicado Para | Localização dos Dados | Guia Completo |
 | --- | --- | --- | --- | --- |
-| **A. Instalação Normal (NSIS)** *(Recomendado)* | `Jarvis-Setup-1.3.0-x64.exe` | Utilização diária no Windows 10 / 11 | `%APPDATA%\Jarvis\data\` | [Guia de Instalação Windows](./WINDOWS_EXE_GUIDE.md#a-instalação-normal-nsis) |
-| **B. Versão Portable** | `Jarvis-Portable-1.3.0-x64.exe` | Execução a partir de pasta ou pen USB sem instalação | `<PastaDoExecutável>\Jarvis-Data\` *(com fallback para `%APPDATA%\Jarvis\data\` se só-leitura)* | [Guia Portable](./WINDOWS_EXE_GUIDE.md#b-versão-portable) |
+| **A. Instalação Normal (NSIS)** *(Recomendado)* | `Jarvis-Setup-1.4.0-x64.exe` | Utilização diária no Windows 10 / 11 | `%APPDATA%\Jarvis\data\` | [Guia de Instalação Windows](./WINDOWS_EXE_GUIDE.md#a-instalação-normal-nsis) |
+| **B. Versão Portable** | `Jarvis-Portable-1.4.0-x64.exe` | Execução a partir de pasta ou pen USB sem instalação | `<PastaDoExecutável>\Jarvis-Data\` *(com fallback para `%APPDATA%\Jarvis\data\` se só-leitura)* | [Guia Portable](./WINDOWS_EXE_GUIDE.md#b-versão-portable) |
 | **C. Desenvolvimento** | `npm run dev:desktop` | Contribuidores e compilação a partir do código-fonte | `./data` no workspace (ou AppData em preview de produção) | [Guia de Desenvolvimento e Releases](./docs/windows-desktop.md#desenvolvimento-a-partir-do-código-fonte) |
 
 ---
@@ -50,7 +50,7 @@ Os seus dados, configurações e memória ficam armazenados localmente no seu co
   - Seletor rápido de modelo no HUD e proteção de consentimento explícito antes de enviar conteúdo sensível para fornecedores cloud.
 - **Memória Persistente Local (`SQLite + FTS5`):**
   - Grafo de conhecimento local com entidades, relações temporais, pesquisa BM25 + semântica, deteção de contradições e backups locais.
-- **Navegador Integrado e Contexto de Página para IA (v1.3.0):**
+- **Navegador Integrado e Contexto de Página para IA (introduzido na v1.3.0):**
   - Navegador `WebContentsView` embutido no Electron com controlo explícito de partilha de página (**`page`**, **`selection`** ou **`metadata`**) e modos **`one_shot`** ou **`linked`**.
   - Isolamento contra injeção de prompts, redação automática de segredos e aviso antes de enviar contexto para fornecedores cloud.
 - **Pesquisa Web Verificada:**
@@ -77,7 +77,7 @@ Os seus dados, configurações e memória ficam armazenados localmente no seu co
 
 ## Plataformas Suportadas
 
-- **Windows 10 / 11 (64-bit x64):** Plataforma desktop principal distribuída via instalador NSIS (`Jarvis-Setup-1.3.0-x64.exe`) e executável Portable (`Jarvis-Portable-1.3.0-x64.exe`).
+- **Windows 10 / 11 (64-bit x64):** Plataforma desktop principal distribuída via instalador NSIS (`Jarvis-Setup-1.4.0-x64.exe`) e executável Portable (`Jarvis-Portable-1.4.0-x64.exe`).
 - **Desenvolvimento multiplataforma:** Compilação do frontend/servidor e validação de staging (`npm run build:electron:prepare`) podem ser executadas em Windows, Linux ou macOS com Node.js 22 LTS+.
 
 *(Consulte a matriz completa de compatibilidade e requisitos em [`docs/compatibility.md`](./docs/compatibility.md).)*

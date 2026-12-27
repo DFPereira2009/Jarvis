@@ -35,6 +35,7 @@ test('Sidebar navigation preserves all existing destinations and adds browser, c
     'ai',
     'optimizer',
     'printers',
+    'recorder',
     'research',
     'devices',
     'integrations',

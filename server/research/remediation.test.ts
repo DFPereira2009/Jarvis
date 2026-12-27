@@ -24,6 +24,7 @@ import {
   formatResearchContextForPrompt,
   ResearchAgentService,
 } from './agent';
+import { extractStructuredContent } from './extractor';
 import {
   classifyResearchError,
   createDefaultAdapters,
@@ -727,3 +728,116 @@ test('F2: ResearchAgentService reports not_configured cleanly and attributes to 
     cleanup();
   }
 });
+
+test('Phase 0 (Braga weather): Tavily avoids topic=news for weather, sorts recent sources ahead of stale ones, extracts tables/units, and warns on >2d weather sources', async () => {
+  const { agent, registry, cleanup } = makeTempRegistry({ tavilyApiKey: 'tvly-weather_test_123' });
+  const origFetch = globalThis.fetch;
+  const tavilyBodies: Array<Record<string, unknown>> = [];
+
+  try {
+    registry.updateProvider('searxng', { enabled: false });
+    registry.updateProvider('brave', { enabled: false });
+    registry.updateProvider('langsearch', { enabled: false });
+    registry.updateProvider('wikipedia', { enabled: false });
+    registry.updateProvider('tavily', { enabled: true, priority: 10 });
+
+    const twoYearsAgo = new Date(Date.now() - 400 * 86_400_000).toISOString();
+    const todayIso = new Date().toISOString();
+
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const s = String(url);
+      if (s.includes('api.tavily.com')) {
+        tavilyBodies.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                url: 'https://www.ipma.pt/old-article-braga',
+                title: 'Tempo antigo em Braga',
+                content: 'Artigo de arquivo com 24°C no verão passado.',
+                published_date: twoYearsAgo,
+              },
+              {
+                url: 'https://meteored.pt/previsao-braga-amanha',
+                title: 'Previsão Braga Amanhã',
+                content: 'Máxima 16°C, mínima 9°C, chuva fraca 30%.',
+                published_date: todayIso,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      throw new Error(`Unexpected fetch URL: ${s}`);
+    }) as typeof fetch;
+
+    const searchRes = await registry.searchWithFallback('previsão tempo Braga amanhã', 4, undefined, {
+      freshness: 'oneDay',
+      language: 'pt-PT',
+      country: 'PT',
+    });
+
+    assert.equal(tavilyBodies.length, 1);
+    assert.notEqual(tavilyBodies[0]?.topic, 'news', 'Weather queries must NOT force Tavily topic=news');
+    assert.equal(searchRes.hits[0]?.url, 'https://meteored.pt/previsao-braga-amanha', 'Recent source must rank above 400-day-old official/archive hit');
+
+    // Outdated weather warning triggers for > 2 days old sources and appears in prompt context
+    const report = await agent.runResearch('previsão tempo Braga amanhã', {
+      maxSources: 3,
+      fetchPages: false,
+      overrideQuery: 'previsão tempo Braga amanhã',
+      searchOptions: { freshness: 'oneDay', language: 'pt-PT', country: 'PT' },
+    });
+    const staleSrc = report.sources.find((s) => s.url.includes('old-article-braga'));
+    assert.ok(staleSrc?.outdatedWarning && /Outdated weather source/i.test(staleSrc.outdatedWarning));
+    const promptBlock = formatResearchContextForPrompt(report, 4);
+    assert.match(promptBlock, /Outdated Warning:/);
+    assert.match(promptBlock, /NEVER guess or invent missing numbers/i);
+    assert.match(ANTI_FABRICATION_GROUNDING_RULES, /Never guess, estimate, extrapolate/i);
+
+    // Structured HTML extraction preserves short temperature cells and tables
+    const extracted = extractStructuredContent(
+      '<html><head><title>Braga Tempo</title></head><body><main><p>18°C</p><table><tr><th>Dia</th><th>Temp</th></tr><tr><td>Amanhã</td><td>16°C / 9°C</td></tr></table></main></body></html>',
+      'https://example.pt/braga'
+    );
+    assert.match(extracted.contentText, /18°C/);
+    assert.match(extracted.contentText, /16°C \/ 9°C/);
+  } finally {
+    globalThis.fetch = origFetch;
+    cleanup();
+  }
+});
+
+test('Phase 1.1: extractStructuredContent captures compact unit-bearing leaf span/div blocks without duplicating HTML tables', () => {
+  const html = `
+    <html>
+      <head><title>Previsão Meteorológica Braga</title></head>
+      <body>
+        <main>
+          <p>Previsão atualizada para hoje em Braga.</p>
+          <div class="card">
+            <span class="temp">19°C</span>
+            <span class="hum">85%</span>
+            <div class="wind">Vento: 15 km/h</div>
+            <span class="noise">Menu</span>
+          </div>
+          <table>
+            <tr><th>Hora</th><th>Temp</th></tr>
+            <tr><td>15:00</td><td>21°C</td></tr>
+          </table>
+        </main>
+      </body>
+    </html>
+  `;
+  const res = extractStructuredContent(html, 'https://example.pt/tempo');
+  assert.match(res.contentText, /19°C/);
+  assert.match(res.contentText, /85%/);
+  assert.match(res.contentText, /Vento: 15 km\/h/);
+  assert.doesNotMatch(res.contentText, /Menu/);
+
+  const beforeTables = res.contentText.split('[Extracted Tables]')[0] || '';
+  assert.doesNotMatch(beforeTables, /15:00/, 'Table cells should appear only under [Extracted Tables]');
+  assert.match(res.contentText, /\[Extracted Tables\][\s\S]*15:00 \| 21°C/);
+});
+
+

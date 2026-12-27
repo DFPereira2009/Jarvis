@@ -95,12 +95,13 @@ test('phase8: resolveDesktopStorage preserves NSIS, legacy OpenJarvis, Portable 
   }
 });
 
-test('phase8: manifests and all 3 lockfile headers match version 1.3.0 and bump-version preserves strict sync', async () => {
+test('phase8: manifests and all 3 lockfile headers match root version and bump-version preserves strict sync', async () => {
   const bumpMod = await import(pathToFileURL(path.join(ROOT_DIR, 'scripts', 'bump-version.mjs')).href);
+  const rootPkgVersion = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8')).version;
 
-  // Real repository must pass strict sync validation at 1.3.0
+  // Real repository must pass strict sync validation across all manifests and lockfiles
   const realSync = bumpMod.validateVersionSync(ROOT_DIR);
-  assert.equal(realSync.version, '1.3.0');
+  assert.equal(realSync.version, rootPkgVersion);
   assert.equal(realSync.manifests.length, 3);
   assert.equal(realSync.lockfiles.length, 3);
 

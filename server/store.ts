@@ -260,6 +260,9 @@ export class LocalStore {
         vramGb: hardware.gpu.vramGb,
         ramGb: hardware.memory.totalGb,
         cpu: hardware.cpu.model,
+        vramFreeGb: hardware.gpu.vramFreeGb ?? null,
+        availableRamGb: hardware.memory.availableGb ?? null,
+        vramMeasured: Boolean(hardware.gpu.vramMeasured),
       };
 
       if (software) {

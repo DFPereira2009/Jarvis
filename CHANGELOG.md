@@ -6,6 +6,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-27
+
+### Added
+- **Native Screen Recording & Capture (v1.4.0 Phase 2, Clean-Room MIT)**:
+  - Independent native Electron 35 implementation (`electron/screen-recorder.cjs`, zero external dependencies, no FFmpeg/Python/drivers, no Cap code or AGPL-3.0 assets) supporting full-screen capture, specific window selection, multi-monitor metadata/thumbnails via `desktopCapturer`, and static PNG screenshots.
+  - Chunked local recording lifecycle (`start`, `appendChunk`, `pause`, `resume`, `stop`, `abort`) with strict state machine, paused-time-accurate elapsed duration, optional microphone mixing and Windows WASAPI loopback system audio (with graceful video-only fallback), quality presets (`720p30`, `1080p30`, `1080p60`, `native`), and safe partial-recording finalization on quit (`dispose({ preservePartial: true })`).
+  - Integrated native **Capture** workspace view (`src/components/ScreenRecorderView.tsx`, `src/shared/screenRecorder.ts`) with explicit user-initiated source loading, live preview, inline recording indicator persisting in the sidebar across tab switches, Windows Tray status updates, close-while-recording confirmation guard, local WebM/PNG library with chunked preview playback, inline rename, native export dialog, reveal in folder, and two-step confirmed-only deletion (never auto-deleting user files).
+  - Security & privacy hardening: zero silent capture, zero cloud uploads, zero automatic AI transmission, strict `jarvis:recorder-*` trusted-origin IPC checks, explicit `setDisplayMediaRequestHandler` denial for unguarded prompts in `electron/security.cjs`, filename sanitization (including Windows reserved names), PNG/JPEG magic-byte validation, and `path.resolve` + trailing-separator confinement rejecting symlinks and traversal.
+  - Automated test suites (`electron/screen-recorder.test.cjs` and `src/shared/screenRecorder.test.ts`) wired into `npm test` and `npm run test:electron`.
+- **Native Local AI Model Manager (Ollama, v1.4.0 Phase 1)**:
+  - Hardware-aware curated Ollama catalog (`src/shared/localModelCatalog.ts`) with 15 categorized models (`general`, `coding`, `reasoning`, `vision`, `embedding`), tag validation (`validateOllamaModelTag`), and automatic merging of custom user-installed Ollama models (`assessCatalogForHardware`).
+  - Explicit user-initiated model download & removal engine (`server/ollama-models.ts`, `OllamaModelManager`) with streaming NDJSON pull progress, active job queue, cancellation (`AbortController`), and deletion via `/api/models/ollama/catalog`, `/api/models/ollama/jobs`, `/api/models/ollama/pull`, `/api/models/ollama/pull/cancel`, and `/api/models/ollama/delete` — never downloading or deleting models automatically.
+  - Interactive Local Model Manager UI in `AiControlView.tsx` with search, category/hardware-fit filters, custom tag pull input, live progress bar + cancel, and two-step inline confirmation for deleting local models.
+  - Dedicated unit test suite (`server/ollama-model-manager.test.ts`) integrated into `npm run test:ai`.
+
+### Fixed
+- **Ollama Memory Exhaustion & Process Cleanup Hardening**:
+  - Classified `cudaMalloc failed: out of memory`, `unable to allocate`, `requires more system memory`, `llama runner process has terminated`, and `ggml_assert` as non-retryable `insufficient_memory` errors across streamed NDJSON chunks and HTTP error bodies (`classifyOllamaRuntimeError` in `server/ai.ts`, HTTP 409 mapping in `POST /api/chat`).
+  - Enforced pre-flight RAM+VRAM checks in `generateJarvisReply` (`server/ai.ts`) to prevent impossible oversized local models (e.g., `qwen4:latest` on 31.8 GB RAM hosts) from hitting Ollama unless explicitly allowed, and cleared `jarvisState` cleanly inside `finally` in `POST /api/chat`.
+  - Populated real free VRAM and available RAM telemetry (`vramFreeGb`, `availableRamGb`, `vramMeasured`) into `routingConfig.hardwareProfile` in `server/store.ts` and `selectModelRoute` (`src/shared/core.ts`).
+  - Hardened Electron Windows process termination in `electron/ollama-runtime.cjs` and `electron/backend-manager.cjs` to recover gracefully from `TerminateProcess: Access is denied` / `EPERM` when shutting down `taskkill /T` trees.
+- **Web Research Freshness, Tabular Extraction & Grounding**:
+  - Prevented Tavily from misrouting weather queries to `topic: 'news'`, added freshness-bucket sorting for time-sensitive queries (`server/research/providers.ts`), preserved compact weather table rows and numeric unit cells (`server/research/extractor.ts`), and tightened stale warnings (>2 days for weather, >30 days for fast-changing queries) with explicit prompt grounding rules (`server/research/agent.ts`, `server/ai.ts`).
+  - Improved `SafeRichText.tsx` link parsing for balanced-parenthesis Markdown URLs and bare `http(s)://` links.
+- **Electron Fallback Version Sync**: Replaced stale hardcoded fallback versions (`1.0.0`, `1.1.0`, `1.2.0`) in `electron/ipc-handlers.cjs` and `electron/updater.cjs` with `require('./package.json').version`.
+
 ## [1.3.0] - 2026-12-26
 
 ### Added

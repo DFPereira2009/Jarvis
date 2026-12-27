@@ -5,11 +5,14 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createInitialState } from '../src/shared/seed';
 import { ChatView, formatElapsedSeconds } from '../src/components/ChatView';
+import { SafeRichText } from '../src/components/SafeRichText';
 import {
   DEFAULT_OLLAMA_DIAGNOSTICS_TIMEOUT_MS,
   DEFAULT_OLLAMA_INITIAL_TIMEOUT_MS,
   DEFAULT_OLLAMA_STALL_TIMEOUT_MS,
   DEFAULT_OLLAMA_THINK_MODE,
+  classifyOllamaRuntimeError,
+  generateJarvisReply,
   generateOllamaCompletion,
   readOllamaChatResponse,
   runModelDiagnostics,
@@ -393,3 +396,260 @@ test('ChatView renders fallbackWarning, lastChatError, elapsed time, and Retry c
   assert.match(htmlSending, /Stop/);
   assert.match(htmlSending, /tabular-nums/);
 });
+
+test('Phase 0: classifies cudaMalloc OOM and streamed runner termination as insufficient_memory (non-retryable) and blocks pre-flight oversized local models', async () => {
+  const cudaOom = classifyOllamaRuntimeError('cudaMalloc failed: out of memory', 'qwen4:latest', 500);
+  assert.equal(cudaOom.errorCode, 'insufficient_memory');
+  assert.equal(cudaOom.retryable, false);
+
+  const runnerDied = classifyOllamaRuntimeError('llama runner process has terminated: exit status 2', 'qwen4:latest', 500);
+  assert.equal(runnerDied.errorCode, 'insufficient_memory');
+  assert.equal(runnerDied.retryable, false);
+
+  // Streamed NDJSON OOM error from Ollama must classify as insufficient_memory
+  const oomStream = makeDelayedStream([
+    { delayMs: 5, text: `${JSON.stringify({ error: 'model requires more system memory (43.0 GiB) than is available (31.8 GiB)' })}\n` },
+  ]);
+  const parsedOom = await readOllamaChatResponse(oomStream, { modelId: 'qwen4:latest' });
+  assert.equal(parsedOom.ok, false);
+  if (!parsedOom.ok) {
+    assert.equal(parsedOom.errorCode, 'insufficient_memory');
+    assert.equal(parsedOom.retryable, false);
+  }
+
+  // Pre-flight guard in generateJarvisReply must block ~43 GB model on 31.8 GB RAM BEFORE hitting Ollama HTTP
+  const state = createInitialState();
+  state.routingConfig.hardwareProfile = {
+    os: 'Windows 11',
+    gpu: 'NVIDIA GeForce RTX 3060',
+    vramGb: 12,
+    ramGb: 31.8,
+    cpu: 'Intel Core i5',
+  };
+  state.routingConfig.selectionMode = 'manual';
+  state.routingConfig.manualModelId = 'qwen4:latest';
+  state.models.unshift({
+    id: 'qwen4:latest',
+    name: 'qwen4:latest',
+    provider: 'ollama',
+    providerId: 'ollama',
+    family: 'qwen',
+    sizeGb: 36,
+    vramRequiredGb: 38,
+    ramRequiredGb: 43,
+    contextLength: 32768,
+    strengths: ['reasoning'],
+    installed: true,
+    loaded: false,
+    quantization: 'Q4_K_M',
+  });
+
+  let fetchCalled = false;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    fetchCalled = true;
+    throw new Error('Should not call Ollama HTTP when pre-flight blocks oversized model');
+  }) as typeof fetch;
+
+  try {
+    const blocked = await generateJarvisReply({
+      state,
+      prompt: 'Olá Jarvis',
+      agent: state.agents[0],
+      useProvider: 'ollama',
+      modelId: 'qwen4:latest',
+      allowCloudFallback: false,
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.errorCode, 'insufficient_memory');
+    assert.equal(blocked.retryable, false);
+    assert.equal(fetchCalled, false, 'Pre-flight must prevent doomed CUDA/offload launch');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('Phase 0: SafeRichText renders Markdown links with parens and bare URLs safely while rejecting unsafe schemes', () => {
+  const html = renderToStaticMarkup(
+    React.createElement(SafeRichText, {
+      text: 'Veja [IPMA](https://www.ipma.pt/pt/otempo/prev.localidade.hora/#Braga) e [Wiki](https://en.wikipedia.org/wiki/Braga_(city)) ou https://open-meteo.com/en/docs. Ignorar [bad](javascript:alert(1)).',
+    })
+  );
+  assert.match(html, /href="https:\/\/www\.ipma\.pt\/pt\/otempo\/prev\.localidade\.hora\/#Braga"/);
+  assert.match(html, /href="https:\/\/en\.wikipedia\.org\/wiki\/Braga_\(city\)"/);
+  assert.match(html, /href="https:\/\/open-meteo\.com\/en\/docs"/);
+  assert.equal(html.includes('href="javascript:'), false);
+});
+
+test('Phase 1.1: pre-flight blocks 92%-100% RAM exceeds_ram models, blocks zero-sizeGb models with large ramRequiredGb, and hydrates real /api/tags size without inventing metadata', async () => {
+  const hw = {
+    os: 'Windows 11',
+    gpu: 'NVIDIA GeForce RTX 3060',
+    vramGb: 12,
+    ramGb: 31.8,
+    cpu: 'Intel Core i5',
+  };
+
+  // Case 1: 92%-100% RAM gap (25.5 GB weights -> ~30.4 GB est. RAM vs 31.8 GB total RAM; > 92% threshold)
+  const stateBoundary = createInitialState();
+  stateBoundary.routingConfig.hardwareProfile = hw;
+  stateBoundary.routingConfig.selectionMode = 'manual';
+  stateBoundary.routingConfig.manualModelId = 'near-limit:latest';
+  stateBoundary.models.unshift({
+    id: 'near-limit:latest',
+    name: 'near-limit:latest',
+    provider: 'ollama',
+    providerId: 'ollama',
+    family: 'qwen',
+    sizeGb: 25.5,
+    vramRequiredGb: 27,
+    ramRequiredGb: 30.4,
+    contextLength: 8192,
+    strengths: ['reasoning'],
+    installed: true,
+    loaded: false,
+    quantization: 'Q4_K_M',
+  });
+
+  // Case 2: sizeGb === 0 but ramRequiredGb === 43 (sizeGb > 0 bypass previously skipped guard)
+  const stateZeroSize = createInitialState();
+  stateZeroSize.routingConfig.hardwareProfile = hw;
+  stateZeroSize.routingConfig.selectionMode = 'manual';
+  stateZeroSize.routingConfig.manualModelId = 'zero-size-big-ram:latest';
+  stateZeroSize.models.unshift({
+    id: 'zero-size-big-ram:latest',
+    name: 'zero-size-big-ram:latest',
+    provider: 'ollama',
+    providerId: 'ollama',
+    family: 'qwen',
+    sizeGb: 0,
+    vramRequiredGb: 0,
+    ramRequiredGb: 43,
+    contextLength: 8192,
+    strengths: ['reasoning'],
+    installed: true,
+    loaded: false,
+    quantization: 'Q4_K_M',
+  });
+
+  const origFetch = globalThis.fetch;
+  let chatCalled = false;
+  globalThis.fetch = (async (url: string | URL | Request) => {
+    const s = String(url);
+    if (s.endsWith('/api/chat')) {
+      chatCalled = true;
+    }
+    throw new Error(`Unexpected fetch to ${s}`);
+  }) as typeof fetch;
+
+  try {
+    const blockedBoundary = await generateJarvisReply({
+      state: stateBoundary,
+      prompt: 'Olá',
+      agent: stateBoundary.agents[0],
+      useProvider: 'ollama',
+      modelId: 'near-limit',
+      allowCloudFallback: false,
+    });
+    assert.equal(blockedBoundary.ok, false);
+    assert.equal(blockedBoundary.errorCode, 'insufficient_memory');
+    assert.equal(chatCalled, false);
+
+    const blockedZero = await generateJarvisReply({
+      state: stateZeroSize,
+      prompt: 'Olá',
+      agent: stateZeroSize.agents[0],
+      useProvider: 'ollama',
+      modelId: 'zero-size-big-ram:latest',
+      allowCloudFallback: false,
+    });
+    assert.equal(blockedZero.ok, false);
+    assert.equal(blockedZero.errorCode, 'insufficient_memory');
+    assert.equal(chatCalled, false);
+
+    // Case 3: Model with zero local metadata hydrates real size from /api/tags and blocks before /api/chat
+    const stateHydrate = createInitialState();
+    stateHydrate.routingConfig.hardwareProfile = hw;
+    stateHydrate.routingConfig.selectionMode = 'manual';
+    stateHydrate.routingConfig.manualModelId = 'unprobed-giant:latest';
+    stateHydrate.models.unshift({
+      id: 'unprobed-giant:latest',
+      name: 'unprobed-giant:latest',
+      provider: 'ollama',
+      providerId: 'ollama',
+      family: 'qwen',
+      sizeGb: 0,
+      vramRequiredGb: 0,
+      ramRequiredGb: 0,
+      contextLength: 8192,
+      strengths: ['reasoning'],
+      installed: true,
+      loaded: false,
+      quantization: 'Q4_K_M',
+    });
+
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      const s = String(url);
+      if (s.endsWith('/api/tags')) {
+        return new Response(
+          JSON.stringify({
+            models: [{ name: 'unprobed-giant:latest', size: 36 * 1024 ** 3 }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (s.endsWith('/api/chat')) {
+        chatCalled = true;
+      }
+      throw new Error(`Unexpected fetch to ${s}`);
+    }) as typeof fetch;
+
+    const blockedHydrated = await generateJarvisReply({
+      state: stateHydrate,
+      prompt: 'Olá',
+      agent: stateHydrate.agents[0],
+      useProvider: 'ollama',
+      modelId: 'unprobed-giant',
+      allowCloudFallback: false,
+    });
+    assert.equal(blockedHydrated.ok, false);
+    assert.equal(blockedHydrated.errorCode, 'insufficient_memory');
+    assert.equal(chatCalled, false);
+
+    // Case 4: Unknown size (size: 0 in /api/tags) does NOT invent size and proceeds to Ollama chat
+    globalThis.fetch = (async (url: string | URL | Request) => {
+      const s = String(url);
+      if (s.endsWith('/api/tags')) {
+        return new Response(
+          JSON.stringify({
+            models: [{ name: 'unprobed-giant:latest', size: 0 }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (s.endsWith('/api/chat')) {
+        chatCalled = true;
+        return new Response(
+          `${JSON.stringify({ message: { content: 'OK sem tamanho inventado' }, done: true })}\n`,
+          { status: 200, headers: { 'Content-Type': 'application/x-ndjson' } }
+        );
+      }
+      throw new Error(`Unexpected fetch to ${s}`);
+    }) as typeof fetch;
+
+    const allowedUnknown = await generateJarvisReply({
+      state: stateHydrate,
+      prompt: 'Olá',
+      agent: stateHydrate.agents[0],
+      useProvider: 'ollama',
+      modelId: 'unprobed-giant:latest',
+      allowCloudFallback: false,
+    });
+    assert.equal(allowedUnknown.ok, true);
+    assert.equal(chatCalled, true);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+

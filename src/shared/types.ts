@@ -32,6 +32,7 @@ export type WorkspaceTab =
   | 'ai'
   | 'optimizer'
   | 'printers'
+  | 'recorder'
   | 'research'
   | 'devices'
   | 'integrations'
@@ -157,6 +158,7 @@ export type AiErrorCode =
   | 'aborted'
   | 'invalid_config'
   | 'context_overflow'
+  | 'insufficient_memory'
   | 'provider_error'
   | 'empty_response'
   | 'policy_blocked';
@@ -179,6 +181,7 @@ export type ModelExecutionTier =
   | 'vram'
   | 'offload'
   | 'exceeds_ram'
+  | 'unknown'
   | 'unavailable';
 
 export type OllamaThinkMode = 'off' | 'auto' | 'on';
@@ -310,6 +313,9 @@ export interface AiRoutingConfig {
     vramGb: number;
     ramGb: number;
     cpu: string;
+    vramFreeGb?: number | null;
+    availableRamGb?: number | null;
+    vramMeasured?: boolean;
   };
 }
 
@@ -2171,6 +2177,92 @@ export interface JarvisDesktopBridge {
   ollamaStopOwned?: () => Promise<OllamaDesktopActionResult>;
   ollamaSetEndpoint?: (endpoint: string) => Promise<OllamaDesktopActionResult>;
   onOllamaStateChange?: (cb: (state: OllamaDesktopRuntimeState) => void) => () => void;
+  // Native Screen Recording & Capture
+  recorderGetState?: () => Promise<import('./screenRecorder').ScreenRecorderState>;
+  recorderListSources?: (options?: {
+    types?: Array<'screen' | 'window'>;
+    thumbnailWidth?: number;
+    thumbnailHeight?: number;
+  }) => Promise<import('./screenRecorder').ScreenRecorderSourcesResult>;
+  recorderStartSession?: (payload: {
+    sourceId: string;
+    sourceType: 'screen' | 'window';
+    sourceName: string;
+    fileName?: string;
+    mimeType?: string;
+    qualityPreset?: string;
+    width?: number;
+    height?: number;
+    fps?: number;
+    includeMic?: boolean;
+    includeSystemAudio?: boolean;
+  }) => Promise<import('./screenRecorder').ScreenRecorderActionResult>;
+  recorderAppendChunk?: (
+    sessionId: string,
+    chunk: Uint8Array | ArrayBuffer
+  ) => Promise<import('./screenRecorder').ScreenRecorderActionResult>;
+  recorderPauseSession?: (
+    sessionId: string
+  ) => Promise<import('./screenRecorder').ScreenRecorderActionResult>;
+  recorderResumeSession?: (
+    sessionId: string
+  ) => Promise<import('./screenRecorder').ScreenRecorderActionResult>;
+  recorderStopSession?: (
+    sessionId: string
+  ) => Promise<import('./screenRecorder').ScreenRecorderActionResult>;
+  recorderAbortSession?: (
+    sessionId: string,
+    reason?: string
+  ) => Promise<import('./screenRecorder').ScreenRecorderActionResult>;
+  recorderSaveScreenshot?: (payload: {
+    dataUrl: string;
+    fileName?: string;
+    sourceName?: string;
+    sourceType?: 'screen' | 'window';
+    width?: number;
+    height?: number;
+  }) => Promise<import('./screenRecorder').ScreenRecorderActionResult>;
+  recorderRename?: (
+    recordingId: string,
+    newName: string
+  ) => Promise<import('./screenRecorder').ScreenRecorderActionResult>;
+  recorderReadChunk?: (
+    recordingId: string,
+    offset?: number,
+    length?: number
+  ) => Promise<import('./screenRecorder').ScreenRecorderChunkResult>;
+  recorderExport?: (
+    recordingId: string
+  ) => Promise<import('./screenRecorder').ScreenRecorderActionResult>;
+  recorderReveal?: (
+    recordingId: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  recorderOpen?: (
+    recordingId: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  recorderOpenFolder?: () => Promise<{ ok: boolean; error?: string }>;
+  recorderDelete?: (
+    recordingId: string,
+    confirmed: boolean
+  ) => Promise<import('./screenRecorder').ScreenRecorderActionResult>;
+  recorderRecoverPartial?: (
+    fileName: string
+  ) => Promise<import('./screenRecorder').ScreenRecorderActionResult>;
+  recorderDeletePartial?: (
+    fileName: string,
+    confirmed: boolean
+  ) => Promise<import('./screenRecorder').ScreenRecorderActionResult>;
+  recorderReindexOrphans?: () => Promise<import('./screenRecorder').ScreenRecorderActionResult>;
+  onRecorderShutdownRequest?: (
+    cb: (request: import('./screenRecorder').RecorderShutdownRequest) => void
+  ) => () => void;
+  recorderShutdownAck?: (
+    requestId: string,
+    payload: import('./screenRecorder').RecorderShutdownAckPayload
+  ) => Promise<{ ok: boolean }>;
+  onRecorderStateChange?: (
+    cb: (state: import('./screenRecorder').ScreenRecorderState) => void
+  ) => () => void;
 }
 
 export type OllamaDesktopRuntimeStatus =

@@ -300,9 +300,11 @@ export function ChatView({
         ? 'VRAM + RAM offload'
         : activeAiInfo.executionTier === 'exceeds_ram'
           ? 'Exceeds est. RAM'
-          : activeAiInfo.executionTier === 'unavailable'
-            ? 'Unavailable'
-            : null;
+          : activeAiInfo.executionTier === 'unknown'
+            ? 'Unknown fit'
+            : activeAiInfo.executionTier === 'unavailable'
+              ? 'Unavailable'
+              : null;
 
   const isColdLoadWait = sending && activeAiInfo.provider === 'ollama' && elapsedMs >= 10_000;
 
@@ -329,7 +331,9 @@ export function ChatView({
                       ? 'text-amber-600 dark:text-amber-300'
                       : activeAiInfo.executionTier === 'offload'
                         ? 'text-amber-700 dark:text-amber-200'
-                        : 'text-emerald-700 dark:text-emerald-300'
+                        : activeAiInfo.executionTier === 'unknown'
+                          ? 'text-slate-600 dark:text-slate-400'
+                          : 'text-emerald-700 dark:text-emerald-300'
                 }`}
               >
                 · {executionTierLabel}

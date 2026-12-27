@@ -32,6 +32,7 @@ export const NAV_ITEMS: NavItemConfig[] = [
   { id: 'dashboard', label: 'Overview', group: 'main' },
 
   { id: 'research', label: 'Research', group: 'tools' },
+  { id: 'recorder', label: 'Capture', group: 'tools' },
   { id: 'printers', label: '3D Studio', group: 'tools' },
   { id: 'automation', label: 'Automation', group: 'tools' },
   { id: 'memory', label: 'Memory', group: 'tools' },

@@ -9,6 +9,7 @@ import { MemoryDatabase } from '../memory/db';
 import {
   isCurrentNewsQuery,
   isTimeSensitiveForWikipediaExclusion,
+  isWeatherQuery,
 } from './decision';
 import {
   sanitizeLangSearchOptions,
@@ -444,7 +445,7 @@ export function createDefaultAdapters(secretResolver?: ProviderSecretResolver): 
         };
         const timeRange = mapFreshnessToTimeRange(options?.freshness);
         if (timeRange) body.time_range = timeRange;
-        if (isCurrentNewsQuery(query)) body.topic = 'news';
+        if (!isWeatherQuery(query) && isCurrentNewsQuery(query)) body.topic = 'news';
 
         const resp = await fetch('https://api.tavily.com/search', {
           method: 'POST',
@@ -1102,9 +1103,25 @@ export class SearchProviderRegistry {
       });
     }
 
-    // Prioritize official/academic sources before community discussions
+    // Prioritize recency when time-sensitive, and official/academic sources before community discussions
     const tierOrder = { official: 0, academic: 1, reputable: 2, unknown: 3, community: 4 };
+    const isFreshSensitive = isTimeSensitiveForWikipediaExclusion(query, options?.freshness);
+    const computeFreshnessBucket = (publishedAt?: string | null): number => {
+      if (!publishedAt) return 2;
+      const ms = Date.parse(publishedAt);
+      if (!Number.isFinite(ms)) return 2;
+      const ageDays = (Date.now() - ms) / 86_400_000;
+      if (ageDays <= 7) return 0;
+      if (ageDays <= 45) return 1;
+      if (ageDays <= 180) return 3;
+      return 4;
+    };
     combined.sort((a, b) => {
+      if (isFreshSensitive) {
+        const fa = computeFreshnessBucket(a.publishedAt);
+        const fb = computeFreshnessBucket(b.publishedAt);
+        if (fa !== fb) return fa - fb;
+      }
       const qa = classifySourceQuality(a.url).tier;
       const qb = classifySourceQuality(b.url).tier;
       return tierOrder[qa] - tierOrder[qb];

@@ -774,3 +774,63 @@ test('15. Validates IPC sender origins, endpoints, missing runtime, and preload 
   assert.match(preloadSrc, /onOllamaStateChange/);
   assert.ok(!/child_process|execFile|spawn\(|ollamaExec|ollamaRunCommand/i.test(preloadSrc));
 });
+
+test('Phase 0: handles Windows TerminateProcess Access is denied cleanly without hanging or leaking child handle', async () => {
+  const child = createFakeChild({ pid: 99123, autoExitOnSigterm: false });
+  child.kill = () => {
+    const err = new Error('TerminateProcess failed: Access is denied');
+    err.code = 'EPERM';
+    throw err;
+  };
+
+  const spawnedCalls = [];
+  const manager = new OllamaRuntimeManager({
+    platform: 'win32',
+    binaryPath: 'C:\\Ollama\\ollama.exe',
+    fsImpl: createFakeFs(['C:\\Ollama\\ollama.exe']),
+    shutdownTimeoutMs: 25,
+    probeImpl: async () => ({
+      ok: true,
+      responding: true,
+      statusCode: 200,
+      error: null,
+      version: '0.6.8',
+      models: [],
+    }),
+    spawnImpl: (cmd, args) => {
+      spawnedCalls.push({ cmd, args });
+      const killer = new EventEmitter();
+      killer.stdout = new EventEmitter();
+      killer.stderr = new EventEmitter();
+      process.nextTick(() => {
+        if (args.includes('/T')) {
+          killer.stderr.emit('data', Buffer.from('ERROR: The process "99123" could not be terminated. Reason: Access is denied.'));
+          killer.emit('exit', 1);
+        } else {
+          // Direct fallback succeeds after /T failed on protected child handle
+          child.exitCode = 1;
+          killer.emit('exit', 0);
+        }
+      });
+      return killer;
+    },
+  });
+
+  manager.ownedChild = child;
+  manager.ownedPid = 99123;
+  manager.ownership = 'jarvis';
+  manager.status = 'ready';
+
+  const stopRes = await manager.stop();
+  assert.equal(stopRes.ok, true);
+  assert.equal(stopRes.stopped, true);
+  assert.equal(stopRes.forced, true);
+  assert.equal(stopRes.exited, true);
+  assert.equal(manager.ownedChild, null);
+  assert.equal(manager.ownedPid, null);
+  assert.equal(manager.ownership, 'none');
+  assert.equal(spawnedCalls.length, 2);
+  assert.deepEqual(spawnedCalls[0].args, ['/PID', '99123', '/T', '/F']);
+  assert.deepEqual(spawnedCalls[1].args, ['/PID', '99123', '/F']);
+});
+

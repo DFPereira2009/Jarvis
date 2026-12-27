@@ -2,6 +2,8 @@ const {
   app,
   BrowserWindow,
   WebContentsView,
+  desktopCapturer,
+  dialog,
   session,
   Tray,
   Menu,
@@ -21,6 +23,7 @@ const { AudioMixerManager } = require('./audio-mixer.cjs');
 const { UpdaterService, isTrustedGitHubHttpsUrl } = require('./updater.cjs');
 const { JarvisBrowserManager } = require('./browser-manager.cjs');
 const { OllamaRuntimeManager, DEFAULT_OLLAMA_ENDPOINT } = require('./ollama-runtime.cjs');
+const { ScreenRecorderManager, createAppShutdownController } = require('./screen-recorder.cjs');
 
 const ELECTRON_DIR = __dirname;
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -32,8 +35,22 @@ let audioMixer = null;
 let updaterService = null;
 let browserManager = null;
 let ollamaRuntime = null;
-let isQuitting = false;
-let cleanupFinished = false;
+let screenRecorder = null;
+const shutdownController = createAppShutdownController({
+  app,
+  dialog,
+  getMainWindow: () => mainWindow,
+  getScreenRecorder: () => screenRecorder,
+  timeoutMs: 8000,
+});
+
+function resolveShutdownAck(requestId, payload) {
+  shutdownController.resolveShutdownAck(requestId, payload);
+}
+
+function requestGracefulAppQuit(reason = 'Application closing') {
+  return shutdownController.requestGracefulAppQuit(reason);
+}
 let startupLockPromise = null;
 let startupSnapshot = {
   status: 'idle',
@@ -216,10 +233,11 @@ function createMainWindow() {
   mainWindow.on('focus', pushWindowState);
   mainWindow.on('blur', pushWindowState);
 
-  mainWindow.on('close', () => {
-    if (saveTimer) clearTimeout(saveTimer);
-    persistCurrentWindowBounds();
-    isQuitting = true;
+  mainWindow.on('close', (event) => {
+    shutdownController.handleWindowClose(event, () => {
+      if (saveTimer) clearTimeout(saveTimer);
+      persistCurrentWindowBounds();
+    });
   });
 
   mainWindow.on('closed', () => {
@@ -229,6 +247,70 @@ function createMainWindow() {
   return mainWindow;
 }
 
+function updateTrayMenu(recordingStatus = null) {
+  if (!tray) return;
+  const isRec = recordingStatus === 'recording' || recordingStatus === 'paused';
+  tray.setToolTip(
+    recordingStatus === 'recording'
+      ? 'Jarvis — Recording Screen'
+      : recordingStatus === 'paused'
+        ? 'Jarvis — Recording Paused'
+        : 'Jarvis'
+  );
+  const items = [];
+  if (isRec) {
+    items.push(
+      {
+        label: recordingStatus === 'paused' ? '● Recording Paused' : '● Recording Screen…',
+        enabled: false,
+      },
+      { type: 'separator' }
+    );
+  }
+  items.push(
+    {
+      label: 'Show Jarvis',
+      click: () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          if (mainWindow.isMinimized()) mainWindow.restore();
+          mainWindow.show();
+          mainWindow.focus();
+        }
+      },
+    },
+    {
+      label: 'Minimize to Tray',
+      click: () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.hide();
+        }
+      },
+    },
+    {
+      label: 'Restart Backend',
+      click: () => {
+        void bootBackend();
+      },
+    },
+    {
+      label: 'Open Data Folder',
+      click: () => {
+        const dataDir = getDataDir();
+        fs.mkdirSync(dataDir, { recursive: true });
+        shell.openPath(dataDir).catch(() => {});
+      },
+    },
+    { type: 'separator' },
+    {
+      label: 'Quit Jarvis',
+      click: () => {
+        void requestGracefulAppQuit('Tray menu quit');
+      },
+    }
+  );
+  tray.setContextMenu(Menu.buildFromTemplate(items));
+}
+
 function createTray() {
   if (tray) return tray;
   const { trayIcon } = getAppIcons();
@@ -236,51 +318,7 @@ function createTray() {
 
   const img = nativeImage.createFromPath(trayIcon).resize({ width: 16, height: 16 });
   tray = new Tray(img);
-  tray.setToolTip('Jarvis');
-  tray.setContextMenu(
-    Menu.buildFromTemplate([
-      {
-        label: 'Show Jarvis',
-        click: () => {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            if (mainWindow.isMinimized()) mainWindow.restore();
-            mainWindow.show();
-            mainWindow.focus();
-          }
-        },
-      },
-      {
-        label: 'Minimize to Tray',
-        click: () => {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.hide();
-          }
-        },
-      },
-      {
-        label: 'Restart Backend',
-        click: () => {
-          void bootBackend();
-        },
-      },
-      {
-        label: 'Open Data Folder',
-        click: () => {
-          const dataDir = getDataDir();
-          fs.mkdirSync(dataDir, { recursive: true });
-          shell.openPath(dataDir).catch(() => {});
-        },
-      },
-      { type: 'separator' },
-      {
-        label: 'Quit Jarvis',
-        click: () => {
-          isQuitting = true;
-          app.quit();
-        },
-      },
-    ])
-  );
+  updateTrayMenu(null);
 
   tray.on('double-click', () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -325,7 +363,7 @@ function ensureBackendManager() {
   });
 
   backendManager.on('crashed', (info) => {
-    if (isQuitting) return;
+    if (shutdownController.isQuitting()) return;
     publishStartupSnapshot({
       status: 'crashed',
       detail: 'Jarvis backend stopped unexpectedly.',
@@ -591,6 +629,22 @@ if (!gotLock) {
       }
     });
 
+    screenRecorder = new ScreenRecorderManager({
+      dataDir: getDataDir(),
+      desktopCapturer,
+      dialog,
+      shell,
+      screen,
+      getMainWindow: () => mainWindow,
+      platform: process.platform,
+    });
+    screenRecorder.on('state-changed', (nextState) => {
+      updateTrayMenu(nextState?.activeSession?.status || null);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('jarvis:recorder-state-changed', nextState);
+      }
+    });
+
     registerIpcHandlers(ipcMain, {
       appName: 'Jarvis',
       appVersion: app.getVersion(),
@@ -606,6 +660,8 @@ if (!gotLock) {
       getUpdater: () => updaterService,
       getBrowserManager: () => browserManager,
       getOllamaRuntime: () => ollamaRuntime,
+      getScreenRecorder: () => screenRecorder,
+      onRecorderShutdownAck: (requestId, payload) => resolveShutdownAck(requestId, payload),
       openExternalReleaseUrl: async (url) => {
         if (!isTrustedGitHubHttpsUrl(url, { releasePageOnly: true })) {
           return { ok: false, error: 'Untrusted release URL blocked.' };
@@ -621,8 +677,7 @@ if (!gotLock) {
       },
       showNotification: (payload) => showDesktopNotification(payload),
       quitApp: async () => {
-        isQuitting = true;
-        app.quit();
+        await requestGracefulAppQuit('IPC quit request');
       },
     });
 
@@ -633,50 +688,57 @@ if (!gotLock) {
 }
 
 app.on('before-quit', (event) => {
-  isQuitting = true;
-  if (cleanupFinished) return;
+  if (shutdownController.isCleanupFinished()) return;
 
-  if (updaterService) {
-    updaterService.dispose();
-    updaterService = null;
-  }
+  const allowed = shutdownController.handleBeforeQuit(event, () => {
+    if (updaterService) {
+      updaterService.dispose();
+      updaterService = null;
+    }
 
-  if (browserManager) {
-    browserManager.dispose();
-    browserManager = null;
-  }
+    if (screenRecorder) {
+      screenRecorder.dispose({ preservePartial: true });
+      screenRecorder = null;
+    }
 
-  if (audioMixer) {
-    audioMixer.dispose();
-    audioMixer = null;
-  }
+    if (browserManager) {
+      browserManager.dispose();
+      browserManager = null;
+    }
 
-  if (tray) {
-    tray.destroy();
-    tray = null;
-  }
+    if (audioMixer) {
+      audioMixer.dispose();
+      audioMixer = null;
+    }
 
-  const activeOllama = ollamaRuntime;
-  const activeBackend = backendManager;
-  ollamaRuntime = null;
-  backendManager = null;
+    if (tray) {
+      tray.destroy();
+      tray = null;
+    }
 
-  if (activeOllama || activeBackend) {
-    event.preventDefault();
-    cleanupFinished = true;
-    Promise.allSettled([
-      activeOllama ? activeOllama.dispose() : Promise.resolve(),
-      activeBackend ? activeBackend.stop() : Promise.resolve(),
-    ]).finally(() => {
-      app.exit(0);
-    });
-  } else {
-    cleanupFinished = true;
-  }
+    const activeOllama = ollamaRuntime;
+    const activeBackend = backendManager;
+    ollamaRuntime = null;
+    backendManager = null;
+
+    if (activeOllama || activeBackend) {
+      event.preventDefault();
+      shutdownController.setCleanupFinished(true);
+      Promise.allSettled([
+        activeOllama ? activeOllama.dispose() : Promise.resolve(),
+        activeBackend ? activeBackend.stop() : Promise.resolve(),
+      ]).finally(() => {
+        app.exit(0);
+      });
+    } else {
+      shutdownController.setCleanupFinished(true);
+    }
+  });
+  if (!allowed) return;
 });
 
 app.on('window-all-closed', () => {
-  isQuitting = true;
+  shutdownController.setIsQuitting(true);
   if (process.platform !== 'darwin') {
     app.quit();
   }

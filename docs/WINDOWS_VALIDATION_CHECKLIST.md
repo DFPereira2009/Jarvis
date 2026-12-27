@@ -1,7 +1,7 @@
-# Jarvis v1.3.0 — Checklist Final de Validação Manual no Windows
+# Jarvis v1.4.0 — Checklist Final de Validação Manual no Windows
 
-**Versão alvo:** `1.3.0`  
-**Artefactos oficiais:** `Jarvis-Setup-1.3.0-x64.exe` e `Jarvis-Portable-1.3.0-x64.exe`  
+**Versão alvo:** `1.4.0`  
+**Artefactos oficiais:** `Jarvis-Setup-1.4.0-x64.exe` e `Jarvis-Portable-1.4.0-x64.exe`  
 **Estado global da validação Windows:** **Não testado** *(a executar numa ronda única em Windows 10/11 x64)*
 
 > **Instrução:** Preencha os campos **Resultado observado** e atualize **Estado** (`Não testado` → `Aprovado` ou `Falhado`) apenas após executar realmente cada teste num computador Windows 10/11 x64. Não marque itens como aprovados com base apenas em testes automatizados em Linux.
@@ -16,14 +16,14 @@
 
 ## A. Instalação
 
-### A1. Instalador NSIS (`Jarvis-Setup-1.3.0-x64.exe`)
-- **Procedimento:** Executar `Jarvis-Setup-1.3.0-x64.exe` sem privilégios de administrador (`perMachine: false`, `asInvoker`). Caso o Windows SmartScreen alerte (build unsigned), confirmar o `SHA-256` em `SHA256SUMS.txt` e prosseguir via *Mais informações → Executar mesmo assim*. Concluir o assistente de instalação com pasta padrão ou personalizada.
+### A1. Instalador NSIS (`Jarvis-Setup-1.4.0-x64.exe`)
+- **Procedimento:** Executar `Jarvis-Setup-1.4.0-x64.exe` sem privilégios de administrador (`perMachine: false`, `asInvoker`). Caso o Windows SmartScreen alerte (build unsigned), confirmar o `SHA-256` em `SHA256SUMS.txt` e prosseguir via *Mais informações → Executar mesmo assim*. Concluir o assistente de instalação com pasta padrão ou personalizada.
 - **Resultado esperado:** Instalação concluída sem erros e sem exigir Node.js, Git, Python ou privilégios de administrador; aplicação inicia corretamente a partir do atalho.
 - **Resultado observado:** `________________________________________`
 - **Estado:** `Não testado` | `[ ] Aprovado` `[ ] Falhado` `[x] Não testado`
 
-### A2. Versão Portable (`Jarvis-Portable-1.3.0-x64.exe`)
-- **Procedimento:** Copiar `Jarvis-Portable-1.3.0-x64.exe` para uma pasta com permissão de escrita (ex.: `C:\Users\<utilizador>\Desktop\Jarvis-Portable\` ou pen USB) e executar diretamente. Repetir o teste numa pasta só-leitura (se aplicável) para verificar o fallback.
+### A2. Versão Portable (`Jarvis-Portable-1.4.0-x64.exe`)
+- **Procedimento:** Copiar `Jarvis-Portable-1.4.0-x64.exe` para uma pasta com permissão de escrita (ex.: `C:\Users\<utilizador>\Desktop\Jarvis-Portable\` ou pen USB) e executar diretamente. Repetir o teste numa pasta só-leitura (se aplicável) para verificar o fallback.
 - **Resultado esperado:** Execução imediata sem instalação. Em pasta gravável cria e utiliza `<PastaDoExecutável>\Jarvis-Data\`; em pasta só-leitura faz fallback limpo para `%APPDATA%\Jarvis\data\`.
 - **Resultado observado:** `________________________________________`
 - **Estado:** `Não testado` | `[ ] Aprovado` `[ ] Falhado` `[x] Não testado`
@@ -195,31 +195,31 @@
 ## E. Distribuição
 
 ### E1. Workflow GitHub Actions (`build-windows.yml`)
-- **Procedimento:** Quando o maintainer decidir publicar, disparar `workflow_dispatch` ou push de tag `v1.3.0` no GitHub Actions (`windows-latest`).
+- **Procedimento:** Quando o maintainer decidir publicar, disparar `workflow_dispatch` ou push de tag `v1.4.0` no GitHub Actions (`windows-latest`).
 - **Resultado esperado:** Todas as etapas (`npm ci`, `verify-native-deps`, `lint`, `build`, `test:all`, `build-electron.mjs`, `test-windows-release.ps1`, `prepare-release-notes.mjs`) concluem com sucesso.
 - **Resultado observado:** `________________________________________`
 - **Estado:** `Não testado` | `[ ] Aprovado` `[ ] Falhado` `[x] Não testado`
 
 ### E2. Instaladores publicados
-- **Procedimento:** Confirmar na página da release a existência e tamanho não nulo de `Jarvis-Setup-1.3.0-x64.exe`, `Jarvis-Portable-1.3.0-x64.exe` e ficheiro(s) `*.blockmap`.
+- **Procedimento:** Confirmar na página da release a existência e tamanho não nulo de `Jarvis-Setup-1.4.0-x64.exe`, `Jarvis-Portable-1.4.0-x64.exe` e ficheiro(s) `*.blockmap`.
 - **Resultado esperado:** Todos os artefactos presentes, descarregáveis e não corrompidos.
 - **Resultado observado:** `________________________________________`
 - **Estado:** `Não testado` | `[ ] Aprovado` `[ ] Falhado` `[x] Não testado`
 
 ### E3. Checksums (`SHA256SUMS.txt`)
-- **Procedimento:** Em PowerShell, executar `Get-FileHash .\Jarvis-Setup-1.3.0-x64.exe -Algorithm SHA256` e `Get-FileHash .\Jarvis-Portable-1.3.0-x64.exe -Algorithm SHA256` e comparar com `SHA256SUMS.txt`.
+- **Procedimento:** Em PowerShell, executar `Get-FileHash .\Jarvis-Setup-1.4.0-x64.exe -Algorithm SHA256` e `Get-FileHash .\Jarvis-Portable-1.4.0-x64.exe -Algorithm SHA256` e comparar com `SHA256SUMS.txt`.
 - **Resultado esperado:** Correspondência exata de todos os hashes SHA-256.
 - **Resultado observado:** `________________________________________`
 - **Estado:** `Não testado` | `[ ] Aprovado` `[ ] Falhado` `[x] Não testado`
 
 ### E4. Metadados (`latest.yml` e `release-env.json`)
 - **Procedimento:** Inspecionar `latest.yml` e `release-env.json` anexados à release.
-- **Resultado esperado:** Versão `1.3.0`, tag `v1.3.0`, canal `stable`, `isPrerelease: false`, `makeLatest: true`, `platform: win32`, `arch: x64`, `buildId` coerente e hash `sha512` presente em `latest.yml`.
+- **Resultado esperado:** Versão `1.4.0`, tag `v1.4.0`, canal `stable`, `isPrerelease: false`, `makeLatest: true`, `platform: win32`, `arch: x64`, `buildId` coerente e hash `sha512` presente em `latest.yml`.
 - **Resultado observado:** `________________________________________`
 - **Estado:** `Não testado` | `[ ] Aprovado` `[ ] Falhado` `[x] Não testado`
 
 ### E5. Notas de lançamento (`release-notes.md`)
-- **Procedimento:** Rever o texto publicado na página da GitHub Release `v1.3.0`.
+- **Procedimento:** Rever o texto publicado na página da GitHub Release `v1.4.0`.
 - **Resultado esperado:** Inclui aviso claro de build unsigned (SmartScreen), comparação NSIS vs. Portable, secção de requisitos/limitações, conteúdo do `CHANGELOG.md` e zero segredos ou caminhos privados.
 - **Resultado observado:** `________________________________________`
 - **Estado:** `Não testado` | `[ ] Aprovado` `[ ] Falhado` `[x] Não testado`
@@ -236,3 +236,35 @@ Após clonar o repositório em Windows (apenas para programadores/QA):
 - [ ] `npm.cmd run test:security`
 - [ ] `npm.cmd run test:all`
 - [ ] `pwsh -ExecutionPolicy Bypass -File scripts/test-windows-release.ps1` *(após gerar os `.exe`)*
+
+---
+
+## G. Gravação e Captura de Ecrã Nativa (v1.4.0 Fase 2)
+
+> **Estado:** **Não testado em Windows real** *(executar em Windows 10/11 x64 antes da release final 1.4.0)*.
+
+### G1. Seleção de fontes e privacidade
+- **Procedimento:** Abrir o separador **Capture**. Confirmar que nenhuma miniatura nem captura é feita antes de clicar em **Load Sources**. Clicar em **Load Sources** e alternar os filtros **All**, **Screens** e **Windows**.
+- **Resultado esperado:** Lista correta de monitores (com resolução real e indicação de monitor principal em setups multi-monitor) e janelas abertas. Sem captura silenciosa ao iniciar.
+- **Estado:** `Não testado` | `[ ] Aprovado` `[ ] Falhado` `[x] Não testado`
+
+### G2. Gravação, pausa, retoma, áudio e indicador
+- **Procedimento:** Selecionar um ecrã, testar **Preview Source**, iniciar **Start Recording** com microfone e áudio do sistema ativados, aguardar 5s, clicar **Pause**, aguardar 5s, clicar **Resume**, aguardar 5s e clicar **Stop & Save**. Repetir numa janela individual e sem microfone ligado.
+- **Resultado esperado:** Indicador **REC** visível no topo e na sidebar (mesmo ao mudar de separador) e no Tray do Windows; duração final exclui o tempo em pausa (~10s); áudio de sistema funciona em ecrã completo (limitação por janela documentada); ausência de microfone permite gravação apenas com vídeo sem crash.
+- **Estado:** `Não testado` | `[ ] Aprovado` `[ ] Falhado` `[x] Não testado`
+
+### G3. Captura PNG, biblioteca, exportação e eliminação confirmada
+- **Procedimento:** Capturar um screenshot (**Capture PNG**), pré-visualizar vídeo e PNG na biblioteca, renomear um item (tentar caracteres inválidos e nomes como `CON`), exportar via **Export** para pasta escolhida (testar cancelar e confirmar), testar **Show in Folder** e eliminar apenas após confirmação explícita (**Confirm Delete**).
+- **Resultado esperado:** Ficheiros abrem no Windows Media Player / VLC / Fotos; exportar preserva o original no Jarvis; eliminação exige 2.º passo de confirmação; nenhum ficheiro é apagado automaticamente.
+- **Estado:** `Não testado` | `[ ] Aprovado` `[ ] Falhado` `[x] Não testado`
+
+### G4. Encerramento seguro durante gravação (Janela e Tray)
+- **Procedimento:** Iniciar uma gravação de 5 segundos e tentar: (1) fechar a janela principal do Jarvis; e (2) escolher **Quit Jarvis** no ícone da Tray do Windows. Testar **Keep Recording** e **Stop & Save Recording**.
+- **Resultado esperado:** Aviso nativo único pergunta entre *Stop & Save Recording* e *Keep Recording* tanto ao fechar a janela como ao sair pela Tray; se cancelar, a gravação continua; se confirmar fechar, o renderer pára o `MediaRecorder`, faz *flush* do último chunk e finaliza a gravação sem perder o trecho final.
+- **Estado:** `Não testado` | `[ ] Aprovado` `[ ] Falhado` `[x] Não testado`
+
+### G5. Recuperação de `.part`, índice corrompido e limitação WebM
+- **Procedimento:** Verificar que um ficheiro `.part` órfão válido aparece no painel *Pending Recovery Files* (nunca apagado automaticamente), testar **Recover / Finalize** e verificar a nota sobre duração/seek (`EBML Cues`) dos WebM nativos no leitor do Windows. Testar também exportar `.webm` (sem aceitar extensão `.png`).
+- **Resultado esperado:** Nenhum ficheiro é apagado automaticamente; WebM nativo reproduz corretamente (duração/*seek* podem variar entre leitores sem FFmpeg); exportação bloqueia extensões incompatíveis.
+- **Estado:** `Não testado` | `[ ] Aprovado` `[ ] Falhado` `[x] Não testado`
+

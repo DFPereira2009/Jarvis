@@ -5,7 +5,9 @@ import {
   classifyTaskComplexity,
   computeOptimizationScore,
   detectSensitiveData,
+  estimateModelMemoryRequirement,
   formatBytes,
+  normalizeOllamaModelTag,
   normalizeWakeWord,
   searchMemories,
   selectModelRoute,
@@ -321,3 +323,45 @@ test('selectModelRoute classifies models requiring VRAM + RAM offloading as offl
   assert.equal(route.executionTier, 'offload');
   assert.ok(route.warning && /offload/i.test(route.warning));
 });
+
+test('Phase 1.1: normalizeOllamaModelTag canonicalizes implicit :latest and unknown zero-weight models return unknown tier', () => {
+  assert.equal(normalizeOllamaModelTag('llama3.2'), 'llama3.2:latest');
+  assert.equal(normalizeOllamaModelTag(' llama3.2:latest '), 'llama3.2:latest');
+  assert.equal(normalizeOllamaModelTag('llama3.2:3b'), 'llama3.2:3b');
+  assert.equal(normalizeOllamaModelTag('hf.co/Qwen/Qwen3-8B'), 'hf.co/Qwen/Qwen3-8B:latest');
+  assert.equal(normalizeOllamaModelTag('hf.co/Qwen/Qwen3-8B-GGUF:Q4_K_M'), 'hf.co/Qwen/Qwen3-8B-GGUF:Q4_K_M');
+
+  const hw = { vramGb: 12, ramGb: 32, vramMeasured: true, vramFreeGb: 10.5, availableRamGb: 20 };
+  const unknownEst = estimateModelMemoryRequirement(
+    {
+      id: 'unknown:latest',
+      provider: 'ollama',
+      quantization: 'Q4_K_M',
+      sizeGb: 0,
+      vramRequiredGb: 0,
+      ramRequiredGb: 0,
+      contextLength: 8192,
+    },
+    hw,
+    8192
+  );
+  assert.equal(unknownEst.compatibility, 'unknown');
+  assert.equal(unknownEst.executionTier, 'unknown');
+
+  const ramOnlyOversized = estimateModelMemoryRequirement(
+    {
+      id: 'giant-ram:latest',
+      provider: 'ollama',
+      quantization: 'Q4_K_M',
+      sizeGb: 0,
+      vramRequiredGb: 0,
+      ramRequiredGb: 43,
+      contextLength: 8192,
+    },
+    hw,
+    8192
+  );
+  assert.equal(ramOnlyOversized.compatibility, 'incompatible');
+  assert.equal(ramOnlyOversized.executionTier, 'exceeds_ram');
+});
+

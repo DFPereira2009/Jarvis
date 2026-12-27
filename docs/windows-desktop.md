@@ -1,6 +1,6 @@
 # Jarvis — Desenvolvimento, Empacotamento Windows e Releases
 
-**Versão de referência:** `1.3.0`
+**Versão de referência:** `1.4.0`
 
 Este documento destina-se a **programadores e maintainers** do Jarvis. Para instruções de instalação e utilização destinadas a utilizadores finais (NSIS, Portable, primeiro arranque, atualizações, dados e troubleshooting), consulte [`WINDOWS_EXE_GUIDE.md`](../WINDOWS_EXE_GUIDE.md).
 
@@ -42,7 +42,7 @@ npm --prefix electron ci
 
 - `src/` — Frontend React 19 + TypeScript + Tailwind CSS (`components/`, `hooks/`, `shared/`, `utils/`).
 - `server.ts` e `server/` — Backend Express local, configuração/segredos (`config/`), memória SQLite + FTS5 (`memory/`), pesquisa web (`research/`), fornecedores de IA (`ai-providers/`), orquestrador (`orchestrator/`), integrações/MCP (`integrations/`), segurança (`security/`), impressoras 3D (`printers/`) e 3D Print Studio (`print-studio/`).
-- `electron/` — Processo principal Electron 35 (`main.cjs`, `preload.cjs`, `backend-manager.cjs`, `browser-manager.cjs`, `ipc-handlers.cjs`, `ollama-runtime.cjs`, `audio-mixer.cjs`, `updater.cjs`, `security.cjs`, `window-state.cjs`, `electron-builder.yml` e testes).
+- `electron/` — Processo principal Electron 35 (`main.cjs`, `preload.cjs`, `backend-manager.cjs`, `browser-manager.cjs`, `ipc-handlers.cjs`, `ollama-runtime.cjs`, `screen-recorder.cjs`, `audio-mixer.cjs`, `updater.cjs`, `security.cjs`, `window-state.cjs`, `electron-builder.yml` e testes).
 - `scripts/` — Scripts de compilação, validação, versionamento e releases (`build-electron.mjs`, `bump-version.mjs`, `generate-build-info.mjs`, `prepare-release-notes.mjs`, `verify-native-deps.mjs`, `test-windows-release.ps1`).
 - `.github/workflows/` — Pipelines de CI (`ci.yml`) e build/publicação Windows (`build-windows.yml`).
 - `docs/` — Documentação técnica complementar.
@@ -112,6 +112,18 @@ Na shell desktop Windows, `electron/audio-mixer.cjs` expõe telemetria e control
 
 ---
 
+## Gravação e captura de ecrã nativa (v1.4.0 Fase 2 / Fase 2.1)
+
+Implementação **clean-room** compatível com licença **MIT** (`electron/screen-recorder.cjs`, `src/shared/screenRecorder.ts`, `src/components/ScreenRecorderView.tsx`), sem código, assets ou dependências do Cap (AGPL-3.0) e sem binários externos (FFmpeg, Python ou drivers adicionais):
+
+- **APIs nativas:** Electron 35 `desktopCapturer`, `screen`, `dialog`, `shell` e `MediaRecorder` (`video/webm` VP9/VP8 + Opus; capturas estáticas em `.png`).
+- **Armazenamento local confinado:** ficheiros guardados em `<dataDir>/recordings/` com índice atómico `recordings.json`, nomes sanitizados (incluindo nomes reservados Windows), validação de cabeçalhos mágicos em PNG/JPEG, validação estrita de `sourceId` (`screen:`/`window:` + cache de `desktopCapturer`), proteção contra *path traversal*/symlinks/junctions (incluindo `realpath` da diretoria `recordings/`), backup automático único (`recordings.json.corrupt.<timestamp>.bak`) em caso de índice corrompido, exportação assíncrona com validação de extensão compatível, rename/delete transacionais e eliminação apenas com confirmação explícita.
+- **Recuperação e encerramento seguro (Fase 2.1):** deteção de ficheiros `.part` órfãos no arranque (nunca eliminados automaticamente) com ações explícitas **Recover / Finalize** (validação de cabeçalho EBML) e **Delete** confirmado; coordenação graciosa entre processo principal e renderer ao fechar a janela, escolher **Quit Jarvis** na Tray ou chamar `app.quit()` (aguarda paragem e *flush* do último chunk com timeout seguro e preservação parcial).
+- **Privacidade:** zero captura silenciosa (miniaturas só carregam após clique explícito em *Load Sources*), zero uploads cloud, zero envio automático a modelos de IA e indicador ativo persistente na sidebar/Tray.
+- **Limitações conhecidas no Windows 10/11 e WebM:** o áudio do sistema via loopback WASAPI do Chromium funciona principalmente em captura de ecrã completo (o isolamento de áudio por janela individual não é garantido); ficheiros WebM produzidos em streaming pelo `MediaRecorder` do Chromium podem omitir duração final e índices de *seek* (`EBML Cues`) em alguns leitores (sem adicionar FFmpeg/binários externos na `1.4.0`); `readRecordingChunk()` mantém API síncrona endurecida com `fstatSync(fd)` para preservar o contrato atual; janelas protegidas por DRM surgem a preto por restrição do SO.
+
+---
+
 ## Publicação de Releases oficiais (Maintainers) {#publishing-an-official-release}
 
 O workflow **`.github/workflows/build-windows.yml`** automatiza compilação, validação, checksums e publicação de releases ao receber uma tag Git `v*`:
@@ -120,12 +132,12 @@ O workflow **`.github/workflows/build-windows.yml`** automatiza compilação, va
 2. Execute localmente a verificação e um dry-run das notas:
    ```bash
    npm run verify
-   node scripts/prepare-release-notes.mjs --skip-artifacts --tag v1.3.0
+   node scripts/prepare-release-notes.mjs --skip-artifacts --tag v1.4.0
    ```
 3. Quando estiver pronto para publicar, crie e envie a tag correspondente:
    ```bash
-   git tag v1.3.0
-   git push origin main v1.3.0
+   git tag v1.4.0
+   git push origin main v1.4.0
    ```
 4. O workflow executa:
    - **`concurrency`** (`cancel-in-progress: false`) para evitar execuções duplicadas para a mesma tag.
@@ -137,7 +149,7 @@ O workflow **`.github/workflows/build-windows.yml`** automatiza compilação, va
 
 | Canal | Exemplo de Tag | `prerelease` | `make_latest` |
 | --- | --- | --- | --- |
-| **Stable** | `v1.3.0` | `false` | `true` |
+| **Stable** | `v1.4.0` | `false` | `true` |
 | **Alpha** | `v1.4.0-alpha.1` | `true` | `false` |
 | **Beta** | `v1.4.0-beta.1` | `true` | `false` |
 | **Release Candidate (RC)** | `v1.4.0-rc.1` | `true` | `false` |

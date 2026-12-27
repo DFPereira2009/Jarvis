@@ -239,6 +239,7 @@ function assertElectronSourceFiles() {
     'browser-manager.cjs',
     'ipc-handlers.cjs',
     'ollama-runtime.cjs',
+    'screen-recorder.cjs',
     'security.cjs',
     'updater.cjs',
     'window-state.cjs',

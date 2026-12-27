@@ -15,6 +15,7 @@ import {
   Search,
   Settings,
   Smartphone,
+  Video,
   Workflow,
   X,
 } from 'lucide-react';
@@ -30,6 +31,7 @@ const TAB_ICONS: Record<WorkspaceTab, React.ComponentType<{ className?: string }
   agents: Bot,
   dashboard: LayoutDashboard,
   research: Search,
+  recorder: Video,
   printers: Printer,
   automation: Workflow,
   memory: Brain,
@@ -44,6 +46,7 @@ interface AppSidebarProps {
   collapsed: boolean;
   mobileOpen: boolean;
   pendingApprovals: number;
+  recordingActive?: boolean;
   agentName: string;
   emblemVariant: Parameters<typeof AgentEmblem>[0]['variant'];
   accentColor: string;
@@ -62,6 +65,7 @@ export function AppSidebar({
   collapsed,
   mobileOpen,
   pendingApprovals,
+  recordingActive = false,
   agentName,
   emblemVariant,
   accentColor,
@@ -198,10 +202,25 @@ export function AppSidebar({
                         {badgeCount}
                       </span>
                     )}
+                    {!isCompact && item.id === 'recorder' && recordingActive && (
+                      <span
+                        className="flex items-center gap-1.5 font-mono text-[10px] font-semibold tracking-wider text-rose-600 dark:text-rose-400"
+                        aria-label="Screen recording active"
+                      >
+                        <span className="h-2 w-2 rounded-full bg-rose-500 animate-pulse" />
+                        REC
+                      </span>
+                    )}
                     {isCompact && badgeCount > 0 && (
                       <span
                         className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-amber-500"
                         aria-label={`${badgeCount} pending approvals`}
+                      />
+                    )}
+                    {isCompact && item.id === 'recorder' && recordingActive && (
+                      <span
+                        className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-rose-500 animate-pulse"
+                        aria-label="Screen recording active"
                       />
                     )}
                     {/* Tooltip when collapsed */}

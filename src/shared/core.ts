@@ -30,6 +30,16 @@ export function resolveModelProviderId(
   return fallback;
 }
 
+/**
+ * Canonicalizes an Ollama model tag so implicit `:latest` matches explicit `:latest`
+ * (e.g. `llama3.2` and `llama3.2:latest` normalize to `llama3.2:latest`).
+ */
+export function normalizeOllamaModelTag(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  return trimmed.includes(':') ? trimmed : `${trimmed}:latest`;
+}
+
 export interface ClassificationResult {
   action: string;
   level: PermissionLevel;
@@ -135,7 +145,7 @@ export function estimateModelMemoryRequirement(
       kvCacheGb: 0,
       vramVerified: false,
       compatibility: 'unknown',
-      executionTier: 'offload',
+      executionTier: 'unknown',
       warning: 'Model size metadata is unavailable; performance and memory fit cannot be confirmed.',
       reason: 'Model size metadata is unavailable; refresh Ollama to inspect real memory requirements.',
     };
@@ -280,6 +290,8 @@ export function selectModelRoute(
   const sensitiveDetected = [...sensitiveSet];
   const vramBudget = config.hardwareProfile.vramGb;
   const ramBudget = config.hardwareProfile.ramGb;
+  const vramFreeBudget = config.hardwareProfile.vramFreeGb;
+  const availableRamBudget = config.hardwareProfile.availableRamGb;
   const selectionMode: 'auto' | 'manual' = config.selectionMode === 'manual' ? 'manual' : 'auto';
 
   // Strict MANUAL selection mode: NEVER silently substitute another model.
@@ -315,7 +327,10 @@ export function selectModelRoute(
       };
     }
 
-    const manualModel = models.find((m) => m.id === manualId);
+    const normalizedManualId = normalizeOllamaModelTag(manualId);
+    const manualModel =
+      models.find((m) => m.id === manualId) ??
+      models.find((m) => m.provider === 'ollama' && normalizeOllamaModelTag(m.id) === normalizedManualId);
     if (!manualModel) {
       const inferredProviderId: AiProviderId =
         config.manualProvider === 'ollama' ||
@@ -388,7 +403,13 @@ export function selectModelRoute(
       }
       const estimate = estimateModelMemoryRequirement(
         manualModel,
-        { vramGb: vramBudget, ramGb: ramBudget, vramMeasured: manualModel.vramVerified },
+        {
+          vramGb: vramBudget,
+          ramGb: ramBudget,
+          vramFreeGb: vramFreeBudget,
+          availableRamGb: availableRamBudget,
+          vramMeasured: manualModel.vramVerified ?? config.hardwareProfile.vramMeasured,
+        },
         config.defaultContextWindow
       );
       return {
@@ -473,14 +494,25 @@ export function selectModelRoute(
   );
 
   const preferred = options.preferredModelId
-    ? models.find((m) => m.id === options.preferredModelId)
+    ? (models.find((m) => m.id === options.preferredModelId) ??
+      models.find(
+        (m) =>
+          m.provider === 'ollama' &&
+          normalizeOllamaModelTag(m.id) === normalizeOllamaModelTag(options.preferredModelId!)
+      ))
     : undefined;
 
   if (preferred) {
     if (preferred.provider === 'ollama' && preferred.installed) {
       const estimate = estimateModelMemoryRequirement(
         preferred,
-        { vramGb: vramBudget, ramGb: ramBudget, vramMeasured: preferred.vramVerified },
+        {
+          vramGb: vramBudget,
+          ramGb: ramBudget,
+          vramFreeGb: vramFreeBudget,
+          availableRamGb: availableRamBudget,
+          vramMeasured: preferred.vramVerified ?? config.hardwareProfile.vramMeasured,
+        },
         config.defaultContextWindow
       );
       return {
@@ -551,22 +583,29 @@ export function selectModelRoute(
     const tierRank: Record<ModelExecutionTier, number> = {
       vram: 0,
       offload: 1,
-      exceeds_ram: 2,
-      unavailable: 3,
+      unknown: 2,
+      exceeds_ram: 3,
+      unavailable: 4,
     };
     const ranked = installedLocal
       .map((model) => ({
         model,
         estimate: estimateModelMemoryRequirement(
           model,
-          { vramGb: vramBudget, ramGb: ramBudget, vramMeasured: model.vramVerified },
+          {
+            vramGb: vramBudget,
+            ramGb: ramBudget,
+            vramFreeGb: vramFreeBudget,
+            availableRamGb: availableRamBudget,
+            vramMeasured: model.vramVerified ?? config.hardwareProfile.vramMeasured,
+          },
           config.defaultContextWindow
         ),
       }))
       .sort((a, b) => {
         const rankDiff =
-          tierRank[a.estimate.executionTier ?? 'offload'] -
-          tierRank[b.estimate.executionTier ?? 'offload'];
+          tierRank[a.estimate.executionTier ?? 'unknown'] -
+          tierRank[b.estimate.executionTier ?? 'unknown'];
         if (rankDiff !== 0) return rankDiff;
         if (a.model.id === config.activeLocalModelId) return -1;
         if (b.model.id === config.activeLocalModelId) return 1;
@@ -581,11 +620,23 @@ export function selectModelRoute(
   if (chosenLocal) {
     const estimate = estimateModelMemoryRequirement(
       chosenLocal,
-      { vramGb: vramBudget, ramGb: ramBudget, vramMeasured: chosenLocal.vramVerified },
+      {
+        vramGb: vramBudget,
+        ramGb: ramBudget,
+        vramFreeGb: vramFreeBudget,
+        availableRamGb: availableRamBudget,
+        vramMeasured: chosenLocal.vramVerified ?? config.hardwareProfile.vramMeasured,
+      },
       config.defaultContextWindow
     );
     const reasonPrefix = usedOffloadFallback
-      ? `Local-first route (${estimate.executionTier === 'exceeds_ram' ? 'exceeds estimated RAM' : 'VRAM + RAM offload'}): `
+      ? `Local-first route (${
+          estimate.executionTier === 'exceeds_ram'
+            ? 'exceeds estimated RAM'
+            : estimate.executionTier === 'unknown'
+              ? 'unknown memory fit'
+              : 'VRAM + RAM offload'
+        }): `
       : 'Local-first route: ';
     const defaultWarning = usedOffloadFallback
       ? estimate.warning ??

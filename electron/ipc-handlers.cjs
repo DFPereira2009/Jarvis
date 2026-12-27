@@ -60,7 +60,7 @@ function isTrustedSender(event, { getLocalOrigin, electronDir }) {
 function createIpcHandlers(deps) {
   const {
     appName = 'Jarvis',
-    appVersion = '1.1.0',
+    appVersion = require('./package.json').version,
     appBuildId = null,
     electronDir,
     getLocalOrigin,
@@ -78,6 +78,8 @@ function createIpcHandlers(deps) {
     getUpdater,
     getBrowserManager,
     getOllamaRuntime,
+    getScreenRecorder,
+    onRecorderShutdownAck,
     openExternalReleaseUrl,
   } = deps;
 
@@ -693,6 +695,236 @@ function createIpcHandlers(deps) {
         return { ok: false, error: 'Ollama runtime manager is unavailable.' };
       }
       return runtime.setEndpoint(normalized.endpoint);
+    },
+
+    'jarvis:recorder-get-state': async (event) => {
+      assertTrusted(event);
+      const recorder = typeof getScreenRecorder === 'function' ? getScreenRecorder() : null;
+      if (!recorder) {
+        return {
+          supported: false,
+          platform: process.platform,
+          capabilities: {
+            screenCapture: false,
+            windowCapture: false,
+            multiMonitor: false,
+            screenshot: false,
+            microphoneAudio: false,
+            systemAudioLoopback: false,
+            systemAudioLoopbackNote: 'Screen recorder is unavailable in this session.',
+            supportedFormat: 'webm',
+            supportedCodecs: [],
+            requiresExternalTools: false,
+            localOnly: true,
+            cloudUploadsEnabled: false,
+            aiAutoSendEnabled: false,
+          },
+          recordingsDir: '',
+          activeSession: null,
+          recordings: [],
+          indexWarning: null,
+          pendingRecoveries: [],
+        };
+      }
+      return recorder.getState();
+    },
+
+    'jarvis:recorder-list-sources': async (event, rawOptions) => {
+      assertTrusted(event);
+      const recorder = typeof getScreenRecorder === 'function' ? getScreenRecorder() : null;
+      if (!recorder) {
+        return { ok: false, error: 'Screen recorder manager is unavailable.', sources: [] };
+      }
+      const cleanOptions =
+        rawOptions && typeof rawOptions === 'object' && !Array.isArray(rawOptions)
+          ? {
+              types: Array.isArray(rawOptions.types)
+                ? rawOptions.types.filter((t) => t === 'screen' || t === 'window')
+                : ['screen', 'window'],
+              thumbnailWidth: rawOptions.thumbnailWidth,
+              thumbnailHeight: rawOptions.thumbnailHeight,
+            }
+          : {};
+      return recorder.listSources(cleanOptions);
+    },
+
+    'jarvis:recorder-start-session': async (event, payload) => {
+      assertTrusted(event);
+      const recorder = typeof getScreenRecorder === 'function' ? getScreenRecorder() : null;
+      if (!recorder) return { ok: false, error: 'Screen recorder manager is unavailable.' };
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return { ok: false, error: 'Invalid recording session payload.' };
+      }
+      if (typeof recorder.verifySourceAndStartSession === 'function') {
+        return recorder.verifySourceAndStartSession(payload);
+      }
+      return recorder.startSession(payload);
+    },
+
+    'jarvis:recorder-append-chunk': async (event, sessionId, chunk) => {
+      assertTrusted(event);
+      const recorder = typeof getScreenRecorder === 'function' ? getScreenRecorder() : null;
+      if (!recorder) return { ok: false, error: 'Screen recorder manager is unavailable.' };
+      if (typeof sessionId !== 'string' || !sessionId.trim()) {
+        return { ok: false, error: 'Invalid recording session ID.' };
+      }
+      return recorder.appendChunk(sessionId.trim(), chunk);
+    },
+
+    'jarvis:recorder-pause-session': async (event, sessionId) => {
+      assertTrusted(event);
+      const recorder = typeof getScreenRecorder === 'function' ? getScreenRecorder() : null;
+      if (!recorder) return { ok: false, error: 'Screen recorder manager is unavailable.' };
+      if (typeof sessionId !== 'string' || !sessionId.trim()) {
+        return { ok: false, error: 'Invalid recording session ID.' };
+      }
+      return recorder.pauseSession(sessionId.trim());
+    },
+
+    'jarvis:recorder-resume-session': async (event, sessionId) => {
+      assertTrusted(event);
+      const recorder = typeof getScreenRecorder === 'function' ? getScreenRecorder() : null;
+      if (!recorder) return { ok: false, error: 'Screen recorder manager is unavailable.' };
+      if (typeof sessionId !== 'string' || !sessionId.trim()) {
+        return { ok: false, error: 'Invalid recording session ID.' };
+      }
+      return recorder.resumeSession(sessionId.trim());
+    },
+
+    'jarvis:recorder-stop-session': async (event, sessionId) => {
+      assertTrusted(event);
+      const recorder = typeof getScreenRecorder === 'function' ? getScreenRecorder() : null;
+      if (!recorder) return { ok: false, error: 'Screen recorder manager is unavailable.' };
+      if (typeof sessionId !== 'string' || !sessionId.trim()) {
+        return { ok: false, error: 'Invalid recording session ID.' };
+      }
+      return recorder.stopSession(sessionId.trim());
+    },
+
+    'jarvis:recorder-abort-session': async (event, sessionId, reason) => {
+      assertTrusted(event);
+      const recorder = typeof getScreenRecorder === 'function' ? getScreenRecorder() : null;
+      if (!recorder) return { ok: false, error: 'Screen recorder manager is unavailable.' };
+      if (typeof sessionId !== 'string' || !sessionId.trim()) {
+        return { ok: false, error: 'Invalid recording session ID.' };
+      }
+      return recorder.abortSession(sessionId.trim(), typeof reason === 'string' ? reason : undefined);
+    },
+
+    'jarvis:recorder-save-screenshot': async (event, payload) => {
+      assertTrusted(event);
+      const recorder = typeof getScreenRecorder === 'function' ? getScreenRecorder() : null;
+      if (!recorder) return { ok: false, error: 'Screen recorder manager is unavailable.' };
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return { ok: false, error: 'Invalid screenshot payload.' };
+      }
+      return recorder.saveScreenshot(payload);
+    },
+
+    'jarvis:recorder-rename': async (event, recordingId, newName) => {
+      assertTrusted(event);
+      const recorder = typeof getScreenRecorder === 'function' ? getScreenRecorder() : null;
+      if (!recorder) return { ok: false, error: 'Screen recorder manager is unavailable.' };
+      return recorder.renameRecording(recordingId, newName);
+    },
+
+    'jarvis:recorder-read-chunk': async (event, recordingId, offset, length) => {
+      assertTrusted(event);
+      const recorder = typeof getScreenRecorder === 'function' ? getScreenRecorder() : null;
+      if (!recorder) return { ok: false, error: 'Screen recorder manager is unavailable.' };
+      return recorder.readRecordingChunk(recordingId, offset, length);
+    },
+
+    'jarvis:recorder-export': async (event, recordingId) => {
+      assertTrusted(event);
+      const recorder = typeof getScreenRecorder === 'function' ? getScreenRecorder() : null;
+      if (!recorder) return { ok: false, error: 'Screen recorder manager is unavailable.' };
+      return recorder.exportRecording(recordingId);
+    },
+
+    'jarvis:recorder-reveal': async (event, recordingId) => {
+      assertTrusted(event);
+      const recorder = typeof getScreenRecorder === 'function' ? getScreenRecorder() : null;
+      if (!recorder) return { ok: false, error: 'Screen recorder manager is unavailable.' };
+      return recorder.revealRecording(recordingId);
+    },
+
+    'jarvis:recorder-open': async (event, recordingId) => {
+      assertTrusted(event);
+      const recorder = typeof getScreenRecorder === 'function' ? getScreenRecorder() : null;
+      if (!recorder) return { ok: false, error: 'Screen recorder manager is unavailable.' };
+      return recorder.openRecording(recordingId);
+    },
+
+    'jarvis:recorder-open-folder': async (event) => {
+      assertTrusted(event);
+      const recorder = typeof getScreenRecorder === 'function' ? getScreenRecorder() : null;
+      if (!recorder) return { ok: false, error: 'Screen recorder manager is unavailable.' };
+      return recorder.openRecordingsFolder();
+    },
+
+    'jarvis:recorder-delete': async (event, recordingId, confirmed) => {
+      assertTrusted(event);
+      const recorder = typeof getScreenRecorder === 'function' ? getScreenRecorder() : null;
+      if (!recorder) return { ok: false, error: 'Screen recorder manager is unavailable.' };
+      if (confirmed !== true) {
+        return { ok: false, error: 'Explicit confirmation is required before deleting a recording.' };
+      }
+      return recorder.deleteRecording(recordingId, true);
+    },
+
+    'jarvis:recorder-recover-partial': async (event, fileName) => {
+      assertTrusted(event);
+      const recorder = typeof getScreenRecorder === 'function' ? getScreenRecorder() : null;
+      if (!recorder) return { ok: false, error: 'Screen recorder manager is unavailable.' };
+      if (typeof fileName !== 'string' || !fileName.trim()) {
+        return { ok: false, error: 'Invalid partial recording filename.' };
+      }
+      return recorder.recoverPartialRecording(fileName.trim());
+    },
+
+    'jarvis:recorder-delete-partial': async (event, fileName, confirmed) => {
+      assertTrusted(event);
+      const recorder = typeof getScreenRecorder === 'function' ? getScreenRecorder() : null;
+      if (!recorder) return { ok: false, error: 'Screen recorder manager is unavailable.' };
+      if (confirmed !== true) {
+        return { ok: false, error: 'Explicit confirmation is required before deleting a temporary recording.' };
+      }
+      if (typeof fileName !== 'string' || !fileName.trim()) {
+        return { ok: false, error: 'Invalid partial recording filename.' };
+      }
+      return recorder.deletePartialRecording(fileName.trim(), true);
+    },
+
+    'jarvis:recorder-reindex-orphans': async (event) => {
+      assertTrusted(event);
+      const recorder = typeof getScreenRecorder === 'function' ? getScreenRecorder() : null;
+      if (!recorder) return { ok: false, error: 'Screen recorder manager is unavailable.' };
+      return recorder.reindexOrphans();
+    },
+
+    'jarvis:recorder-shutdown-ack': async (event, requestId, payload) => {
+      assertTrusted(event);
+      if (typeof requestId !== 'string' || !requestId.trim()) {
+        return { ok: false };
+      }
+      if (typeof onRecorderShutdownAck === 'function') {
+        const safePayload =
+          payload && typeof payload === 'object' && !Array.isArray(payload)
+            ? {
+                ok: Boolean(payload.ok),
+                status:
+                  payload.status === 'stopped' || payload.status === 'idle' || payload.status === 'error'
+                    ? payload.status
+                    : 'error',
+                bytesWritten: Number.isFinite(payload.bytesWritten) ? Math.max(0, Math.floor(payload.bytesWritten)) : undefined,
+                error: typeof payload.error === 'string' ? sanitizeText(payload.error, 300) : undefined,
+              }
+            : { ok: false, status: 'error', error: 'Invalid acknowledgment payload.' };
+        onRecorderShutdownAck(requestId.trim(), safePayload);
+        return { ok: true };
+      }
+      return { ok: false };
     },
   };
 }

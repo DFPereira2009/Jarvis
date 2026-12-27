@@ -476,6 +476,35 @@ class BackendManager extends EventEmitter {
       return { exited: true, forced: false };
     }
 
+    const runWinTaskkill = (args) =>
+      new Promise((resolve) => {
+        let settled = false;
+        let stderr = '';
+        const finish = (code) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(t);
+          resolve({ code, stderr });
+        };
+        const t = setTimeout(() => finish(null), 3500);
+        try {
+          const killer = spawn('taskkill', args, {
+            windowsHide: true,
+            stdio: ['ignore', 'ignore', 'pipe'],
+            shell: false,
+          });
+          if (killer.stderr) {
+            killer.stderr.on('data', (c) => {
+              if (stderr.length < 512) stderr += String(c);
+            });
+          }
+          killer.once('exit', (code) => finish(code));
+          killer.once('error', () => finish(-1));
+        } catch {
+          finish(-1);
+        }
+      });
+
     const exited = await new Promise((resolve) => {
       let settled = false;
       const done = (result) => {
@@ -487,42 +516,49 @@ class BackendManager extends EventEmitter {
 
       child.once('exit', () => done({ exited: true, forced: false }));
 
+      let killError = null;
       try {
         child.kill('SIGTERM');
-      } catch {
+      } catch (err) {
+        killError = err;
         try {
           child.kill();
-        } catch {
-          done({ exited: true, forced: false });
-          return;
+          killError = null;
+        } catch (err2) {
+          killError = err2;
         }
       }
 
-      const timer = setTimeout(() => {
+      const forceTerminate = async () => {
         if (child.exitCode !== null) {
           done({ exited: true, forced: false });
           return;
         }
         if (process.platform === 'win32' && child.pid) {
-          try {
-            const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
-              windowsHide: true,
-              stdio: 'ignore',
-            });
-            killer.once('exit', () => done({ exited: true, forced: true }));
-            killer.once('error', () => done({ exited: true, forced: true }));
+          const treeRes = await runWinTaskkill(['/PID', String(child.pid), '/T', '/F']);
+          if (treeRes.code === 0) {
+            done({ exited: true, forced: true });
             return;
-          } catch {
-            // Fall through to SIGKILL
+          }
+          if (treeRes.code !== null && treeRes.code !== 0) {
+            const directRes = await runWinTaskkill(['/PID', String(child.pid), '/F']);
+            if (directRes.code === 0) {
+              done({ exited: true, forced: true });
+              return;
+            }
           }
         }
         try {
           child.kill('SIGKILL');
         } catch {
-          // Ignore force kill race
+          // Ignore force kill race / EPERM
         }
-        done({ exited: true, forced: true });
-      }, timeoutMs);
+        done({ exited: child.exitCode !== null, forced: true });
+      };
+
+      const timer = setTimeout(() => {
+        void forceTerminate();
+      }, killError ? 0 : timeoutMs);
     });
 
     this.setStatus('stopped', 'Backend stopped.');

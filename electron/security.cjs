@@ -66,6 +66,14 @@ function configureSessionSecurity(ses, getLocalOrigin) {
       );
     });
   }
+
+  // Never allow unguarded implicit display-capture prompts.
+  // Screen recording uses explicit user-selected desktopCapturer sources via trusted IPC.
+  if (typeof ses.setDisplayMediaRequestHandler === 'function') {
+    ses.setDisplayMediaRequestHandler((_request, callback) => {
+      callback({});
+    });
+  }
 }
 
 function attachNavigationGuards(win, options) {

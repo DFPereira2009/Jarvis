@@ -12,7 +12,18 @@ function sanitizeHref(raw: string): string | null {
   }
 }
 
-const MARKDOWN_LINK_RE = /\[([^\]]{1,200})\]\((https?:\/\/[^\s)]+)\)/g;
+const LINK_OR_BARE_URL_RE =
+  /\[([^\]]{1,200})\]\((https?:\/\/(?:[^\s()]+|\([^\s()]*\))+)\)|(https?:\/\/[^\s<>"'`)\]]+)/g;
+
+function trimTrailingPunctuation(rawUrl: string): { url: string; trailing: string } {
+  let url = rawUrl;
+  let trailing = '';
+  while (/[.,;:!?]$/.test(url)) {
+    trailing = url.slice(-1) + trailing;
+    url = url.slice(0, -1);
+  }
+  return { url, trailing };
+}
 
 interface SafeRichTextProps {
   text: string;
@@ -22,7 +33,7 @@ interface SafeRichTextProps {
 }
 
 /**
- * Renders plain text with clickable citations for safe HTTP/HTTPS markdown links
+ * Renders plain text with clickable citations for safe HTTP/HTTPS markdown or bare links
  * without using dangerouslySetInnerHTML.
  */
 export function SafeRichText({
@@ -34,14 +45,16 @@ export function SafeRichText({
   const parts: React.ReactNode[] = [];
   let lastIndex = 0;
   let match: RegExpExecArray | null;
-  const regex = new RegExp(MARKDOWN_LINK_RE.source, 'g');
+  const regex = new RegExp(LINK_OR_BARE_URL_RE.source, 'g');
 
   while ((match = regex.exec(text)) !== null) {
     if (match.index > lastIndex) {
       parts.push(text.slice(lastIndex, match.index));
     }
-    const label = match[1];
-    const safeUrl = sanitizeHref(match[2]);
+    const isMarkdown = typeof match[1] === 'string' && typeof match[2] === 'string';
+    const label = isMarkdown ? match[1] : match[3];
+    const bareSplit = isMarkdown ? { url: match[2], trailing: '' } : trimTrailingPunctuation(match[3]);
+    const safeUrl = sanitizeHref(bareSplit.url);
     if (safeUrl) {
       parts.push(
         <a
@@ -61,9 +74,12 @@ export function SafeRichText({
           }
           className={linkClassName}
         >
-          {label}
+          {isMarkdown ? label : bareSplit.url}
         </a>
       );
+      if (bareSplit.trailing) {
+        parts.push(bareSplit.trailing);
+      }
     } else {
       parts.push(match[0]);
     }

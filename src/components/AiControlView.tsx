@@ -5,16 +5,27 @@ import {
   CheckCircle2,
   Cloud,
   Cpu,
+  Download,
   Eye,
   HardDrive,
   Loader2,
   RefreshCw,
-  Terminal,
+  Search,
+  Trash2,
   UploadCloud,
+  X,
   XCircle,
 } from 'lucide-react';
 import type { ClientConfigSnapshot } from '../shared/configTypes';
 import { estimateModelMemoryRequirement, resolveModelProviderId } from '../shared/core';
+import {
+  CURATED_OLLAMA_CATALOG,
+  assessCatalogForHardware,
+  normalizeOllamaModelTag,
+  validateOllamaModelTag,
+  type AssessedLocalCatalogItem,
+  type OllamaPullJob,
+} from '../shared/localModelCatalog';
 import type {
   ModelDiagnosticsReport,
   ModelExecutionTier,
@@ -62,6 +73,8 @@ function executionTierBadge(tier?: ModelExecutionTier): {
       return { label: 'VRAM + RAM Offload', className: 'text-amber-300' };
     case 'exceeds_ram':
       return { label: 'Likely Exceeds RAM', className: 'text-rose-300' };
+    case 'unknown':
+      return { label: 'Unknown Fit', className: 'text-slate-400' };
     case 'unavailable':
       return { label: 'Cannot Execute', className: 'text-rose-400' };
     default:
@@ -95,6 +108,47 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
 
   const [diagnostics, setDiagnostics] = useState<ModelDiagnosticsReport | null>(null);
   const [runningDiagnostics, setRunningDiagnostics] = useState(false);
+
+  const [catalogItems, setCatalogItems] = useState<AssessedLocalCatalogItem[] | null>(null);
+  const [pullJobs, setPullJobs] = useState<OllamaPullJob[]>([]);
+  const [catalogFilter, setCatalogFilter] = useState<
+    'all' | 'installed' | 'fits' | 'vision' | 'coding' | 'reasoning'
+  >('all');
+  const [catalogSearch, setCatalogSearch] = useState('');
+  const [customPullTag, setCustomPullTag] = useState('');
+  const [modelManagerNotice, setModelManagerNotice] = useState<{
+    tone: 'error' | 'info';
+    text: string;
+  } | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmIncompatiblePullId, setConfirmIncompatiblePullId] = useState<string | null>(null);
+  const [deletingModelId, setDeletingModelId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setOllamaUrl(state.routingConfig.ollamaUrl);
+  }, [state.routingConfig.ollamaUrl]);
+
+  useEffect(() => {
+    setNvidiaBaseUrl(state.routingConfig.nvidiaBaseUrl || 'https://integrate.api.nvidia.com/v1');
+  }, [state.routingConfig.nvidiaBaseUrl]);
+
+  useEffect(() => {
+    setOllamaInitialTimeoutSec(
+      String(Math.round((state.routingConfig.ollamaInitialTimeoutMs ?? 180_000) / 1000))
+    );
+  }, [state.routingConfig.ollamaInitialTimeoutMs]);
+
+  useEffect(() => {
+    setOllamaStallTimeoutSec(
+      String(Math.round((state.routingConfig.ollamaStallTimeoutMs ?? 60_000) / 1000))
+    );
+  }, [state.routingConfig.ollamaStallTimeoutMs]);
+
+  useEffect(() => {
+    setOllamaDiagnosticsTimeoutSec(
+      String(Math.round((state.routingConfig.ollamaDiagnosticsTimeoutMs ?? 120_000) / 1000))
+    );
+  }, [state.routingConfig.ollamaDiagnosticsTimeoutMs]);
 
   const desktopBridge = typeof window !== 'undefined' ? window.jarvisDesktop : undefined;
   const [desktopOllamaState, setDesktopOllamaState] = useState<OllamaDesktopRuntimeState | null>(null);
@@ -217,7 +271,6 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
   const vramMeasured = Boolean(hwReport?.gpu.vramMeasured);
   const localModels = state.models.filter((m) => m.provider === 'ollama');
   const installedLocalModels = localModels.filter((m) => m.installed);
-  const missingCatalogModels = localModels.filter((m) => !m.installed);
   const cloudModels = state.models.filter((m) => m.provider === 'cloud');
 
   const selectedModelId =
@@ -225,7 +278,15 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
       ? state.routingConfig.manualModelId || ''
       : state.routingConfig.activeLocalModelId ||
         (state.routingConfig.cloudEnabled ? state.routingConfig.activeCloudModelId : '');
-  const selectedModel = state.models.find((m) => m.id === selectedModelId) ?? null;
+  const normalizedSelectedId = selectedModelId ? normalizeOllamaModelTag(selectedModelId) : '';
+  const selectedModel =
+    state.models.find(
+      (m) =>
+        m.id === selectedModelId ||
+        (m.provider === 'ollama' &&
+          normalizedSelectedId &&
+          normalizeOllamaModelTag(m.id) === normalizedSelectedId)
+    ) ?? null;
 
   const selectedEstimate = selectedModel
     ? estimateModelMemoryRequirement(
@@ -267,6 +328,241 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
     }
   };
 
+  const refreshLocalCatalog = async () => {
+    try {
+      const resp = await apiFetch('/api/models/ollama/catalog');
+      if (!resp.ok) return;
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        catalog?: AssessedLocalCatalogItem[];
+        jobs?: OllamaPullJob[];
+      };
+      if (Array.isArray(data.catalog)) setCatalogItems(data.catalog);
+      if (Array.isArray(data.jobs)) setPullJobs(data.jobs);
+    } catch {
+      // Keep client-side fallback catalog view
+    }
+  };
+
+  const assessedCatalog =
+    catalogItems ??
+    assessCatalogForHardware(
+      CURATED_OLLAMA_CATALOG,
+      state.models,
+      {
+        vramGb: hwReport?.gpu.vramGb ?? hw.vramGb,
+        ramGb: hwReport?.memory.totalGb ?? hw.ramGb,
+        vramMeasured,
+        vramFreeGb: hwReport?.gpu.vramFreeGb ?? null,
+        availableRamGb: hwReport?.memory.availableGb ?? null,
+      },
+      state.routingConfig.defaultContextWindow
+    );
+
+  useEffect(() => {
+    void refreshLocalCatalog();
+  }, [
+    state.models,
+    state.routingConfig.ollamaUrl,
+    state.routingConfig.lastOllamaProbeAt,
+    state.routingConfig.defaultContextWindow,
+    state.routingConfig.hardwareProfile.ramGb,
+    state.routingConfig.hardwareProfile.vramGb,
+    hwReport?.memory.totalGb,
+    hwReport?.gpu.vramGb,
+  ]);
+
+  useEffect(() => {
+    const onPullEvent = (evt: Event) => {
+      const detail = (evt as CustomEvent<OllamaPullJob>).detail;
+      if (!detail || !detail.modelId) return;
+      const canonical = normalizeOllamaModelTag(detail.modelId);
+      setPullJobs((prev) => {
+        const rest = prev.filter((j) => normalizeOllamaModelTag(j.modelId) !== canonical);
+        return [detail, ...rest].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      });
+      if (detail.status === 'completed' || detail.status === 'cancelled' || detail.status === 'failed') {
+        void refreshLocalCatalog();
+        void onRefresh();
+      }
+    };
+    window.addEventListener('jarvis:ollama-pull', onPullEvent);
+    return () => window.removeEventListener('jarvis:ollama-pull', onPullEvent);
+  }, []);
+
+  const hasActivePullJobs = pullJobs.some(
+    (j) => j.status === 'queued' || j.status === 'pulling' || j.status === 'verifying'
+  );
+  const hadActivePullsRef = useRef(false);
+
+  useEffect(() => {
+    if (!hasActivePullJobs) {
+      if (hadActivePullsRef.current) {
+        hadActivePullsRef.current = false;
+        void refreshLocalCatalog();
+        void onRefresh();
+      }
+      return;
+    }
+    hadActivePullsRef.current = true;
+    const timer = window.setInterval(async () => {
+      try {
+        const resp = await apiFetch('/api/models/ollama/jobs');
+        if (!resp.ok) return;
+        const data = (await resp.json()) as { jobs?: OllamaPullJob[] };
+        if (Array.isArray(data.jobs)) {
+          setPullJobs(data.jobs);
+        }
+      } catch {
+        // Ignore transient polling hiccup
+      }
+    }, 900);
+    return () => window.clearInterval(timer);
+  }, [hasActivePullJobs]);
+
+  const formatBytesCompact = (bytes: number): string => {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+    if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(0)} MB`;
+    return `${Math.round(bytes / 1024)} KB`;
+  };
+
+  const handleStartPull = async (
+    rawModelId: string,
+    opts?: { confirmIncompatible?: boolean }
+  ) => {
+    const check = validateOllamaModelTag(rawModelId);
+    if (!check.ok) {
+      setModelManagerNotice({ tone: 'error', text: check.error });
+      return;
+    }
+    const normalizedTarget = normalizeOllamaModelTag(check.modelId);
+    const catalogMatch = assessedCatalog.find(
+      (item) => normalizeOllamaModelTag(item.id) === normalizedTarget
+    );
+    if (!opts?.confirmIncompatible && catalogMatch?.executionTier === 'exceeds_ram') {
+      setConfirmIncompatiblePullId(normalizedTarget);
+      setModelManagerNotice({
+        tone: 'error',
+        text: `${normalizedTarget} (${catalogMatch.estimatedRamGb > 0 ? `~${catalogMatch.estimatedRamGb} GB RAM` : 'large model'}) exceeds your system memory. Confirm explicitly if you still want to download it.`,
+      });
+      return;
+    }
+
+    setConfirmIncompatiblePullId(null);
+    setModelManagerNotice(null);
+    try {
+      const resp = await apiFetch('/api/models/ollama/pull', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ modelId: check.modelId }),
+      });
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        alreadyRunning?: boolean;
+        job?: OllamaPullJob;
+        jobs?: OllamaPullJob[];
+        error?: string;
+      };
+      if (!resp.ok || data.ok === false) {
+        setModelManagerNotice({
+          tone: 'error',
+          text: data.error || `Could not start download for ${check.modelId}.`,
+        });
+        return;
+      }
+      if (Array.isArray(data.jobs)) {
+        setPullJobs(data.jobs);
+      } else if (data.job) {
+        const canonical = normalizeOllamaModelTag(data.job.modelId);
+        setPullJobs((prev) => [
+          data.job!,
+          ...prev.filter((j) => normalizeOllamaModelTag(j.modelId) !== canonical),
+        ]);
+      }
+      if (rawModelId === customPullTag) {
+        setCustomPullTag('');
+      }
+      const effectiveUrl = state.routingConfig.ollamaUrl;
+      const reportedModel = data.job?.modelId ?? normalizedTarget;
+      setModelManagerNotice({
+        tone: 'info',
+        text: data.alreadyRunning
+          ? `Download already in progress for ${reportedModel} via ${effectiveUrl}.`
+          : `Download started for ${reportedModel} via ${effectiveUrl}.`,
+      });
+    } catch (err) {
+      setModelManagerNotice({
+        tone: 'error',
+        text: err instanceof Error ? err.message : `Failed to request pull for ${check.modelId}.`,
+      });
+    }
+  };
+
+  const handleCancelPull = async (modelId: string) => {
+    try {
+      const resp = await apiFetch('/api/models/ollama/pull/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ modelId }),
+      });
+      const data = (await resp.json()) as { jobs?: OllamaPullJob[]; error?: string };
+      if (!resp.ok) {
+        setModelManagerNotice({
+          tone: 'error',
+          text: data.error || `Could not cancel pull for ${modelId}.`,
+        });
+        return;
+      }
+      if (Array.isArray(data.jobs)) setPullJobs(data.jobs);
+    } catch (err) {
+      setModelManagerNotice({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Failed to cancel model pull.',
+      });
+    }
+  };
+
+  const handleDeleteLocalModel = async (modelId: string) => {
+    setDeletingModelId(modelId);
+    setModelManagerNotice(null);
+    try {
+      const resp = await apiFetch('/api/models/ollama/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ modelId }),
+      });
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        catalog?: AssessedLocalCatalogItem[];
+        jobs?: OllamaPullJob[];
+        error?: string;
+      };
+      if (!resp.ok || data.ok === false) {
+        setModelManagerNotice({
+          tone: 'error',
+          text: data.error || `Could not delete ${modelId} from Ollama.`,
+        });
+        return;
+      }
+      if (Array.isArray(data.catalog)) setCatalogItems(data.catalog);
+      if (Array.isArray(data.jobs)) setPullJobs(data.jobs);
+      setConfirmDeleteId(null);
+      setModelManagerNotice({
+        tone: 'info',
+        text: `Removed local model "${modelId}" from Ollama.`,
+      });
+      await onRefresh();
+    } catch (err) {
+      setModelManagerNotice({
+        tone: 'error',
+        text: err instanceof Error ? err.message : `Failed to delete ${modelId}.`,
+      });
+    } finally {
+      setDeletingModelId(null);
+    }
+  };
+
   const probeOllama = async () => {
     setProbing(true);
     setConfigError(null);
@@ -279,6 +575,7 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
       const data = (await resp.json()) as OllamaProbeResult;
       setProbeResult(data);
       await onRefresh();
+      await refreshLocalCatalog();
     } catch (err) {
       setConfigError(err instanceof Error ? err.message : 'Ollama probe failed.');
     } finally {
@@ -509,6 +806,12 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
                 Save URL
               </button>
             </div>
+            {ollamaUrl !== state.routingConfig.ollamaUrl && (
+              <p className="text-[11px] text-amber-300/90">
+                Unsaved URL in input — inference and model downloads still use{' '}
+                <span className="font-mono">{state.routingConfig.ollamaUrl}</span> until you click Save URL.
+              </p>
+            )}
             <div
               className={`rounded-xl border px-3.5 py-2.5 text-xs ${
                 ollamaOnline
@@ -776,10 +1079,14 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
                   <div className="mt-0.5 font-mono text-slate-100 tabular-nums">
                     {selectedModel.provider === 'cloud'
                       ? 'Remote'
-                      : `~${selectedEstimate.estimatedRamGb} GB RAM`}
-                    {selectedModel.provider === 'ollama' && !selectedEstimate.vramVerified && (
-                      <span className="ml-1 text-[10px] text-amber-300">(est.)</span>
-                    )}
+                      : selectedEstimate.executionTier === 'unknown' && selectedEstimate.estimatedRamGb <= 0
+                        ? 'Unknown size'
+                        : `~${selectedEstimate.estimatedRamGb} GB RAM`}
+                    {selectedModel.provider === 'ollama' &&
+                      !selectedEstimate.vramVerified &&
+                      selectedEstimate.estimatedRamGb > 0 && (
+                        <span className="ml-1 text-[10px] text-amber-300">(est.)</span>
+                      )}
                   </div>
                 </div>
                 <div className="rounded-xl border border-sky-200/10 bg-slate-950/35 p-2.5">
@@ -807,11 +1114,14 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
               {selectedModel.provider === 'ollama' && executionTierBadge(selectedEstimate.executionTier) && (
                 <div
                   className={`flex items-start gap-2 rounded-xl border px-3 py-2 text-[11px] ${
-                    selectedEstimate.executionTier === 'exceeds_ram'
+                    selectedEstimate.executionTier === 'exceeds_ram' ||
+                    selectedEstimate.executionTier === 'unavailable'
                       ? 'border-rose-400/30 bg-rose-950/25 text-rose-200'
                       : selectedEstimate.executionTier === 'offload'
                         ? 'border-amber-400/30 bg-amber-950/25 text-amber-200'
-                        : 'border-emerald-400/25 bg-emerald-950/20 text-emerald-200'
+                        : selectedEstimate.executionTier === 'unknown'
+                          ? 'border-slate-400/25 bg-slate-900/50 text-slate-300'
+                          : 'border-emerald-400/25 bg-emerald-950/20 text-emerald-200'
                   }`}
                 >
                   <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
@@ -889,111 +1199,440 @@ export function AiControlView({ state, configSnapshot, onRefresh }: AiControlVie
         </GlassSurface>
       )}
 
-      {/* Separated Local (Ollama) & Cloud Model Lists */}
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-        {/* Local Ollama */}
-        <GlassSurface className="p-5 space-y-3">
-          <div className="flex items-center justify-between">
-            <SectionHeader title="Local Models (Ollama)" meta={`${installedLocalModels.length} installed`} />
-            <Cpu className="h-4 w-4 text-sky-300" />
-          </div>
+      {/* Separated Local (Ollama) Manager & Cloud Model Lists */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-[1.25fr_1fr]">
+        {/* Local Model Manager (Ollama) */}
+        <GlassSurface className="p-5 space-y-4">
+          {(() => {
+            const activeJobsByModel = new Map(
+              pullJobs.map((j) => [normalizeOllamaModelTag(j.modelId), j])
+            );
+            const visibleJobs = pullJobs.slice(0, 4);
+            const searchTerm = catalogSearch.trim().toLowerCase();
+            const filteredItems = assessedCatalog.filter((item) => {
+              if (catalogFilter === 'installed' && !item.installed) return false;
+              if (
+                catalogFilter === 'fits' &&
+                item.executionTier !== 'vram' &&
+                item.executionTier !== 'offload'
+              ) {
+                return false;
+              }
+              if (
+                (catalogFilter === 'vision' ||
+                  catalogFilter === 'coding' ||
+                  catalogFilter === 'reasoning') &&
+                item.category !== catalogFilter
+              ) {
+                return false;
+              }
+              if (!searchTerm) return true;
+              return (
+                item.id.toLowerCase().includes(searchTerm) ||
+                item.name.toLowerCase().includes(searchTerm) ||
+                item.family.toLowerCase().includes(searchTerm) ||
+                item.summary.toLowerCase().includes(searchTerm)
+              );
+            });
 
-          {installedLocalModels.length === 0 ? (
-            <div className="rounded-xl border border-sky-200/10 bg-slate-950/35 p-4 text-xs text-slate-400">
-              No installed Ollama models detected yet. Start Ollama (`ollama serve`), pull a model such as <span className="font-mono text-sky-200">ollama pull qwen2.5:3b</span>, then click <strong>Refresh Ollama</strong>.
-            </div>
-          ) : (
-            <div className="space-y-2">
-              {installedLocalModels.map((m) => {
-                const isSelected = selectionMode === 'manual' && state.routingConfig.manualModelId === m.id;
-                const badge = compatibilityBadge(m.compatibility);
-                const tierBadge = executionTierBadge(m.executionTier);
-                return (
+            return (
+              <>
+                <SectionHeader
+                  title="Local Model Manager (Ollama)"
+                  action={
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                        {installedLocalModels.length} installed · {assessedCatalog.length} cataloged
+                      </span>
+                      <Cpu className="h-4 w-4 text-sky-300" />
+                    </div>
+                  }
+                />
+
+                {/* Custom Pull Bar */}
+                <div className="flex flex-wrap gap-2">
+                  <div className="relative min-w-[200px] flex-1">
+                    <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
+                    <input
+                      type="text"
+                      value={catalogSearch}
+                      onChange={(e) => setCatalogSearch(e.target.value)}
+                      placeholder="Filter catalog (e.g. qwen, vision, 7b, coder)…"
+                      aria-label="Filter local models"
+                      className="w-full rounded-xl border border-sky-200/15 bg-[#050c19] py-2 pl-8 pr-3 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400/50 focus:outline-none"
+                    />
+                  </div>
+                  <div className="flex flex-1 min-w-[220px] gap-2">
+                    <input
+                      type="text"
+                      value={customPullTag}
+                      onChange={(e) => setCustomPullTag(e.target.value)}
+                      placeholder="Custom tag (e.g. qwen2.5:3b)"
+                      aria-label="Custom Ollama model tag to pull"
+                      className="min-w-[140px] flex-1 rounded-xl border border-sky-200/15 bg-[#050c19] px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-400/50 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleStartPull(customPullTag)}
+                      disabled={!customPullTag.trim()}
+                      className="flex items-center gap-1.5 rounded-xl bg-sky-400 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-300 disabled:opacity-45 whitespace-nowrap"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      Pull Model
+                    </button>
+                  </div>
+                </div>
+
+                {/* Filter Buttons */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      { id: 'all', label: `All (${assessedCatalog.length})` },
+                      { id: 'installed', label: `Installed (${installedLocalModels.length})` },
+                      {
+                        id: 'fits',
+                        label: `Fits Hardware (${assessedCatalog.filter((i) => i.executionTier === 'vram' || i.executionTier === 'offload').length})`,
+                      },
+                      { id: 'vision', label: 'Vision' },
+                      { id: 'coding', label: 'Coding' },
+                      { id: 'reasoning', label: 'Reasoning' },
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setCatalogFilter(tab.id)}
+                      className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                        catalogFilter === tab.id
+                          ? 'bg-sky-400/20 text-sky-200 border border-sky-300/45'
+                          : 'border border-sky-200/10 bg-slate-950/35 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+
+                {!ollamaOnline && (
+                  <div className="rounded-xl border border-amber-400/25 bg-amber-950/20 px-3.5 py-2 text-[11px] text-amber-200">
+                    Ollama is currently offline or untested. Click <strong>Refresh Ollama</strong> or <strong>Start Ollama</strong> above before downloading or deleting models.
+                  </div>
+                )}
+
+                {modelManagerNotice && (
                   <div
-                    key={m.id}
-                    className={`rounded-xl border p-3 transition-colors ${
-                      isSelected
-                        ? 'border-sky-300/55 bg-sky-400/12'
-                        : 'border-sky-200/10 bg-slate-950/35 hover:border-sky-300/30'
+                    role="status"
+                    className={`rounded-xl border px-3.5 py-2 text-xs ${
+                      modelManagerNotice.tone === 'error'
+                        ? 'border-rose-400/35 bg-rose-950/25 text-rose-200'
+                        : 'border-sky-300/30 bg-sky-950/25 text-sky-200'
                     }`}
                   >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-sm font-medium text-slate-100">{m.name}</span>
-                          {m.runtimeLoaded && (
-                            <span className="font-mono text-[10px] text-emerald-300">
-                              loaded{m.runtimeVramGb ? ` (${m.runtimeVramGb} GB VRAM)` : ''}
-                            </span>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span>{modelManagerNotice.text}</span>
+                      {confirmIncompatiblePullId && (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleStartPull(confirmIncompatiblePullId, {
+                                confirmIncompatible: true,
+                              })
+                            }
+                            className="rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-amber-400 whitespace-nowrap"
+                          >
+                            Confirm Download
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmIncompatiblePullId(null);
+                              setModelManagerNotice(null);
+                            }}
+                            className="rounded-lg border border-sky-200/20 px-2 py-1 text-[11px] text-slate-300 hover:text-white whitespace-nowrap"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Active & Recent Pull Jobs */}
+                {visibleJobs.length > 0 && (
+                  <div className="space-y-2 border-y border-sky-200/10 py-3">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                      Download Queue
+                    </div>
+                    {visibleJobs.map((job) => {
+                      const active =
+                        job.status === 'queued' ||
+                        job.status === 'pulling' ||
+                        job.status === 'verifying';
+                      return (
+                        <div
+                          key={job.id}
+                          className="rounded-xl border border-sky-200/12 bg-slate-950/45 p-3 space-y-1.5 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0 font-mono font-medium text-slate-100 truncate">
+                              {job.modelId}
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span
+                                className={`font-mono text-[11px] tabular-nums ${
+                                  job.status === 'completed'
+                                    ? 'text-emerald-300'
+                                    : job.status === 'failed'
+                                      ? 'text-rose-300'
+                                      : job.status === 'cancelled'
+                                        ? 'text-slate-400'
+                                        : 'text-sky-300'
+                                }`}
+                              >
+                                {job.status === 'completed'
+                                  ? '100% · Ready'
+                                  : job.status === 'failed'
+                                    ? 'Failed'
+                                    : job.status === 'cancelled'
+                                      ? 'Cancelled'
+                                      : `${job.progressPct}%`}
+                              </span>
+                              {active && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleCancelPull(job.modelId)}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-rose-400/30 bg-rose-950/30 px-2 py-0.5 text-[11px] text-rose-200 hover:bg-rose-900/40 whitespace-nowrap"
+                                >
+                                  <X className="h-3 w-3" />
+                                  Cancel
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          {active && (
+                            <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                              <div
+                                className="h-full bg-sky-400 transition-all duration-300"
+                                style={{ width: `${Math.max(4, job.progressPct)}%` }}
+                              />
+                            </div>
                           )}
-                          {tierBadge && (
-                            <span className={`font-mono text-[10px] ${tierBadge.className}`}>
-                              {tierBadge.label}
-                            </span>
-                          )}
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                            <span className="truncate">{job.error || job.stage}</span>
+                            {job.totalBytes > 0 && (
+                              <span className="font-mono tabular-nums shrink-0">
+                                {formatBytesCompact(job.completedBytes)} / {formatBytesCompact(job.totalBytes)}
+                              </span>
+                            )}
+                          </div>
                         </div>
-                        <div className="mt-0.5 font-mono text-[11px] text-slate-400 truncate">
-                          {m.id} · {m.quantization}{m.sizeGb > 0 ? ` · ${m.sizeGb} GB` : ''}
-                        </div>
-                        <div className={`mt-1 text-[11px] ${badge.className}`}>
-                          {badge.label}{m.compatibilityReason ? ` — ${m.compatibilityReason}` : ''}
-                        </div>
-                      </div>
-                      <div className="flex shrink-0 flex-col items-end gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => void handleSelectManualModel(m)}
-                          disabled={savingConfig}
-                          className={`rounded-lg px-3 py-1 text-xs font-medium whitespace-nowrap ${
-                            isSelected
-                              ? 'bg-sky-400 text-slate-950 font-semibold'
-                              : 'border border-sky-200/20 bg-slate-900/70 text-slate-200 hover:border-sky-300/50'
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Unified Hardware-Assessed Model List */}
+                {filteredItems.length === 0 ? (
+                  <div className="rounded-xl border border-sky-200/10 bg-slate-950/35 p-4 text-xs text-slate-400">
+                    No local catalog models match the current filter. Clear the filter or pull any custom Ollama tag above.
+                  </div>
+                ) : (
+                  <div className="max-h-[640px] overflow-y-auto divide-y divide-sky-200/10 rounded-xl border border-sky-200/10 bg-slate-950/30">
+                    {filteredItems.map((item) => {
+                      const canonicalItemId = normalizeOllamaModelTag(item.id);
+                      const isSelected =
+                        selectionMode === 'manual' &&
+                        Boolean(state.routingConfig.manualModelId) &&
+                        normalizeOllamaModelTag(state.routingConfig.manualModelId || '') ===
+                          canonicalItemId;
+                      const tierBadge = executionTierBadge(item.executionTier);
+                      const job = activeJobsByModel.get(canonicalItemId);
+                      const isPulling =
+                        job?.status === 'queued' ||
+                        job?.status === 'pulling' ||
+                        job?.status === 'verifying';
+                      const liveModel = state.models.find(
+                        (m) =>
+                          m.provider === 'ollama' &&
+                          normalizeOllamaModelTag(m.id) === canonicalItemId
+                      );
+                      const isConfirmingDelete = confirmDeleteId === canonicalItemId;
+                      const isConfirmingIncompatiblePull =
+                        confirmIncompatiblePullId === canonicalItemId;
+
+                      return (
+                        <div
+                          key={item.id}
+                          className={`p-3.5 transition-colors ${
+                            isSelected ? 'bg-sky-400/10' : 'hover:bg-slate-900/35'
                           }`}
                         >
-                          {isSelected ? 'Selected' : 'Use'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void runDiagnostics({ id: m.id, provider: 'ollama' })}
-                          disabled={runningDiagnostics}
-                          className="text-[10px] text-slate-400 hover:text-sky-200 underline"
-                        >
-                          Test
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                <span className="text-sm font-medium text-slate-100">
+                                  {item.name}
+                                </span>
+                                {item.installed ? (
+                                  <span className="font-mono text-[10px] font-semibold text-emerald-300">
+                                    {item.runtimeLoaded
+                                      ? `Loaded${item.runtimeVramGb ? ` (${item.runtimeVramGb} GB VRAM)` : ''}`
+                                      : 'Installed'}
+                                  </span>
+                                ) : (
+                                  <span className="font-mono text-[10px] text-slate-400">
+                                    Available to download
+                                  </span>
+                                )}
+                                {tierBadge && (
+                                  <span className={`font-mono text-[10px] ${tierBadge.className}`}>
+                                    · {tierBadge.label}
+                                  </span>
+                                )}
+                              </div>
 
-          {missingCatalogModels.length > 0 && (
-            <details className="border-t border-sky-200/10 pt-3">
-              <summary className="cursor-pointer text-xs font-medium text-slate-400 hover:text-slate-200">
-                Reference catalog models not installed ({missingCatalogModels.length})
-              </summary>
-              <div className="mt-2.5 space-y-2">
-                {missingCatalogModels.map((m) => (
-                  <div
-                    key={m.id}
-                    className="flex items-center justify-between gap-2 rounded-xl border border-sky-200/8 bg-slate-950/25 px-3 py-2 text-xs"
-                  >
-                    <div className="min-w-0">
-                      <div className="font-medium text-slate-300 truncate">{m.name}</div>
-                      <div className="flex items-center gap-1 font-mono text-[10px] text-slate-500">
-                        <Terminal className="h-3 w-3 shrink-0" />
-                        <span className="truncate">ollama pull {m.id}</span>
-                      </div>
-                    </div>
-                    <span className="shrink-0 font-mono text-[10px] text-slate-500">
-                      ~{m.ramRequiredGb} GB RAM
-                    </span>
+                              <div className="font-mono text-[11px] text-slate-400 tabular-nums break-words">
+                                {item.id}
+                                {item.parameterSize ? ` · ${item.parameterSize}` : ''}
+                                {` · ${item.quantization}`}
+                                {item.sizeGb > 0 ? ` · ${item.sizeGb} GB disk` : ''}
+                                {item.estimatedRamGb > 0
+                                  ? ` · ~${item.estimatedRamGb} GB RAM`
+                                  : item.executionTier === 'unknown'
+                                    ? ' · Unknown RAM'
+                                    : ''}
+                                {item.supportsVision ? ' · vision' : ''}
+                                {item.supportsTools ? ' · tools' : ''}
+                              </div>
+
+                              <p className="text-[11px] text-slate-300/90 leading-snug">
+                                {item.summary}
+                              </p>
+
+                              {item.compatibilityWarning && (
+                                <p className="text-[11px] text-amber-300/90 leading-snug">
+                                  {item.compatibilityWarning}
+                                </p>
+                              )}
+                            </div>
+
+                            <div className="flex shrink-0 flex-col items-end gap-1.5">
+                              {item.installed ? (
+                                <>
+                                  <div className="flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        if (liveModel) void handleSelectManualModel(liveModel);
+                                      }}
+                                      disabled={savingConfig || !liveModel}
+                                      className={`rounded-lg px-3 py-1 text-xs font-medium whitespace-nowrap ${
+                                        isSelected
+                                          ? 'bg-sky-400 text-slate-950 font-semibold'
+                                          : 'border border-sky-200/20 bg-slate-900/70 text-slate-200 hover:border-sky-300/50'
+                                      }`}
+                                    >
+                                      {isSelected ? 'Selected' : 'Use'}
+                                    </button>
+                                    {!isConfirmingDelete ? (
+                                      <button
+                                        type="button"
+                                        aria-label={`Delete ${item.id}`}
+                                        onClick={() => setConfirmDeleteId(canonicalItemId)}
+                                        disabled={deletingModelId === canonicalItemId}
+                                        className="rounded-lg border border-rose-400/25 bg-rose-950/25 p-1.5 text-rose-300 hover:bg-rose-900/40 disabled:opacity-45"
+                                        title="Delete model from Ollama"
+                                      >
+                                        <Trash2 className="h-3.5 w-3.5" />
+                                      </button>
+                                    ) : (
+                                      <div className="flex items-center gap-1">
+                                        <button
+                                          type="button"
+                                          onClick={() => void handleDeleteLocalModel(item.id)}
+                                          disabled={deletingModelId === canonicalItemId}
+                                          className="rounded-lg bg-rose-500 px-2 py-1 text-[11px] font-semibold text-white hover:bg-rose-400 whitespace-nowrap disabled:opacity-50"
+                                        >
+                                          {deletingModelId === canonicalItemId ? 'Deleting…' : 'Confirm'}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setConfirmDeleteId(null)}
+                                          className="rounded-lg border border-sky-200/20 px-2 py-1 text-[11px] text-slate-300 hover:text-white whitespace-nowrap"
+                                        >
+                                          Keep
+                                        </button>
+                                      </div>
+                                    )}
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => void runDiagnostics({ id: item.id, provider: 'ollama' })}
+                                    disabled={runningDiagnostics}
+                                    className="text-[10px] text-slate-400 hover:text-sky-200 underline"
+                                  >
+                                    Test inference
+                                  </button>
+                                </>
+                              ) : isPulling && job ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleCancelPull(item.id)}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-rose-400/35 bg-rose-950/30 px-2.5 py-1 text-xs font-medium text-rose-200 hover:bg-rose-900/40 whitespace-nowrap tabular-nums"
+                                >
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                  {job.progressPct}% · Cancel
+                                </button>
+                              ) : isConfirmingIncompatiblePull ? (
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleStartPull(item.id, { confirmIncompatible: true })
+                                    }
+                                    className="rounded-lg bg-amber-500 px-2 py-1 text-[11px] font-semibold text-slate-950 hover:bg-amber-400 whitespace-nowrap"
+                                  >
+                                    Confirm Pull
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setConfirmIncompatiblePullId(null);
+                                      setModelManagerNotice(null);
+                                    }}
+                                    className="rounded-lg border border-sky-200/20 px-2 py-1 text-[11px] text-slate-300 hover:text-white whitespace-nowrap"
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleStartPull(item.id)}
+                                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium whitespace-nowrap ${
+                                    item.executionTier === 'exceeds_ram'
+                                      ? 'border border-amber-400/35 bg-amber-950/30 text-amber-200 hover:bg-amber-900/40'
+                                      : 'border border-sky-300/35 bg-sky-400/15 text-sky-200 hover:bg-sky-400/25'
+                                  }`}
+                                >
+                                  <Download className="h-3 w-3" />
+                                  {item.executionTier === 'exceeds_ram'
+                                    ? 'Download (Exceeds RAM)'
+                                    : 'Download'}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
-                ))}
-              </div>
-            </details>
-          )}
+                )}
+              </>
+            );
+          })()}
         </GlassSurface>
 
         {/* Cloud Providers + Policies */}

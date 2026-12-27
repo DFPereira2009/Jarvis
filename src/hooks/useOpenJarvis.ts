@@ -258,6 +258,8 @@ export function useOpenJarvis() {
             setState(msg.payload as OpenJarvisState);
           } else if (msg.event === 'printer:sync' && Array.isArray(msg.payload)) {
             setPrinters(msg.payload as PrinterRuntimeSnapshot[]);
+          } else if (msg.event === 'ollama:pull' && msg.payload) {
+            window.dispatchEvent(new CustomEvent('jarvis:ollama-pull', { detail: msg.payload }));
           } else if (msg.event === 'orchestrator:update' && msg.payload) {
             const updatedTask = msg.payload as OrchestratorTask;
             setState((prev) => {

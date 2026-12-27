@@ -40,6 +40,7 @@ import { AiControlView } from './components/AiControlView';
 import { OptimizerView } from './components/OptimizerView';
 import { PrintStudioView } from './components/print-studio/PrintStudioView';
 import { ResearchView } from './components/ResearchView';
+import { ScreenRecorderView } from './components/ScreenRecorderView';
 import { DevicesView } from './components/DevicesView';
 import { SettingsView } from './components/SettingsView';
 import { OnboardingWizard } from './components/OnboardingWizard';
@@ -124,9 +125,14 @@ export default function App() {
   const [settingsInitialTab, setSettingsInitialTab] = useState<'system' | 'security' | 'browser' | 'updates' | undefined>(undefined);
   const [updateState, setUpdateState] = useState<AppUpdateState | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
+  const [recordingActive, setRecordingActive] = useState(false);
   const mainRef = useRef<HTMLElement | null>(null);
   const [clock, setClock] = useState(new Date());
   const autoRefreshInFlightRef = useRef(false);
+
+  const handleRecordingActiveChange = useCallback((active: boolean) => {
+    setRecordingActive(active);
+  }, []);
 
   const setActiveTab = useCallback((tab: WorkspaceTab) => {
     setActiveTabState(tab);
@@ -629,6 +635,7 @@ export default function App() {
         collapsed={sidebarCollapsed}
         mobileOpen={mobileNavOpen}
         pendingApprovals={pendingCount}
+        recordingActive={recordingActive}
         agentName={activeAgent.name}
         emblemVariant={activeTheme.emblem.variant}
         accentColor={activeTheme.primaryAccent}
@@ -1027,6 +1034,12 @@ export default function App() {
               setActiveTab('settings');
             }}
             onOpenInBrowser={handleOpenInBrowser}
+          />
+        )}
+        {(activeTab === 'recorder' || recordingActive) && (
+          <ScreenRecorderView
+            visible={activeTab === 'recorder'}
+            onRecordingActiveChange={handleRecordingActiveChange}
           />
         )}
         {activeTab === 'integrations' && (

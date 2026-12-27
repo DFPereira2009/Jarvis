@@ -87,6 +87,13 @@ import {
   syncOllamaModelsIntoState,
   unloadOllamaModel,
 } from './server/ai';
+import { OllamaModelManager } from './server/ollama-models';
+import { normalizeOllamaModelTag } from './src/shared/core';
+import {
+  CURATED_OLLAMA_CATALOG,
+  assessCatalogForHardware,
+  validateOllamaModelTag,
+} from './src/shared/localModelCatalog';
 import {
   getCloudProviderAdapter,
   getNvidiaAdapter,
@@ -151,6 +158,7 @@ import type {
   IntegrationItem,
   MemoryItem,
   NetworkMode,
+  OpenJarvisState,
   OptimizerActionId,
   OrchestratorTask,
   PairedDevice,
@@ -391,6 +399,38 @@ if (reconciledOrchTasks > 0) {
 
 const agentModelRouter = new AgentModelRouter({
   consentManager,
+});
+
+function buildCatalogHardware(hw: OpenJarvisState['routingConfig']['hardwareProfile']) {
+  return {
+    vramGb: hw.vramGb,
+    ramGb: hw.ramGb,
+    vramFreeGb: hw.vramFreeGb ?? null,
+    availableRamGb: hw.availableRamGb ?? null,
+    vramMeasured: hw.vramMeasured,
+  };
+}
+
+const ollamaModelManager = new OllamaModelManager({
+  onSyncNeeded: async () => {
+    const currentState = store.getState();
+    const probe = await probeOllamaServer(currentState.routingConfig.ollamaUrl, {
+      includeRunning: true,
+      timeoutMs: 3500,
+    });
+    store.update((draft) => {
+      syncOllamaModelsIntoState(
+        draft,
+        probe,
+        buildCatalogHardware(draft.routingConfig.hardwareProfile)
+      );
+    });
+    agentModelRouter.clearCache();
+    syncClients();
+  },
+  onJobUpdate: (job) => {
+    broadcast('ollama:pull', job);
+  },
 });
 
 const toolRunner = new ToolExecutionRunner({
@@ -1246,6 +1286,8 @@ app.post('/api/backup/restore', (req: AuthenticatedRequest, res) => {
 });
 
 // --- Chat & Hybrid Autonomy Orchestration ---
+let activeChatRunId = 0;
+
 app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
   const {
     text,
@@ -1468,12 +1510,34 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
       : undefined,
   };
 
+  const chatRunId = ++activeChatRunId;
+  const isCurrentChatRun = () => activeChatRunId === chatRunId;
+
   store.update((draft) => {
     draft.messages.push(userMsg);
     draft.jarvisState = 'THINKING';
   });
   syncClients();
 
+  const chatAbortController = new AbortController();
+  let responseFinished = false;
+  res.on('finish', () => {
+    responseFinished = true;
+  });
+  // Attach abort detection early so cancelling during web research stops execution cleanly
+  res.on('close', () => {
+    if (!responseFinished && !res.writableEnded && !chatAbortController.signal.aborted) {
+      chatAbortController.abort('Client connection closed before response finished.');
+      if (isCurrentChatRun() && store.getState().jarvisState === 'THINKING') {
+        store.update((draft) => {
+          draft.jarvisState = 'IDLE';
+        });
+        syncClients();
+      }
+    }
+  });
+
+  try {
   const isEmergencyLocked = executionControl.isLocked();
   const risk = classifyActionRisk(trimmed, state.permissionRules, isEmergencyLocked);
 
@@ -1910,12 +1974,30 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
         fallbackEnabled,
         overrideQuery: effectiveResearchQuery,
         resolutionContext,
+        signal: chatAbortController.signal,
         searchOptions: {
           ...(resolvedFreshness ? { freshness: resolvedFreshness } : {}),
           ...(searchLang ? { language: configuredLocale } : {}),
           ...(configuredCountry ? { country: configuredCountry } : {}),
         },
       });
+      if (chatAbortController.signal.aborted) {
+        if (isCurrentChatRun() && store.getState().jarvisState === 'THINKING') {
+          store.update((draft) => {
+            draft.jarvisState = 'IDLE';
+          });
+          syncClients();
+        }
+        if (!res.headersSent) {
+          res.status(499).json({
+            error: 'Chat request cancelled during web research.',
+            errorCode: 'aborted',
+            cancelled: true,
+            state: enrichStateWithSecurity(),
+          });
+        }
+        return;
+      }
       const failedEmpty =
         report.sources.length === 0 &&
         (report.executionStatus === 'not_configured' ||
@@ -2094,17 +2176,23 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
     .filter(Boolean)
     .join('\n\n');
 
-  const chatAbortController = new AbortController();
-  let responseFinished = false;
-  res.on('finish', () => {
-    responseFinished = true;
-  });
-  // Fix false cancellation: check response stream rather than request body close
-  res.on('close', () => {
-    if (!responseFinished && !res.writableEnded && !chatAbortController.signal.aborted) {
-      chatAbortController.abort('Client connection closed before response finished.');
+  if (chatAbortController.signal.aborted) {
+    if (isCurrentChatRun() && store.getState().jarvisState === 'THINKING') {
+      store.update((draft) => {
+        draft.jarvisState = 'IDLE';
+      });
+      syncClients();
     }
-  });
+    if (!res.headersSent) {
+      res.status(499).json({
+        error: 'Chat request cancelled.',
+        errorCode: 'aborted',
+        cancelled: true,
+        state: enrichStateWithSecurity(),
+      });
+    }
+    return;
+  }
 
   const targetProvider: 'ollama' | 'cloud' =
     isManualMode && (route.provider === 'ollama' || route.provider === 'cloud')
@@ -2194,7 +2282,21 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
       return;
     }
 
-    if (chatAbortController.signal.aborted && responseFinished) {
+    if (chatAbortController.signal.aborted || aiResult.errorCode === 'aborted') {
+      if (isCurrentChatRun() && store.getState().jarvisState === 'THINKING') {
+        store.update((draft) => {
+          draft.jarvisState = 'IDLE';
+        });
+        syncClients();
+      }
+      if (!res.headersSent) {
+        res.status(499).json({
+          error: aiResult.error || 'Chat request cancelled.',
+          errorCode: 'aborted',
+          cancelled: true,
+          state: enrichStateWithSecurity(),
+        });
+      }
       return;
     }
 
@@ -2214,20 +2316,22 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
     };
     store.update((draft) => {
       draft.messages.push(errMsg);
-      draft.jarvisState = aiResult.errorCode === 'aborted' ? 'IDLE' : 'ERROR';
+      if (isCurrentChatRun()) {
+        draft.jarvisState = 'ERROR';
+      }
     });
     syncClients();
     if (!res.headersSent) {
       const httpStatus =
         aiResult.errorCode === 'timeout'
           ? 504
-          : aiResult.errorCode === 'aborted'
-            ? 499
-            : aiResult.errorCode === 'model_not_found' || aiResult.errorCode === 'not_installed'
-              ? 409
-              : aiResult.errorCode === 'invalid_config'
-                ? 400
-                : 502;
+          : aiResult.errorCode === 'model_not_found' ||
+              aiResult.errorCode === 'not_installed' ||
+              aiResult.errorCode === 'insufficient_memory'
+            ? 409
+            : aiResult.errorCode === 'invalid_config'
+              ? 400
+              : 502;
       res.status(httpStatus).json({
         error: aiResult.error,
         errorCode: aiResult.errorCode,
@@ -2285,7 +2389,9 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
       }
     }
     draft.messages.push(replyMsg);
-    draft.jarvisState = 'IDLE';
+    if (isCurrentChatRun()) {
+      draft.jarvisState = 'IDLE';
+    }
   });
   store.addAudit(
     agent.name,
@@ -2307,6 +2413,63 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
       : undefined,
     state: enrichStateWithSecurity(),
   });
+  } catch (err) {
+    if (chatAbortController.signal.aborted) {
+      if (isCurrentChatRun() && store.getState().jarvisState === 'THINKING') {
+        store.update((draft) => {
+          draft.jarvisState = 'IDLE';
+        });
+        syncClients();
+      }
+      if (!res.headersSent) {
+        res.status(499).json({
+          error: 'Chat request cancelled.',
+          errorCode: 'aborted',
+          cancelled: true,
+          state: enrichStateWithSecurity(),
+        });
+      }
+      return;
+    }
+    const detail = err instanceof Error ? err.message : String(err || 'Unexpected error during chat execution.');
+    console.error('[Chat] Unexpected error during /api/chat execution:', err);
+    const errMsg: ChatMessage = {
+      id: `msg-${crypto.randomUUID().slice(0, 8)}`,
+      role: 'assistant',
+      text: `Erro inesperado ao processar o pedido: ${detail}`,
+      timestamp: new Date().toISOString(),
+      agentId: agent.id,
+      agentName: agent.name,
+      source: safeSource,
+      routing: { ...previewRoute, errorCode: 'provider_error' },
+      errorCode: 'provider_error',
+      retryable: true,
+    };
+    store.update((draft) => {
+      draft.messages.push(errMsg);
+      if (isCurrentChatRun()) {
+        draft.jarvisState = 'ERROR';
+      }
+    });
+    store.addAudit(agent.name, 'chat_execution_error', 0, 'system', detail);
+    syncClients();
+    if (!res.headersSent) {
+      res.status(500).json({
+        error: errMsg.text,
+        errorCode: 'provider_error',
+        retryable: true,
+        message: errMsg,
+        state: enrichStateWithSecurity(),
+      });
+    }
+  } finally {
+    if (isCurrentChatRun() && store.getState().jarvisState === 'THINKING') {
+      store.update((draft) => {
+        draft.jarvisState = 'IDLE';
+      });
+      syncClients();
+    }
+  }
 });
 
 // --- Approvals (Cryptographically Bound Real Execution Engine) ---
@@ -2463,7 +2626,7 @@ app.post('/api/ai/providers/:id/test', async (req: AuthenticatedRequest, res) =>
   if (rawId === 'ollama') {
     const probe = await probeOllamaServer(state.routingConfig.ollamaUrl, { includeRunning: true, timeoutMs: 4000 });
     store.update((draft) => {
-      syncOllamaModelsIntoState(draft, probe);
+      syncOllamaModelsIntoState(draft, probe, buildCatalogHardware(draft.routingConfig.hardwareProfile));
     });
     agentModelRouter.clearCache();
     syncClients();
@@ -2539,7 +2702,7 @@ app.post('/api/ai/providers/:id/models', async (req: AuthenticatedRequest, res) 
   if (rawId === 'ollama') {
     const probe = await probeOllamaServer(state.routingConfig.ollamaUrl, { includeRunning: true, timeoutMs: 4000 });
     store.update((draft) => {
-      syncOllamaModelsIntoState(draft, probe);
+      syncOllamaModelsIntoState(draft, probe, buildCatalogHardware(draft.routingConfig.hardwareProfile));
     });
     agentModelRouter.clearCache();
     syncClients();
@@ -2608,15 +2771,274 @@ app.put('/api/models/config', (req: AuthenticatedRequest, res) => {
   res.json(store.getState().routingConfig);
 });
 
-app.post('/api/models/ollama/probe', async (req, res) => {
-  const url = String(req.body?.url || store.getState().routingConfig.ollamaUrl);
-  const result = await probeOllamaServer(url, { includeRunning: true, timeoutMs: 3500 });
+app.post('/api/models/ollama/probe', async (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const rawUrl = typeof req.body?.url === 'string' && req.body.url.trim()
+    ? req.body.url.trim()
+    : store.getState().routingConfig.ollamaUrl;
+  const result = await probeOllamaServer(rawUrl, { includeRunning: true, timeoutMs: 3500 });
+  if (result.errorCode === 'invalid_config') {
+    res.status(400).json({ ok: false, ...result });
+    return;
+  }
   store.update((draft) => {
-    syncOllamaModelsIntoState(draft, result);
+    syncOllamaModelsIntoState(draft, result, buildCatalogHardware(draft.routingConfig.hardwareProfile));
   });
   agentModelRouter.clearCache();
   syncClients();
   res.json({ ...result, state: enrichStateWithSecurity() });
+});
+
+app.get('/api/models/ollama/catalog', (_req, res) => {
+  const current = store.getState();
+  const hw = buildCatalogHardware(current.routingConfig.hardwareProfile);
+  const catalog = assessCatalogForHardware(
+    CURATED_OLLAMA_CATALOG,
+    current.models,
+    hw,
+    current.routingConfig.defaultContextWindow
+  );
+  res.json({
+    ok: true,
+    ollamaUrl: current.routingConfig.ollamaUrl,
+    ollamaStatus: current.routingConfig.lastOllamaStatus ?? 'untested',
+    hardware: current.routingConfig.hardwareProfile,
+    catalog,
+    jobs: ollamaModelManager.listJobs(),
+  });
+});
+
+app.get('/api/models/ollama/jobs', (_req, res) => {
+  res.json({
+    ok: true,
+    jobs: ollamaModelManager.listJobs(),
+  });
+});
+
+app.post('/api/models/ollama/pull', async (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const current = store.getState();
+  const modelId = typeof req.body?.modelId === 'string' ? req.body.modelId : '';
+  const tagCheck = validateOllamaModelTag(modelId);
+  if (!tagCheck.ok) {
+    res.status(400).json({ ok: false, error: tagCheck.error });
+    return;
+  }
+
+  const existingActive = ollamaModelManager.getActivePull(tagCheck.modelId);
+  if (existingActive) {
+    store.addAudit(
+      'AI Control',
+      'ollama_pull_start',
+      1,
+      'allowed',
+      `Pull for ${existingActive.job.modelId} already in progress.`
+    );
+    res.status(200).json({
+      ok: true,
+      alreadyRunning: true,
+      job: existingActive.job,
+      jobs: ollamaModelManager.listJobs(),
+    });
+    return;
+  }
+
+  const probe = await probeOllamaServer(current.routingConfig.ollamaUrl, {
+    includeRunning: false,
+    timeoutMs: 2500,
+  });
+  if (!probe.reachable) {
+    store.update((draft) => {
+      syncOllamaModelsIntoState(
+        draft,
+        probe,
+        buildCatalogHardware(draft.routingConfig.hardwareProfile)
+      );
+    });
+    agentModelRouter.clearCache();
+    syncClients();
+    res.status(probe.errorCode === 'invalid_config' ? 400 : 503).json({
+      ok: false,
+      errorCode: probe.errorCode ?? 'connection_failed',
+      error:
+        probe.error ||
+        'Ollama daemon is unreachable. Start Ollama before downloading models.',
+    });
+    return;
+  }
+
+  const started = ollamaModelManager.startPull(tagCheck.modelId, current.routingConfig.ollamaUrl);
+  if (!started.ok) {
+    res.status(started.statusCode).json({ ok: false, error: started.error });
+    return;
+  }
+  store.addAudit(
+    'AI Control',
+    'ollama_pull_start',
+    1,
+    'allowed',
+    started.alreadyRunning
+      ? `Pull for ${started.job.modelId} already in progress.`
+      : `Started user-requested Ollama pull for ${started.job.modelId}.`
+  );
+  res.status(started.alreadyRunning ? 200 : 202).json({
+    ok: true,
+    alreadyRunning: Boolean(started.alreadyRunning),
+    job: started.job,
+    jobs: ollamaModelManager.listJobs(),
+  });
+});
+
+app.post('/api/models/ollama/pull/cancel', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const modelId = typeof req.body?.modelId === 'string' ? req.body.modelId : '';
+  const result = ollamaModelManager.cancelPull(modelId);
+  if (!result.ok) {
+    res.status(400).json({ error: result.error || 'Invalid modelId.' });
+    return;
+  }
+  if (result.cancelled) {
+    store.addAudit(
+      'AI Control',
+      'ollama_pull_cancel',
+      1,
+      'allowed',
+      `Cancelled Ollama pull for ${result.job?.modelId ?? modelId}.`
+    );
+  }
+  res.json({
+    ok: true,
+    cancelled: result.cancelled,
+    job: result.job ?? null,
+    jobs: ollamaModelManager.listJobs(),
+  });
+});
+
+async function handleDeleteOllamaModel(req: AuthenticatedRequest, res: express.Response, rawModelId: string) {
+  const current = store.getState();
+  const deleted = await ollamaModelManager.deleteModel(rawModelId, current.routingConfig.ollamaUrl);
+  if (!deleted.ok) {
+    res.status(deleted.statusCode).json({ error: deleted.error });
+    return;
+  }
+
+  const canonicalDeleted = normalizeOllamaModelTag(deleted.modelId);
+  let clearedManualSelection = false;
+  let updatedActiveLocalModelId = current.routingConfig.activeLocalModelId;
+
+  store.update((draft) => {
+    for (const m of draft.models) {
+      if (
+        m.provider === 'ollama' &&
+        (normalizeOllamaModelTag(m.id) === canonicalDeleted ||
+          normalizeOllamaModelTag(m.name) === canonicalDeleted)
+      ) {
+        m.installed = false;
+        m.loaded = false;
+        m.runtimeLoaded = false;
+        m.runtimeVramGb = null;
+        m.runtimeSizeGb = null;
+        m.availabilityStatus = 'missing';
+        m.status = 'missing';
+      }
+    }
+    if (
+      draft.routingConfig.manualModelId &&
+      normalizeOllamaModelTag(draft.routingConfig.manualModelId) === canonicalDeleted
+    ) {
+      draft.routingConfig.manualModelId = null;
+      if (draft.routingConfig.manualProvider === 'ollama') {
+        draft.routingConfig.manualProvider = null;
+      }
+      clearedManualSelection = true;
+    }
+    if (
+      draft.routingConfig.activeLocalModelId &&
+      normalizeOllamaModelTag(draft.routingConfig.activeLocalModelId) === canonicalDeleted
+    ) {
+      const nextInstalled = draft.models.find((m) => m.provider === 'ollama' && m.installed);
+      draft.routingConfig.activeLocalModelId = nextInstalled?.id ?? '';
+      updatedActiveLocalModelId = draft.routingConfig.activeLocalModelId;
+    }
+  });
+
+  if (
+    clearedManualSelection ||
+    updatedActiveLocalModelId !== current.routingConfig.activeLocalModelId
+  ) {
+    const latestRouting = store.getState().routingConfig;
+    try {
+      const mergedAi = {
+        ...configManager.getConfig().ai,
+        manualModelId: latestRouting.manualModelId ?? null,
+        manualProvider: latestRouting.manualProvider ?? null,
+        activeLocalModelId: latestRouting.activeLocalModelId,
+      };
+      configManager.updateUserPreferences(
+        { ai: mergedAi },
+        ['ai.manualModelId', 'ai.manualProvider', 'ai.activeLocalModelId']
+      );
+    } catch {
+      // Non-fatal if config snapshot cannot be persisted during test teardown
+    }
+  }
+
+  agentModelRouter.clearCache();
+  syncClients();
+
+  store.addAudit(
+    'AI Control',
+    'ollama_delete_model',
+    2,
+    'allowed',
+    `Deleted local Ollama model ${deleted.modelId}.`
+  );
+  const updated = store.getState();
+  const catalog = assessCatalogForHardware(
+    CURATED_OLLAMA_CATALOG,
+    updated.models,
+    buildCatalogHardware(updated.routingConfig.hardwareProfile),
+    updated.routingConfig.defaultContextWindow
+  );
+  res.json({
+    ok: true,
+    modelId: deleted.modelId,
+    ...(deleted.syncWarning ? { syncWarning: deleted.syncWarning } : {}),
+    catalog,
+    jobs: ollamaModelManager.listJobs(),
+    state: enrichStateWithSecurity(updated),
+  });
+}
+
+app.post('/api/models/ollama/delete', async (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const rawModelId = typeof req.body?.modelId === 'string' ? req.body.modelId : '';
+  await handleDeleteOllamaModel(req, res, rawModelId);
+});
+
+app.delete('/api/models/ollama/:id', async (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  let decoded = '';
+  try {
+    decoded = decodeURIComponent(String(req.params.id || ''));
+  } catch {
+    res.status(400).json({ error: 'Invalid model ID encoding.' });
+    return;
+  }
+  await handleDeleteOllamaModel(req, res, decoded);
+});
+
+app.delete('/api/models/ollama/*', async (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const wildcardRaw = String((req.params as Record<string, unknown>)[0] || '');
+  let decoded = '';
+  try {
+    decoded = decodeURIComponent(wildcardRaw);
+  } catch {
+    res.status(400).json({ error: 'Invalid model ID encoding.' });
+    return;
+  }
+  await handleDeleteOllamaModel(req, res, decoded);
 });
 
 app.post('/api/models/ollama/unload', async (req: AuthenticatedRequest, res) => {
@@ -5345,6 +5767,7 @@ async function start(): Promise<void> {
     }
 
     clearInterval(authPruneTimer);
+    void ollamaModelManager.shutdown();
     extractionQueue.shutdown();
     researchAgent.shutdown();
     mcpManager.shutdown();

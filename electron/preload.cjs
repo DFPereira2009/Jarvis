@@ -244,4 +244,153 @@ contextBridge.exposeInMainWorld('jarvisDesktop', Object.freeze({
     return ipcRenderer.invoke('jarvis:ollama-set-endpoint', endpoint.trim());
   },
   onOllamaStateChange: (cb) => subscribe('jarvis:ollama-state-changed', cb),
+  // Native Screen Recording & Capture
+  recorderGetState: () => ipcRenderer.invoke('jarvis:recorder-get-state'),
+  recorderListSources: (options) => {
+    const safeOptions =
+      options && typeof options === 'object' && !Array.isArray(options)
+        ? {
+            types: Array.isArray(options.types)
+              ? options.types.filter((t) => t === 'screen' || t === 'window')
+              : ['screen', 'window'],
+            thumbnailWidth: Number.isFinite(options.thumbnailWidth) ? Math.floor(options.thumbnailWidth) : undefined,
+            thumbnailHeight: Number.isFinite(options.thumbnailHeight) ? Math.floor(options.thumbnailHeight) : undefined,
+          }
+        : undefined;
+    return ipcRenderer.invoke('jarvis:recorder-list-sources', safeOptions);
+  },
+  recorderStartSession: (payload) => {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return Promise.resolve({ ok: false, error: 'Invalid recording session payload.' });
+    }
+    return ipcRenderer.invoke('jarvis:recorder-start-session', {
+      sourceId: typeof payload.sourceId === 'string' ? payload.sourceId : '',
+      sourceType: payload.sourceType === 'window' ? 'window' : 'screen',
+      sourceName: typeof payload.sourceName === 'string' ? payload.sourceName : '',
+      fileName: typeof payload.fileName === 'string' ? payload.fileName : undefined,
+      mimeType: typeof payload.mimeType === 'string' ? payload.mimeType : undefined,
+      qualityPreset: typeof payload.qualityPreset === 'string' ? payload.qualityPreset : undefined,
+      width: Number.isFinite(payload.width) ? Math.floor(payload.width) : undefined,
+      height: Number.isFinite(payload.height) ? Math.floor(payload.height) : undefined,
+      fps: Number.isFinite(payload.fps) ? Math.floor(payload.fps) : undefined,
+      includeMic: Boolean(payload.includeMic),
+      includeSystemAudio: Boolean(payload.includeSystemAudio),
+    });
+  },
+  recorderAppendChunk: (sessionId, chunk) => {
+    if (typeof sessionId !== 'string' || !sessionId.trim() || !(chunk instanceof Uint8Array || chunk instanceof ArrayBuffer)) {
+      return Promise.resolve({ ok: false, error: 'Invalid recording chunk payload.' });
+    }
+    return ipcRenderer.invoke('jarvis:recorder-append-chunk', sessionId.trim(), chunk);
+  },
+  recorderPauseSession: (sessionId) => {
+    if (typeof sessionId !== 'string' || !sessionId.trim()) {
+      return Promise.resolve({ ok: false, error: 'Invalid recording session ID.' });
+    }
+    return ipcRenderer.invoke('jarvis:recorder-pause-session', sessionId.trim());
+  },
+  recorderResumeSession: (sessionId) => {
+    if (typeof sessionId !== 'string' || !sessionId.trim()) {
+      return Promise.resolve({ ok: false, error: 'Invalid recording session ID.' });
+    }
+    return ipcRenderer.invoke('jarvis:recorder-resume-session', sessionId.trim());
+  },
+  recorderStopSession: (sessionId) => {
+    if (typeof sessionId !== 'string' || !sessionId.trim()) {
+      return Promise.resolve({ ok: false, error: 'Invalid recording session ID.' });
+    }
+    return ipcRenderer.invoke('jarvis:recorder-stop-session', sessionId.trim());
+  },
+  recorderAbortSession: (sessionId, reason) => {
+    if (typeof sessionId !== 'string' || !sessionId.trim()) {
+      return Promise.resolve({ ok: false, error: 'Invalid recording session ID.' });
+    }
+    return ipcRenderer.invoke(
+      'jarvis:recorder-abort-session',
+      sessionId.trim(),
+      typeof reason === 'string' ? reason : undefined
+    );
+  },
+  recorderSaveScreenshot: (payload) => {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload) || typeof payload.dataUrl !== 'string') {
+      return Promise.resolve({ ok: false, error: 'Invalid screenshot payload.' });
+    }
+    return ipcRenderer.invoke('jarvis:recorder-save-screenshot', {
+      dataUrl: payload.dataUrl,
+      fileName: typeof payload.fileName === 'string' ? payload.fileName : undefined,
+      sourceName: typeof payload.sourceName === 'string' ? payload.sourceName : undefined,
+      sourceType: payload.sourceType === 'window' ? 'window' : 'screen',
+      width: Number.isFinite(payload.width) ? Math.floor(payload.width) : undefined,
+      height: Number.isFinite(payload.height) ? Math.floor(payload.height) : undefined,
+    });
+  },
+  recorderRename: (recordingId, newName) => {
+    if (typeof recordingId !== 'string' || !recordingId.trim() || typeof newName !== 'string' || !newName.trim()) {
+      return Promise.resolve({ ok: false, error: 'Invalid rename payload.' });
+    }
+    return ipcRenderer.invoke('jarvis:recorder-rename', recordingId.trim(), newName.trim());
+  },
+  recorderReadChunk: (recordingId, offset, length) => {
+    if (typeof recordingId !== 'string' || !recordingId.trim()) {
+      return Promise.resolve({ ok: false, error: 'Invalid recording ID.' });
+    }
+    return ipcRenderer.invoke(
+      'jarvis:recorder-read-chunk',
+      recordingId.trim(),
+      Number.isFinite(offset) ? Math.max(0, Math.floor(offset)) : 0,
+      Number.isFinite(length) ? Math.max(1, Math.floor(length)) : 1024 * 1024
+    );
+  },
+  recorderExport: (recordingId) => {
+    if (typeof recordingId !== 'string' || !recordingId.trim()) {
+      return Promise.resolve({ ok: false, error: 'Invalid recording ID.' });
+    }
+    return ipcRenderer.invoke('jarvis:recorder-export', recordingId.trim());
+  },
+  recorderReveal: (recordingId) => {
+    if (typeof recordingId !== 'string' || !recordingId.trim()) {
+      return Promise.resolve({ ok: false, error: 'Invalid recording ID.' });
+    }
+    return ipcRenderer.invoke('jarvis:recorder-reveal', recordingId.trim());
+  },
+  recorderOpen: (recordingId) => {
+    if (typeof recordingId !== 'string' || !recordingId.trim()) {
+      return Promise.resolve({ ok: false, error: 'Invalid recording ID.' });
+    }
+    return ipcRenderer.invoke('jarvis:recorder-open', recordingId.trim());
+  },
+  recorderOpenFolder: () => ipcRenderer.invoke('jarvis:recorder-open-folder'),
+  recorderDelete: (recordingId, confirmed) => {
+    if (confirmed !== true) {
+      return Promise.resolve({ ok: false, error: 'Explicit confirmation is required before deleting a recording.' });
+    }
+    if (typeof recordingId !== 'string' || !recordingId.trim()) {
+      return Promise.resolve({ ok: false, error: 'Invalid recording ID.' });
+    }
+    return ipcRenderer.invoke('jarvis:recorder-delete', recordingId.trim(), true);
+  },
+  recorderRecoverPartial: (fileName) => {
+    if (typeof fileName !== 'string' || !fileName.trim()) {
+      return Promise.resolve({ ok: false, error: 'Invalid partial recording filename.' });
+    }
+    return ipcRenderer.invoke('jarvis:recorder-recover-partial', fileName.trim());
+  },
+  recorderDeletePartial: (fileName, confirmed) => {
+    if (confirmed !== true) {
+      return Promise.resolve({ ok: false, error: 'Explicit confirmation is required before deleting a temporary recording.' });
+    }
+    if (typeof fileName !== 'string' || !fileName.trim()) {
+      return Promise.resolve({ ok: false, error: 'Invalid partial recording filename.' });
+    }
+    return ipcRenderer.invoke('jarvis:recorder-delete-partial', fileName.trim(), true);
+  },
+  recorderReindexOrphans: () => ipcRenderer.invoke('jarvis:recorder-reindex-orphans'),
+  onRecorderShutdownRequest: (cb) => subscribe('jarvis:recorder-shutdown-request', cb),
+  recorderShutdownAck: (requestId, payload) => {
+    if (typeof requestId !== 'string' || !requestId.trim()) {
+      return Promise.resolve({ ok: false });
+    }
+    return ipcRenderer.invoke('jarvis:recorder-shutdown-ack', requestId.trim(), payload);
+  },
+  onRecorderStateChange: (cb) => subscribe('jarvis:recorder-state-changed', cb),
 }));
