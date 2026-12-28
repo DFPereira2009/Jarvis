@@ -107,6 +107,7 @@ export interface CreateApprovalInput {
   target: string;
   payload?: Record<string, unknown>;
   ttlMs?: number;
+  ephemeral?: boolean;
 }
 
 export interface ApprovalDecisionResult {
@@ -243,6 +244,7 @@ export class ApprovalExecutionEngine {
       target: input.target,
       createdAt,
       expiresAt,
+      ...(input.ephemeral ? { ephemeral: true } : {}),
       status: 'pending',
       executionStatus: 'not-started',
       payload,
@@ -305,7 +307,9 @@ export class ApprovalExecutionEngine {
       existing.action,
       existing.level,
       'blocked',
-      `Cancelled approval ${id} ("${existing.title}").`
+      existing.ephemeral
+        ? `Cancelled ephemeral approval ${id} (action: ${existing.action}).`
+        : `Cancelled approval ${id} ("${existing.title}").`
     );
     return { ok: true, httpStatus: 200, code: 'CANCELLED', approval: updated };
   }
@@ -408,7 +412,9 @@ export class ApprovalExecutionEngine {
         existing.action,
         existing.level,
         'blocked',
-        `Rejected expired approval ${params.id} ("${existing.title}").`
+        existing.ephemeral
+          ? `Rejected expired ephemeral approval ${params.id} (action: ${existing.action}).`
+          : `Rejected expired approval ${params.id} ("${existing.title}").`
       );
       return {
         ok: false,
@@ -437,7 +443,9 @@ export class ApprovalExecutionEngine {
         existing.action,
         existing.level,
         'rejected',
-        `Rejected "${existing.title}" (${existing.target}).`
+        existing.ephemeral
+          ? `Rejected ephemeral approval ${params.id} (action: ${existing.action}).`
+          : `Rejected "${existing.title}" (${existing.target}).`
       );
       return { ok: true, httpStatus: 200, code: 'REJECTED', approval: rejected };
     }
@@ -699,9 +707,11 @@ export class ApprovalExecutionEngine {
       existing.action,
       existing.level,
       outcome.ok ? 'approved' : 'blocked',
-      outcome.ok
-        ? `Executed approved action "${existing.title}": ${outcome.result ?? 'completed'}`
-        : `Approved action "${existing.title}" ended with status=${outcome.status}: ${outcome.error ?? 'failed'}`
+      existing.ephemeral
+        ? `Ephemeral approval ${params.id} (${existing.action}) ended with status=${outcome.status}.`
+        : outcome.ok
+          ? `Executed approved action "${existing.title}": ${outcome.result ?? 'completed'}`
+          : `Approved action "${existing.title}" ended with status=${outcome.status}: ${outcome.error ?? 'failed'}`
     );
 
     if (outcome.status === 'unsupported') {

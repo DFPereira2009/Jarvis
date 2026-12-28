@@ -42,6 +42,13 @@ import { ConversationModal } from './ConversationModal';
 import { ModelQuickSelectorModal } from './ModelQuickSelectorModal';
 import { SafeRichText } from './SafeRichText';
 import {
+  buildPendingConsentChallenge,
+  resolveConsentResendArgs,
+  type ChatDispatchSource,
+  type PendingConsentChallenge,
+} from '../utils/chatConsentHelper';
+import type { ChatConsentChallengeState } from './ChatView';
+import {
   CircularGauge,
   GlassSurface,
   ProgressRail,
@@ -72,7 +79,7 @@ interface JarvisHudProps {
       imageBase64?: string;
       imageMimeType?: string;
       attachmentName?: string;
-      source?: 'desktop' | 'voice';
+      source?: ChatDispatchSource;
     }
   ) => Promise<{
     consentChallenge?: {
@@ -82,6 +89,7 @@ interface JarvisHudProps {
       reason: string;
     };
   } | void>;
+  activeConsentChallenge?: ChatConsentChallengeState | null;
   onCancelSend?: () => void;
   onRetryLast?: () => Promise<unknown>;
   lastChatError?: { message: string; errorCode?: string; retryable: boolean } | null;
@@ -150,6 +158,7 @@ export function JarvisHud({
   onStopVoice,
   onStopSpeaking,
   onSend,
+  activeConsentChallenge,
   onCancelSend,
   onRetryLast,
   lastChatError,
@@ -236,25 +245,18 @@ export function JarvisHud({
 
   const pendingApprovals = state.approvals.filter((a) => a.status === 'pending');
 
-  const pendingConsentRef = useRef<{
-    text: string;
-    token: string;
-    agentId: string;
-    imageBase64?: string;
-    imageMimeType?: string;
-    attachmentName?: string;
-  } | null>(null);
+  const pendingConsentRef = useRef<PendingConsentChallenge | null>(null);
 
   const dispatchPrompt = async (
     text: string,
     opts?: {
-      source?: 'desktop' | 'voice';
+      source?: ChatDispatchSource;
       imageBase64?: string;
       imageMimeType?: string;
       attachmentName?: string;
     }
   ) => {
-    const source = opts?.source ?? 'desktop';
+    const source: ChatDispatchSource = opts?.source ?? 'desktop';
     lastCommandSourceRef.current = source === 'voice' ? 'voice' : 'text';
     const res = await onSend(text, {
       agentId: activeAgent.id,
@@ -264,14 +266,15 @@ export function JarvisHud({
       attachmentName: opts?.attachmentName,
     });
     if (res && res.consentChallenge?.consentToken) {
-      pendingConsentRef.current = {
+      pendingConsentRef.current = buildPendingConsentChallenge({
         text,
         token: res.consentChallenge.consentToken,
         agentId: activeAgent.id,
+        source,
         imageBase64: opts?.imageBase64,
         imageMimeType: opts?.imageMimeType,
         attachmentName: opts?.attachmentName,
-      };
+      });
     } else {
       pendingConsentRef.current = null;
     }
@@ -294,18 +297,18 @@ export function JarvisHud({
 
   const handleSendConsent = async (text: string) => {
     const pending = pendingConsentRef.current;
-    if (!pending || pending.text !== text) {
-      await onSend(text, { agentId: activeAgent.id });
-      return;
-    }
     pendingConsentRef.current = null;
-    await onSend(pending.text, {
-      consentToken: pending.token,
-      agentId: pending.agentId,
-      imageBase64: pending.imageBase64,
-      imageMimeType: pending.imageMimeType,
-      attachmentName: pending.attachmentName,
+    const resolved = resolveConsentResendArgs({
+      pending,
+      fallbackChallenge: activeConsentChallenge,
+      text,
+      activeAgentId: activeAgent.id,
+      messages: state.messages,
     });
+    if (resolved.options.source === 'voice') {
+      lastCommandSourceRef.current = 'voice';
+    }
+    await onSend(resolved.text, resolved.options);
   };
 
   const handleFile = (e: React.ChangeEvent<HTMLInputElement>) => {

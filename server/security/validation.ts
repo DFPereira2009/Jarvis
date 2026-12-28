@@ -12,6 +12,15 @@ import type {
   VoiceSettings,
 } from '../../src/shared/types';
 import { isPlainObject, sanitizePort, sanitizeUrl, validateBrowserSearchTemplate, type JarvisConfig } from '../config/config-schema';
+import {
+  APP_VOICE_LANGUAGES,
+  STT_ENGINE_IDS,
+  TTS_ENGINE_IDS,
+  getCuratedVoiceModel,
+  validateLocalLoopbackUrl,
+  validateVoiceModelForEngine,
+  validateVoiceModelId,
+} from '../../src/shared/voiceCatalog';
 
 export type ValidationResult<T> = { ok: true; value: T } | { ok: false; error: string };
 
@@ -174,25 +183,9 @@ export function validateConfigPatch(rawBody: unknown): ValidationResult<{
     patch.ai = validatedAi.value as JarvisConfig['ai'];
   }
   if ('voice' in patchSource) {
-    const obj = assertPlainObject(patchSource.voice, 'voice');
-    if (!obj.ok) return obj;
-    const err = hasForbiddenKeys(
-      obj.value,
-      new Set([
-        'language',
-        'wakeWord',
-        'continuousListening',
-        'pushToTalkKey',
-        'voiceName',
-        'rate',
-        'pitch',
-        'spokenConfirmations',
-        'remoteMicEnabled',
-        'micKilled',
-      ])
-    );
-    if (err) return { ok: false, error: err };
-    patch.voice = obj.value as JarvisConfig['voice'];
+    const validatedVoice = validateVoiceSettingsPatch(patchSource.voice);
+    if (!validatedVoice.ok) return { ok: false, error: validatedVoice.error };
+    patch.voice = validatedVoice.value as JarvisConfig['voice'];
   }
   if ('network' in patchSource) {
     const obj = assertPlainObject(patchSource.network, 'network');
@@ -315,6 +308,19 @@ export function validateVoiceSettingsPatch(raw: unknown): ValidationResult<Parti
     'spokenConfirmations',
     'remoteMicEnabled',
     'micKilled',
+    'sttEngine',
+    'sttModelId',
+    'sttLanguageMode',
+    'sttQuality',
+    'sttDeviceId',
+    'ttsEngine',
+    'ttsModelId',
+    'ttsExpressiveness',
+    'sttUseCpuFallback',
+    'ttsUseCpuFallback',
+    'chatterboxEndpoint',
+    'voiceCloningConsent',
+    'persistTranscripts',
   ]);
   const err = hasForbiddenKeys(res.value, allowed);
   if (err) return { ok: false, error: err };
@@ -322,10 +328,10 @@ export function validateVoiceSettingsPatch(raw: unknown): ValidationResult<Parti
   const out: Partial<VoiceSettings> = {};
   const obj = res.value;
   if ('language' in obj) {
-    if (obj.language !== 'pt-PT' && obj.language !== 'en-GB') {
-      return { ok: false, error: 'voice.language must be pt-PT or en-GB.' };
+    if (typeof obj.language !== 'string' || !(APP_VOICE_LANGUAGES as readonly string[]).includes(obj.language)) {
+      return { ok: false, error: `voice.language must be one of: ${APP_VOICE_LANGUAGES.join(', ')}.` };
     }
-    out.language = obj.language;
+    out.language = obj.language as VoiceSettings['language'];
   }
   if ('wakeWord' in obj) {
     const r = asBoundedString(obj.wakeWord, 'wakeWord', 60, 1);
@@ -352,12 +358,101 @@ export function validateVoiceSettingsPatch(raw: unknown): ValidationResult<Parti
     if (!r.ok) return r;
     out.pitch = r.value;
   }
-  for (const key of ['continuousListening', 'spokenConfirmations', 'remoteMicEnabled', 'micKilled'] as const) {
+  if ('sttEngine' in obj) {
+    if (typeof obj.sttEngine !== 'string' || !(STT_ENGINE_IDS as readonly string[]).includes(obj.sttEngine)) {
+      return { ok: false, error: 'Invalid sttEngine.' };
+    }
+    if (obj.sttEngine === 'sherpa-onnx') {
+      return { ok: false, error: 'Sherpa-ONNX está temporariamente desativado (em preparação).' };
+    }
+    out.sttEngine = obj.sttEngine as VoiceSettings['sttEngine'];
+  }
+  if ('sttModelId' in obj) {
+    const r = asBoundedString(obj.sttModelId, 'sttModelId', 64, 0);
+    if (!r.ok) return r;
+    if (r.value && r.value !== 'default') {
+      const idCheck = validateVoiceModelId(r.value);
+      if (!idCheck.ok) return { ok: false, error: idCheck.error };
+      const entry = getCuratedVoiceModel(idCheck.modelId);
+      if (!entry || entry.kind !== 'stt') {
+        return { ok: false, error: `Modelo STT inválido ou desconhecido: ${idCheck.modelId}.` };
+      }
+      out.sttModelId = idCheck.modelId;
+    } else {
+      out.sttModelId = r.value;
+    }
+  }
+  if ('sttLanguageMode' in obj) {
+    if (obj.sttLanguageMode !== 'manual' && obj.sttLanguageMode !== 'auto') {
+      return { ok: false, error: 'sttLanguageMode must be manual or auto.' };
+    }
+    out.sttLanguageMode = obj.sttLanguageMode;
+  }
+  if ('sttQuality' in obj) {
+    if (obj.sttQuality !== 'fast' && obj.sttQuality !== 'balanced' && obj.sttQuality !== 'accurate') {
+      return { ok: false, error: 'sttQuality must be fast, balanced, or accurate.' };
+    }
+    out.sttQuality = obj.sttQuality;
+  }
+  if ('sttDeviceId' in obj) {
+    const r = asBoundedString(obj.sttDeviceId, 'sttDeviceId', 160, 0);
+    if (!r.ok) return r;
+    out.sttDeviceId = r.value;
+  }
+  if ('ttsEngine' in obj) {
+    if (typeof obj.ttsEngine !== 'string' || !(TTS_ENGINE_IDS as readonly string[]).includes(obj.ttsEngine)) {
+      return { ok: false, error: 'Invalid ttsEngine.' };
+    }
+    out.ttsEngine = obj.ttsEngine as VoiceSettings['ttsEngine'];
+  }
+  if ('ttsModelId' in obj) {
+    const r = asBoundedString(obj.ttsModelId, 'ttsModelId', 64, 0);
+    if (!r.ok) return r;
+    if (r.value && r.value !== 'default') {
+      const idCheck = validateVoiceModelId(r.value);
+      if (!idCheck.ok) return { ok: false, error: idCheck.error };
+      const entry = getCuratedVoiceModel(idCheck.modelId);
+      if (!entry || entry.kind !== 'tts') {
+        return { ok: false, error: `Modelo TTS inválido ou desconhecido: ${idCheck.modelId}.` };
+      }
+      out.ttsModelId = idCheck.modelId;
+    } else {
+      out.ttsModelId = r.value;
+    }
+  }
+  if ('ttsExpressiveness' in obj) {
+    const r = asNumberInRange(obj.ttsExpressiveness, 'ttsExpressiveness', 0.0, 1.0);
+    if (!r.ok) return r;
+    out.ttsExpressiveness = r.value;
+  }
+  if ('chatterboxEndpoint' in obj) {
+    const cb = validateLocalLoopbackUrl(obj.chatterboxEndpoint, { allowEmpty: true });
+    if (!cb.ok) return { ok: false, error: cb.error };
+    out.chatterboxEndpoint = cb.endpoint;
+  }
+  for (const key of [
+    'continuousListening',
+    'spokenConfirmations',
+    'remoteMicEnabled',
+    'micKilled',
+    'sttUseCpuFallback',
+    'ttsUseCpuFallback',
+    'voiceCloningConsent',
+    'persistTranscripts',
+  ] as const) {
     if (key in obj) {
       const r = asBoolean(obj[key], key);
       if (!r.ok) return r;
       out[key] = r.value;
     }
+  }
+  if (out.sttEngine && out.sttModelId) {
+    const compat = validateVoiceModelForEngine(out.sttModelId, out.sttEngine, 'stt');
+    if (!compat.ok) return { ok: false, error: compat.error };
+  }
+  if (out.ttsEngine && out.ttsModelId) {
+    const compat = validateVoiceModelForEngine(out.ttsModelId, out.ttsEngine, 'tts');
+    if (!compat.ok) return { ok: false, error: compat.error };
   }
   return { ok: true, value: out };
 }

@@ -237,6 +237,8 @@ function assertElectronSourceFiles() {
     'audio-mixer.cjs',
     'backend-manager.cjs',
     'browser-manager.cjs',
+    'browser-automation.cjs',
+    'desktop-automation.cjs',
     'ipc-handlers.cjs',
     'ollama-runtime.cjs',
     'screen-recorder.cjs',

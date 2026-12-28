@@ -1738,6 +1738,141 @@ class JarvisBrowserManager extends EventEmitter {
     }
   }
 
+  getViewportMetrics(tabId = this.activeTabId) {
+    const targetTabId = typeof tabId === 'string' && tabId.trim() ? tabId.trim() : this.activeTabId;
+    if (!targetTabId) return { ok: false, error: 'No active browser tab.' };
+    const meta = this.tabMeta.get(targetTabId);
+    const view = this.views.get(targetTabId);
+    if (!view || !meta) return { ok: false, error: 'Requested browser tab is unavailable.' };
+    const wc = view.webContents;
+    const verifiedUrl = (typeof wc.getURL === 'function' ? wc.getURL() : '') || meta.url || '';
+    let origin = '';
+    try {
+      origin = new URL(verifiedUrl).origin;
+    } catch {
+      origin = '';
+    }
+    const bounds =
+      typeof view.getBounds === 'function'
+        ? view.getBounds()
+        : { x: 0, y: 0, width: this.lastBounds?.width || 1280, height: this.lastBounds?.height || 720 };
+    return {
+      ok: true,
+      tabId: targetTabId,
+      url: verifiedUrl,
+      origin,
+      title: (typeof wc.getTitle === 'function' ? wc.getTitle() : '') || meta.title || '',
+      navigationRevision: typeof meta.navigationRevision === 'number' ? meta.navigationRevision : 0,
+      viewportBounds: {
+        x: Math.round(bounds.x || 0),
+        y: Math.round(bounds.y || 0),
+        width: Math.max(1, Math.round(bounds.width || 1280)),
+        height: Math.max(1, Math.round(bounds.height || 720)),
+      },
+      tabs: this.getState().tabs,
+    };
+  }
+
+  async detectSensitiveInputState(tabId = this.activeTabId) {
+    const targetTabId = typeof tabId === 'string' && tabId.trim() ? tabId.trim() : this.activeTabId;
+    const view = targetTabId ? this.views.get(targetTabId) : null;
+    if (!view?.webContents) return { sensitiveInputFocused: false, hasPasswordField: false };
+    const code = `(() => {
+      try {
+        const el = document.activeElement;
+        const isSensitiveType = (node) => {
+          if (!node || !node.tagName) return false;
+          const tag = String(node.tagName).toLowerCase();
+          if (tag !== 'input') return false;
+          const t = String(node.getAttribute('type') || '').toLowerCase();
+          const ac = String(node.getAttribute('autocomplete') || '').toLowerCase();
+          return t === 'password' || ac.includes('current-password') || ac.includes('new-password') || ac.includes('cc-number') || ac.includes('cc-csc');
+        };
+        const hasPasswordField = Boolean(document.querySelector('input[type="password"]'));
+        return { sensitiveInputFocused: isSensitiveType(el), hasPasswordField };
+      } catch {
+        return { sensitiveInputFocused: false, hasPasswordField: false };
+      }
+    })()`;
+    try {
+      const wc = view.webContents;
+      const result =
+        typeof wc.executeJavaScriptInIsolatedWorld === 'function'
+          ? await wc.executeJavaScriptInIsolatedWorld(ISOLATED_EXTRACTION_WORLD_ID, [{ code }], true)
+          : await wc.executeJavaScript(code, true);
+      if (result && typeof result === 'object') {
+        return {
+          sensitiveInputFocused: Boolean(result.sensitiveInputFocused),
+          hasPasswordField: Boolean(result.hasPasswordField),
+        };
+      }
+    } catch {
+      // fail open only to false for metadata probe; type action performs its own strict guard
+    }
+    return { sensitiveInputFocused: false, hasPasswordField: false };
+  }
+
+  async captureViewport(options = {}) {
+    const safeOpts = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+    const maxWidth = Math.max(320, Math.min(1920, Number.isFinite(safeOpts.maxWidth) ? Math.floor(safeOpts.maxWidth) : 1280));
+    const format = safeOpts.format === 'png' ? 'png' : 'jpeg';
+    const quality = Math.max(40, Math.min(95, Number.isFinite(safeOpts.quality) ? Math.floor(safeOpts.quality) : 82));
+    const metrics = this.getViewportMetrics(safeOpts.tabId);
+    if (!metrics.ok) return metrics;
+
+    const urlCheck = validateBrowserNavigationUrl(metrics.url, { allowBlank: false });
+    if (!urlCheck.ok) {
+      return { ok: false, error: urlCheck.error };
+    }
+    const view = this.views.get(metrics.tabId);
+    const wc = view?.webContents;
+    if (!wc || typeof wc.capturePage !== 'function') {
+      return { ok: false, error: 'Viewport capture is unavailable in this Electron runtime.' };
+    }
+
+    try {
+      const sensitive = await this.detectSensitiveInputState(metrics.tabId);
+      const rawImage = await wc.capturePage();
+      if (!rawImage || (typeof rawImage.isEmpty === 'function' && rawImage.isEmpty())) {
+        return { ok: false, error: 'Captured frame was empty (ensure the browser window is visible and loaded).' };
+      }
+      const rawSize = rawImage.getSize();
+      const targetImage =
+        rawSize.width > maxWidth && typeof rawImage.resize === 'function'
+          ? rawImage.resize({ width: maxWidth, quality: 'good' })
+          : rawImage;
+      const finalSize = targetImage.getSize();
+      const buffer = format === 'png' ? targetImage.toPNG() : targetImage.toJPEG(quality);
+      const base64 = buffer.toString('base64');
+      const mimeType = format === 'png' ? 'image/png' : 'image/jpeg';
+      const sha256Hash = require('node:crypto').createHash('sha256').update(buffer).digest('hex');
+      const deviceScaleFactor =
+        metrics.viewportBounds.width > 0 ? Number((rawSize.width / metrics.viewportBounds.width).toFixed(3)) : 1;
+
+      return {
+        ok: true,
+        tabId: metrics.tabId,
+        url: urlCheck.url,
+        origin: metrics.origin,
+        title: metrics.title,
+        navigationRevision: metrics.navigationRevision,
+        dataUrl: `data:${mimeType};base64,${base64}`,
+        base64,
+        mimeType,
+        width: finalSize.width,
+        height: finalSize.height,
+        viewportBounds: metrics.viewportBounds,
+        deviceScaleFactor,
+        sensitiveInputFocused: sensitive.sensitiveInputFocused,
+        hasPasswordField: sensitive.hasPasswordField,
+        sha256Hash,
+        capturedAt: new Date().toISOString(),
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Unable to capture browser viewport.' };
+    }
+  }
+
   dispose() {
     const win = this.getMainWindow();
     for (const view of this.views.values()) {

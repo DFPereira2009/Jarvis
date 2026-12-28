@@ -84,6 +84,19 @@ export interface JarvisConfig {
     spokenConfirmations: boolean;
     remoteMicEnabled: boolean;
     micKilled: boolean;
+    sttEngine?: 'web-speech' | 'whisper-cpp' | 'sherpa-onnx';
+    sttModelId?: string;
+    sttLanguageMode?: 'manual' | 'auto';
+    sttQuality?: 'fast' | 'balanced' | 'accurate';
+    sttDeviceId?: string;
+    ttsEngine?: 'web-speech' | 'piper' | 'chatterbox-local' | 'espeak';
+    ttsModelId?: string;
+    ttsExpressiveness?: number;
+    sttUseCpuFallback?: boolean;
+    ttsUseCpuFallback?: boolean;
+    chatterboxEndpoint?: string;
+    voiceCloningConsent?: boolean;
+    persistTranscripts?: boolean;
   };
   network: {
     bindHost: string;

@@ -217,6 +217,7 @@ class BackendManager extends EventEmitter {
     this.activePort = null;
     this.activeUrl = null;
     this.desktopAuthToken = null;
+    this.browserAuthSecret = null;
     this.externalMode = false;
     this.status = 'idle';
     this.lastError = null;
@@ -338,6 +339,10 @@ class BackendManager extends EventEmitter {
           typeof this.options.desktopAuthToken === 'string' && this.options.desktopAuthToken.trim()
             ? this.options.desktopAuthToken.trim()
             : null;
+        this.browserAuthSecret =
+          typeof this.options.browserAuthSecret === 'string' && this.options.browserAuthSecret.trim()
+            ? this.options.browserAuthSecret.trim()
+            : null;
         this.setStatus('probing', `Connecting to development server at ${this.activeUrl}...`);
         const health = await this.waitForReady(
           this.activeUrl,
@@ -356,6 +361,7 @@ class BackendManager extends EventEmitter {
       this.activePort = port;
       this.activeUrl = `http://127.0.0.1:${port}`;
       this.desktopAuthToken = crypto.randomBytes(32).toString('base64url');
+      this.browserAuthSecret = crypto.randomBytes(32).toString('base64url');
 
       let command;
       let args;
@@ -367,6 +373,7 @@ class BackendManager extends EventEmitter {
         OPENJARVIS_DATA_DIR: dataDir,
         JARVIS_INSTALL_MODE: this.options.installMode || 'installed',
         JARVIS_DESKTOP_BOOTSTRAP_TOKEN: this.desktopAuthToken,
+        JARVIS_BROWSER_AUTH_SECRET: this.browserAuthSecret,
       };
       if (this.options.portableFallback) {
         env.JARVIS_PORTABLE_FALLBACK = '1';
@@ -470,6 +477,7 @@ class BackendManager extends EventEmitter {
     this.process = null;
     this.externalMode = false;
     this.desktopAuthToken = null;
+    this.browserAuthSecret = null;
 
     if (!child || child.exitCode !== null) {
       this.setStatus('stopped', 'Backend stopped.');

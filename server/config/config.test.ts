@@ -345,3 +345,119 @@ test('resolveStorageLayout detects portable storage from JARVIS_INSTALL_MODE or 
     else process.env.JARVIS_DATA_DIR = prevDataDir;
   }
 });
+
+test('ConfigManager persists and reloads all 13 Phase 3 voice fields plus 10 legacy voice fields without data loss', () => {
+  const tmpRoot = createTempDir('jarvis-cfg-voice-');
+  try {
+    const manager1 = new ConfigManager({ dataRoot: tmpRoot, platform: 'linux' });
+    const fullVoice = {
+      language: 'en-GB' as const,
+      wakeWord: 'Hey Jarvis Lab',
+      continuousListening: true,
+      pushToTalkKey: 'Control+Space',
+      voiceName: 'Microsoft Hazel',
+      rate: 1.25,
+      pitch: 0.9,
+      spokenConfirmations: false,
+      remoteMicEnabled: true,
+      micKilled: false,
+      sttEngine: 'whisper-cpp' as const,
+      sttModelId: 'whisper-large-v3-turbo-q5',
+      sttLanguageMode: 'auto' as const,
+      sttQuality: 'accurate' as const,
+      sttDeviceId: 'mic-usb-focusrite-1',
+      ttsEngine: 'piper' as const,
+      ttsModelId: 'piper-en-gb-alba-medium',
+      ttsExpressiveness: 0.72,
+      sttUseCpuFallback: true,
+      ttsUseCpuFallback: true,
+      chatterboxEndpoint: 'http://127.0.0.1:8123',
+      voiceCloningConsent: true,
+      persistTranscripts: true,
+    };
+
+    const overrideKeys = Object.keys(fullVoice).map((k) => `voice.${k}`);
+    manager1.updateUserPreferences({ voice: fullVoice }, overrideKeys);
+
+    // Reload from disk via a brand-new ConfigManager instance
+    const manager2 = new ConfigManager({ dataRoot: tmpRoot, platform: 'linux' });
+    const reloaded = manager2.getConfig().voice;
+
+    assert.equal(reloaded.language, 'en-GB');
+    assert.equal(reloaded.wakeWord, 'Hey Jarvis Lab');
+    assert.equal(reloaded.continuousListening, true);
+    assert.equal(reloaded.pushToTalkKey, 'Control+Space');
+    assert.equal(reloaded.voiceName, 'Microsoft Hazel');
+    assert.equal(reloaded.rate, 1.25);
+    assert.equal(reloaded.pitch, 0.9);
+    assert.equal(reloaded.spokenConfirmations, false);
+    assert.equal(reloaded.remoteMicEnabled, true);
+    assert.equal(reloaded.micKilled, false);
+    assert.equal(reloaded.sttEngine, 'whisper-cpp');
+    assert.equal(reloaded.sttModelId, 'whisper-large-v3-turbo-q5');
+    assert.equal(reloaded.sttLanguageMode, 'auto');
+    assert.equal(reloaded.sttQuality, 'accurate');
+    assert.equal(reloaded.sttDeviceId, 'mic-usb-focusrite-1');
+    assert.equal(reloaded.ttsEngine, 'piper');
+    assert.equal(reloaded.ttsModelId, 'piper-en-gb-alba-medium');
+    assert.equal(reloaded.ttsExpressiveness, 0.72);
+    assert.equal(reloaded.sttUseCpuFallback, true);
+    assert.equal(reloaded.ttsUseCpuFallback, true);
+    assert.equal(reloaded.chatterboxEndpoint, 'http://127.0.0.1:8123');
+    assert.equal(reloaded.voiceCloningConsent, true);
+    assert.equal(reloaded.persistTranscripts, true);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('migrateConfig normalizes invalid voice fields, preserves legacy configs without Phase 3 keys, and is idempotent', () => {
+  const normalized = migrateConfig({
+    schemaVersion: 2,
+    language: 'pt-PT',
+    voice: {
+      language: 'pt-PT',
+      sttEngine: 'sherpa-onnx',
+      sttModelId: 'piper-pt-pt-tugao-medium',
+      ttsEngine: 'piper',
+      ttsModelId: 'whisper-small-q5',
+      ttsExpressiveness: 2.5,
+      chatterboxEndpoint: 'https://remote.example.com/tts',
+      persistTranscripts: false,
+    },
+  });
+
+  assert.equal(normalized.config.voice.sttEngine, 'web-speech');
+  assert.equal(normalized.config.voice.sttModelId, 'default');
+  assert.equal(normalized.config.voice.ttsEngine, 'piper');
+  assert.equal(normalized.config.voice.ttsModelId, 'piper-pt-pt-tugao-medium');
+  assert.equal(normalized.config.voice.ttsExpressiveness, 1.0);
+  assert.equal(normalized.config.voice.chatterboxEndpoint, undefined);
+  assert.equal(normalized.config.voice.persistTranscripts, false);
+  assert.ok(normalized.warnings.length >= 4);
+
+  // Legacy config without any of the 13 Phase 3 keys must migrate without inventing undefined keys
+  const legacyOnly = migrateConfig({
+    schemaVersion: 1,
+    language: 'pt-PT',
+    voice: {
+      wakeWord: 'Jarvis',
+      continuousListening: false,
+      pushToTalkKey: 'Space',
+      voiceName: '',
+      rate: 1,
+      pitch: 1,
+      spokenConfirmations: true,
+      remoteMicEnabled: false,
+      micKilled: false,
+    },
+  });
+  assert.equal(legacyOnly.config.voice.wakeWord, 'Jarvis');
+  assert.equal(Object.prototype.hasOwnProperty.call(legacyOnly.config.voice, 'sttEngine'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(legacyOnly.config.voice, 'persistTranscripts'), false);
+
+  // Double-migration idempotence
+  const twice = migrateConfig(JSON.parse(JSON.stringify(normalized.config)));
+  assert.deepEqual(twice.config.voice, normalized.config.voice);
+});
+

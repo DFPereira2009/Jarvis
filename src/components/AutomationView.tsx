@@ -1,19 +1,25 @@
 import React, { useState } from 'react';
 import { ArrowRight, Pause, Play, Sparkles } from 'lucide-react';
-import type { OpenJarvisState } from '../shared/types';
+import type { OpenJarvisState, WorkspaceTab } from '../shared/types';
 import { apiFetch } from '../utils/apiClient';
+import { BrowserAgentPanel } from './BrowserAgentPanel';
 
 interface AutomationViewProps {
   state: OpenJarvisState;
   onRefresh: () => Promise<void>;
   onCancelAutomation?: (id: string) => Promise<void>;
+  onEmergencyStop?: () => void;
+  onNavigate?: (tab: WorkspaceTab) => void;
 }
 
 export function AutomationView({
   state,
   onRefresh,
   onCancelAutomation,
+  onEmergencyStop,
+  onNavigate,
 }: AutomationViewProps) {
+  const [subTab, setSubTab] = useState<'workflows' | 'browser_agent'>('workflows');
   const [prompt, setPrompt] = useState('');
   const [creating, setCreating] = useState(false);
   const [runningId, setRunningId] = useState<string | null>(null);
@@ -84,10 +90,34 @@ export function AutomationView({
             Automation Studio
           </h1>
           <p className="mt-1 text-sm text-slate-400">
-            Visual workflows, predefined routines, voice triggers, and approval-gated execution
+            Visual workflows, native Browser Agent, voice triggers, and approval-gated execution
           </p>
         </div>
-        <div className="flex flex-col items-end gap-1">
+        <div className="flex flex-col items-end gap-2">
+          <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-[#06090F] p-1">
+            <button
+              type="button"
+              onClick={() => setSubTab('workflows')}
+              className={`rounded-md px-3 py-1.5 text-xs font-medium ${
+                subTab === 'workflows'
+                  ? 'bg-cyan-500/20 text-cyan-200'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Workflows
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('browser_agent')}
+              className={`rounded-md px-3 py-1.5 text-xs font-medium ${
+                subTab === 'browser_agent'
+                  ? 'bg-cyan-500/20 text-cyan-200'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Browser Agent
+            </button>
+          </div>
           {state.executionPolicy?.scheduledExecutionEnabled === false && (
             <span className="font-mono text-[11px] text-slate-400">
               Scheduled execution disabled (manual triggers only)
@@ -100,6 +130,18 @@ export function AutomationView({
           )}
         </div>
       </div>
+
+      {subTab === 'browser_agent' ? (
+        <BrowserAgentPanel
+          state={state}
+          onEmergencyStop={() => {
+            if (onEmergencyStop) onEmergencyStop();
+          }}
+          onOpenBrowserTab={onNavigate ? () => onNavigate('browser') : undefined}
+          onOpenWorkspaceTab={onNavigate ? () => onNavigate('workspace') : undefined}
+        />
+      ) : (
+        <>
 
       {/* Natural-language workflow creation */}
       <form
@@ -281,6 +323,8 @@ export function AutomationView({
           </ul>
         )}
       </section>
+        </>
+      )}
     </div>
   );
 }

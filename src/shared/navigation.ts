@@ -32,6 +32,11 @@ export const NAV_ITEMS: NavItemConfig[] = [
   { id: 'dashboard', label: 'Overview', group: 'main' },
 
   { id: 'research', label: 'Research', group: 'tools' },
+  { id: 'workspace', label: 'Workspace', group: 'tools' },
+  { id: 'projects', label: 'Projects', group: 'tools' },
+  { id: 'calendar', label: 'Calendar', group: 'tools' },
+  { id: 'content', label: 'Content & SEO', group: 'tools' },
+  { id: 'inbox', label: 'Inbox', group: 'tools' },
   { id: 'recorder', label: 'Capture', group: 'tools' },
   { id: 'printers', label: '3D Studio', group: 'tools' },
   { id: 'automation', label: 'Automation', group: 'tools' },

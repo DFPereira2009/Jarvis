@@ -22,6 +22,7 @@ const { registerIpcHandlers } = require('./ipc-handlers.cjs');
 const { AudioMixerManager } = require('./audio-mixer.cjs');
 const { UpdaterService, isTrustedGitHubHttpsUrl } = require('./updater.cjs');
 const { JarvisBrowserManager } = require('./browser-manager.cjs');
+const { BrowserAutomationController } = require('./browser-automation.cjs');
 const { OllamaRuntimeManager, DEFAULT_OLLAMA_ENDPOINT } = require('./ollama-runtime.cjs');
 const { ScreenRecorderManager, createAppShutdownController } = require('./screen-recorder.cjs');
 
@@ -34,6 +35,7 @@ let backendManager = null;
 let audioMixer = null;
 let updaterService = null;
 let browserManager = null;
+let browserAutomation = null;
 let ollamaRuntime = null;
 let screenRecorder = null;
 const shutdownController = createAppShutdownController({
@@ -416,6 +418,32 @@ async function bootBackend() {
         logs: manager.getLogsTail(12),
       });
 
+      if (browserAutomation && manager.browserAuthSecret) {
+        browserAutomation.setAuthSecret(manager.browserAuthSecret);
+      }
+
+      if (info.url && manager.desktopAuthToken) {
+        void fetch(`${info.url}/api/state`, {
+          headers: { Authorization: `Bearer ${manager.desktopAuthToken}` },
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((st) => {
+            if (st && st.emergencyStop === true) {
+              if (!browserAutomation) {
+                browserAutomation = new BrowserAutomationController({
+                  getBrowserManager: () => browserManager,
+                  authSecret: manager.browserAuthSecret || '',
+                  requireGrant: true,
+                });
+              }
+              browserAutomation.engageEmergencyStop('Synced active Emergency Stop from backend on startup.');
+            }
+          })
+          .catch(() => {
+            // Fail-closed: never auto-release on IPC/HTTP sync failure
+          });
+      }
+
       if (mainWindow && !mainWindow.isDestroyed()) {
         if (manager.desktopAuthToken) {
           await mainWindow.webContents.session.cookies.set({
@@ -659,6 +687,18 @@ if (!gotLock) {
       getAudioMixer: () => audioMixer,
       getUpdater: () => updaterService,
       getBrowserManager: () => browserManager,
+      getBrowserAutomation: () => {
+        if (!browserAutomation) {
+          browserAutomation = new BrowserAutomationController({
+            getBrowserManager: () => browserManager,
+            authSecret: backendManager?.browserAuthSecret || '',
+            requireGrant: true,
+          });
+        } else if (backendManager?.browserAuthSecret) {
+          browserAutomation.setAuthSecret(backendManager.browserAuthSecret);
+        }
+        return browserAutomation;
+      },
       getOllamaRuntime: () => ollamaRuntime,
       getScreenRecorder: () => screenRecorder,
       onRecorderShutdownAck: (requestId, payload) => resolveShutdownAck(requestId, payload),

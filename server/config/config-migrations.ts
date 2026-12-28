@@ -1,4 +1,12 @@
 import {
+  getCuratedVoiceModel,
+  getDefaultSttModelForEngine,
+  getDefaultTtsModelForLanguage,
+  validateLocalLoopbackUrl,
+  validateVoiceModelForEngine,
+  validateVoiceModelId,
+} from '../../src/shared/voiceCatalog';
+import {
   ALLOWED_LANGUAGES,
   CONFIG_SCHEMA_VERSION,
   isPlainObject,
@@ -236,20 +244,219 @@ export function migrateConfig(raw: unknown): ConfigMigrationResult {
         : {}),
       fallbackPolicy,
     },
-    voice: {
-      language: rawVoice.language === 'pt-PT' || rawVoice.language === 'en-GB'
-        ? rawVoice.language
-        : voiceLang,
-      wakeWord: asString(rawVoice.wakeWord, voiceLang === 'pt-PT' ? 'Olá, Jarvis' : 'Hey Jarvis'),
-      continuousListening: asBool(rawVoice.continuousListening, base.voice.continuousListening),
-      pushToTalkKey: asString(rawVoice.pushToTalkKey, base.voice.pushToTalkKey),
-      voiceName: asString(rawVoice.voiceName, base.voice.voiceName),
-      rate: asNumber(rawVoice.rate, base.voice.rate, 0.5, 2.0),
-      pitch: asNumber(rawVoice.pitch, base.voice.pitch, 0.5, 2.0),
-      spokenConfirmations: asBool(rawVoice.spokenConfirmations, base.voice.spokenConfirmations),
-      remoteMicEnabled: asBool(rawVoice.remoteMicEnabled, base.voice.remoteMicEnabled),
-      micKilled: asBool(rawVoice.micKilled, base.voice.micKilled),
-    },
+    voice: (() => {
+      const migratedVoiceLang: 'pt-PT' | 'en-GB' =
+        rawVoice.language === 'pt-PT' || rawVoice.language === 'en-GB'
+          ? rawVoice.language
+          : voiceLang;
+
+      let sttEngine: 'web-speech' | 'whisper-cpp' | undefined;
+      if (rawVoice.sttEngine !== undefined) {
+        if (rawVoice.sttEngine === 'web-speech' || rawVoice.sttEngine === 'whisper-cpp') {
+          sttEngine = rawVoice.sttEngine;
+        } else if (rawVoice.sttEngine === 'sherpa-onnx') {
+          sttEngine = 'web-speech';
+          warnings.push('Normalized disabled voice.sttEngine "sherpa-onnx" to "web-speech".');
+        } else {
+          warnings.push('Ignored unsupported voice.sttEngine value during config migration.');
+        }
+      }
+
+      let sttModelId: string | undefined;
+      if (rawVoice.sttModelId !== undefined) {
+        if (typeof rawVoice.sttModelId === 'string') {
+          const trimmed = rawVoice.sttModelId.trim();
+          if (trimmed === 'default' || trimmed === '') {
+            if (sttEngine === 'whisper-cpp') {
+              sttModelId = getDefaultSttModelForEngine('whisper-cpp');
+              warnings.push('Normalized incompatible empty/default voice.sttModelId for whisper-cpp.');
+            } else if (trimmed === 'default') {
+              sttModelId = 'default';
+            }
+          } else {
+            const idCheck = validateVoiceModelId(trimmed);
+            const entry = idCheck.ok ? getCuratedVoiceModel(idCheck.modelId) : null;
+            if (!idCheck.ok || !entry || entry.kind !== 'stt') {
+              warnings.push(`Ignored invalid or unknown voice.sttModelId "${trimmed}".`);
+              if (sttEngine) {
+                sttModelId = getDefaultSttModelForEngine(sttEngine);
+              }
+            } else if (sttEngine && !validateVoiceModelForEngine(idCheck.modelId, sttEngine, 'stt').ok) {
+              sttModelId = getDefaultSttModelForEngine(sttEngine);
+              warnings.push(`Normalized incompatible voice.sttModelId "${idCheck.modelId}" for "${sttEngine}".`);
+            } else {
+              sttModelId = idCheck.modelId;
+            }
+          }
+        } else {
+          warnings.push('Ignored non-string voice.sttModelId during config migration.');
+        }
+      }
+
+      let sttLanguageMode: 'manual' | 'auto' | undefined;
+      if (rawVoice.sttLanguageMode !== undefined) {
+        if (rawVoice.sttLanguageMode === 'manual' || rawVoice.sttLanguageMode === 'auto') {
+          sttLanguageMode = rawVoice.sttLanguageMode;
+        } else {
+          warnings.push('Ignored invalid voice.sttLanguageMode during config migration.');
+        }
+      }
+
+      let sttQuality: 'fast' | 'balanced' | 'accurate' | undefined;
+      if (rawVoice.sttQuality !== undefined) {
+        if (rawVoice.sttQuality === 'fast' || rawVoice.sttQuality === 'balanced' || rawVoice.sttQuality === 'accurate') {
+          sttQuality = rawVoice.sttQuality;
+        } else {
+          warnings.push('Ignored invalid voice.sttQuality during config migration.');
+        }
+      }
+
+      let sttDeviceId: string | undefined;
+      if (rawVoice.sttDeviceId !== undefined) {
+        if (typeof rawVoice.sttDeviceId === 'string' && !/[\u0000-\u001F\u007F]/.test(rawVoice.sttDeviceId)) {
+          const trimmed = rawVoice.sttDeviceId.trim();
+          if (trimmed.length <= 160) {
+            sttDeviceId = trimmed;
+          } else {
+            warnings.push('Ignored oversized voice.sttDeviceId during config migration.');
+          }
+        } else {
+          warnings.push('Ignored invalid voice.sttDeviceId during config migration.');
+        }
+      }
+
+      let ttsEngine: 'web-speech' | 'piper' | 'chatterbox-local' | 'espeak' | undefined;
+      if (rawVoice.ttsEngine !== undefined) {
+        if (
+          rawVoice.ttsEngine === 'web-speech' ||
+          rawVoice.ttsEngine === 'piper' ||
+          rawVoice.ttsEngine === 'chatterbox-local' ||
+          rawVoice.ttsEngine === 'espeak'
+        ) {
+          ttsEngine = rawVoice.ttsEngine;
+        } else {
+          warnings.push('Ignored unsupported voice.ttsEngine value during config migration.');
+        }
+      }
+
+      const defaultTtsModelForMigratedEngine = (engine: 'web-speech' | 'piper' | 'chatterbox-local' | 'espeak'): string => {
+        if (engine === 'piper') return getDefaultTtsModelForLanguage(migratedVoiceLang);
+        if (engine === 'chatterbox-local') return 'chatterbox-multilingual-local';
+        return 'default';
+      };
+
+      let ttsModelId: string | undefined;
+      if (rawVoice.ttsModelId !== undefined) {
+        if (typeof rawVoice.ttsModelId === 'string') {
+          const trimmed = rawVoice.ttsModelId.trim();
+          if (trimmed === 'default' || trimmed === '') {
+            if (ttsEngine === 'piper' || ttsEngine === 'chatterbox-local') {
+              ttsModelId = defaultTtsModelForMigratedEngine(ttsEngine);
+              warnings.push(`Normalized incompatible empty/default voice.ttsModelId for "${ttsEngine}".`);
+            } else if (trimmed === 'default') {
+              ttsModelId = 'default';
+            }
+          } else {
+            const idCheck = validateVoiceModelId(trimmed);
+            const entry = idCheck.ok ? getCuratedVoiceModel(idCheck.modelId) : null;
+            if (!idCheck.ok || !entry || entry.kind !== 'tts') {
+              warnings.push(`Ignored invalid or unknown voice.ttsModelId "${trimmed}".`);
+              if (ttsEngine) {
+                ttsModelId = defaultTtsModelForMigratedEngine(ttsEngine);
+              }
+            } else if (ttsEngine && !validateVoiceModelForEngine(idCheck.modelId, ttsEngine, 'tts').ok) {
+              ttsModelId = defaultTtsModelForMigratedEngine(ttsEngine);
+              warnings.push(`Normalized incompatible voice.ttsModelId "${idCheck.modelId}" for "${ttsEngine}".`);
+            } else {
+              ttsModelId = idCheck.modelId;
+            }
+          }
+        } else {
+          warnings.push('Ignored non-string voice.ttsModelId during config migration.');
+        }
+      }
+
+      let ttsExpressiveness: number | undefined;
+      if (rawVoice.ttsExpressiveness !== undefined) {
+        if (typeof rawVoice.ttsExpressiveness === 'number' && Number.isFinite(rawVoice.ttsExpressiveness)) {
+          ttsExpressiveness = Math.max(0.0, Math.min(1.0, rawVoice.ttsExpressiveness));
+        } else {
+          warnings.push('Ignored invalid voice.ttsExpressiveness during config migration.');
+        }
+      }
+
+      let sttUseCpuFallback: boolean | undefined;
+      if (rawVoice.sttUseCpuFallback !== undefined) {
+        if (typeof rawVoice.sttUseCpuFallback === 'boolean') {
+          sttUseCpuFallback = rawVoice.sttUseCpuFallback;
+        } else {
+          warnings.push('Ignored non-boolean voice.sttUseCpuFallback during config migration.');
+        }
+      }
+
+      let ttsUseCpuFallback: boolean | undefined;
+      if (rawVoice.ttsUseCpuFallback !== undefined) {
+        if (typeof rawVoice.ttsUseCpuFallback === 'boolean') {
+          ttsUseCpuFallback = rawVoice.ttsUseCpuFallback;
+        } else {
+          warnings.push('Ignored non-boolean voice.ttsUseCpuFallback during config migration.');
+        }
+      }
+
+      let chatterboxEndpoint: string | undefined;
+      if (rawVoice.chatterboxEndpoint !== undefined) {
+        const cb = validateLocalLoopbackUrl(rawVoice.chatterboxEndpoint, { allowEmpty: true });
+        if (cb.ok) {
+          chatterboxEndpoint = cb.endpoint;
+        } else {
+          warnings.push(`Removed invalid voice.chatterboxEndpoint during config migration: ${cb.error}`);
+        }
+      }
+
+      let voiceCloningConsent: boolean | undefined;
+      if (rawVoice.voiceCloningConsent !== undefined) {
+        if (typeof rawVoice.voiceCloningConsent === 'boolean') {
+          voiceCloningConsent = rawVoice.voiceCloningConsent;
+        } else {
+          warnings.push('Ignored non-boolean voice.voiceCloningConsent during config migration.');
+        }
+      }
+
+      let persistTranscripts: boolean | undefined;
+      if (rawVoice.persistTranscripts !== undefined) {
+        if (typeof rawVoice.persistTranscripts === 'boolean') {
+          persistTranscripts = rawVoice.persistTranscripts;
+        } else {
+          warnings.push('Ignored non-boolean voice.persistTranscripts during config migration.');
+        }
+      }
+
+      return {
+        language: migratedVoiceLang,
+        wakeWord: asString(rawVoice.wakeWord, voiceLang === 'pt-PT' ? 'Olá, Jarvis' : 'Hey Jarvis'),
+        continuousListening: asBool(rawVoice.continuousListening, base.voice.continuousListening),
+        pushToTalkKey: asString(rawVoice.pushToTalkKey, base.voice.pushToTalkKey),
+        voiceName: asString(rawVoice.voiceName, base.voice.voiceName),
+        rate: asNumber(rawVoice.rate, base.voice.rate, 0.5, 2.0),
+        pitch: asNumber(rawVoice.pitch, base.voice.pitch, 0.5, 2.0),
+        spokenConfirmations: asBool(rawVoice.spokenConfirmations, base.voice.spokenConfirmations),
+        remoteMicEnabled: asBool(rawVoice.remoteMicEnabled, base.voice.remoteMicEnabled),
+        micKilled: asBool(rawVoice.micKilled, base.voice.micKilled),
+        ...(sttEngine !== undefined ? { sttEngine } : {}),
+        ...(sttModelId !== undefined ? { sttModelId } : {}),
+        ...(sttLanguageMode !== undefined ? { sttLanguageMode } : {}),
+        ...(sttQuality !== undefined ? { sttQuality } : {}),
+        ...(sttDeviceId !== undefined ? { sttDeviceId } : {}),
+        ...(ttsEngine !== undefined ? { ttsEngine } : {}),
+        ...(ttsModelId !== undefined ? { ttsModelId } : {}),
+        ...(ttsExpressiveness !== undefined ? { ttsExpressiveness } : {}),
+        ...(sttUseCpuFallback !== undefined ? { sttUseCpuFallback } : {}),
+        ...(ttsUseCpuFallback !== undefined ? { ttsUseCpuFallback } : {}),
+        ...(chatterboxEndpoint !== undefined ? { chatterboxEndpoint } : {}),
+        ...(voiceCloningConsent !== undefined ? { voiceCloningConsent } : {}),
+        ...(persistTranscripts !== undefined ? { persistTranscripts } : {}),
+      };
+    })(),
     network: {
       bindHost: asString(rawNetwork.bindHost, base.network.bindHost),
       port: sanitizePort(rawNetwork.port, base.network.port),

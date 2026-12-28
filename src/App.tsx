@@ -40,6 +40,11 @@ import { AiControlView } from './components/AiControlView';
 import { OptimizerView } from './components/OptimizerView';
 import { PrintStudioView } from './components/print-studio/PrintStudioView';
 import { ResearchView } from './components/ResearchView';
+import { WorkspaceView } from './components/WorkspaceView';
+import { ProjectsView } from './components/ProjectsView';
+import { CalendarView } from './components/CalendarView';
+import { ContentSeoView } from './components/ContentSeoView';
+import { InboxView } from './components/InboxView';
 import { ScreenRecorderView } from './components/ScreenRecorderView';
 import { DevicesView } from './components/DevicesView';
 import { SettingsView } from './components/SettingsView';
@@ -297,10 +302,22 @@ export default function App() {
 
   const handleVoiceCommand = useCallback(
     async (text: string) => {
+      const agentId = selectedAgentIdRef.current;
       const res = await sendCommand(text, {
-        agentId: selectedAgentIdRef.current,
+        agentId,
         source: 'voice',
       });
+      if ('consentChallenge' in res && res.consentChallenge?.consentToken) {
+        setChatConsentChallenge({
+          text,
+          consentToken: res.consentChallenge.consentToken,
+          expiresAt: res.consentChallenge.expiresAt,
+          sensitiveCategories: res.consentChallenge.sensitiveCategories,
+          reason: res.consentChallenge.reason,
+          source: 'voice',
+          agentId,
+        });
+      }
       const replyText = res.message?.text;
       if (replyText && state?.voiceSettings.spokenConfirmations) {
         voice.speak(replyText);
@@ -437,16 +454,18 @@ export default function App() {
       if ('browserContextNotice' in res && res.browserContextNotice) {
         setBrowserContextNotice(res.browserContextNotice);
       }
-      if ('consentChallenge' in res && res.consentChallenge && opts?.source !== 'voice') {
+      if ('consentChallenge' in res && res.consentChallenge) {
         setChatConsentChallenge({
           text,
           consentToken: res.consentChallenge.consentToken,
           expiresAt: res.consentChallenge.expiresAt,
           sensitiveCategories: res.consentChallenge.sensitiveCategories,
           reason: res.consentChallenge.reason,
+          source: opts?.source ?? 'desktop',
+          agentId: opts?.agentId ?? selectedAgentIdRef.current,
           browserContext: opts?.browserContext,
         });
-      } else if (!('consentChallenge' in res && res.consentChallenge) && opts?.consentToken) {
+      } else if (!('consentChallenge' in res && res.consentChallenge) && (opts?.consentToken || opts?.consentDenied)) {
         setChatConsentChallenge(null);
       }
       if (
@@ -852,6 +871,7 @@ export default function App() {
             onStopVoice={voice.stopListening}
             onStopSpeaking={voice.stopSpeaking}
             onSend={handleSend}
+            activeConsentChallenge={chatConsentChallenge}
             onCancelSend={cancelCommand}
             onRetryLast={retryLastCommand}
             lastChatError={lastChatError}
@@ -943,7 +963,8 @@ export default function App() {
               const pending = chatConsentChallenge;
               setChatConsentChallenge(null);
               await handleSend(pending.text, {
-                source: 'desktop',
+                source: pending.source ?? 'desktop',
+                agentId: pending.agentId,
                 consentToken: pending.consentToken,
                 browserContext: pending.browserContext,
               });
@@ -953,7 +974,8 @@ export default function App() {
               const pending = chatConsentChallenge;
               setChatConsentChallenge(null);
               await handleSend(pending.text, {
-                source: 'desktop',
+                source: pending.source ?? 'desktop',
+                agentId: pending.agentId,
                 consentDenied: true,
                 browserContext: pending.browserContext,
               });
@@ -966,6 +988,11 @@ export default function App() {
               await retryLastCommand();
             }}
             onOpenInBrowser={handleOpenInBrowser}
+            voiceState={voice.voiceState}
+            voiceNotice={voice.voiceNotice}
+            onStartVoice={voice.startListening}
+            onStopVoice={voice.stopListening}
+            onStopSpeaking={voice.stopSpeaking}
           />
         )}
         {activeTab === 'dashboard' && (
@@ -1004,7 +1031,18 @@ export default function App() {
             state={state}
             onRefresh={refreshState}
             onCancelAutomation={cancelAutomation}
+            onEmergencyStop={() => void toggleEmergencyStop(true, state.emergencyStop)}
+            onNavigate={setActiveTab}
           />
+        )}
+        {activeTab === 'workspace' && <WorkspaceView />}
+        {activeTab === 'projects' && <ProjectsView />}
+        {activeTab === 'calendar' && <CalendarView />}
+        {activeTab === 'content' && (
+          <ContentSeoView onOpenWorkspaceTab={() => setActiveTab('workspace')} />
+        )}
+        {activeTab === 'inbox' && (
+          <InboxView onOpenProjectsTab={() => setActiveTab('projects')} />
         )}
         {activeTab === 'memory' && <MemoryView state={state} onRefresh={refreshState} />}
         {activeTab === 'ai' && (
@@ -1068,6 +1106,13 @@ export default function App() {
             state={state}
             configSnapshot={configSnapshot}
             availableVoices={voice.availableVoices}
+            audioDevices={voice.audioDevices}
+            onRefreshAudioDevices={voice.refreshAudioDevices}
+            onTestSpeak={voice.speak}
+            onStopSpeaking={voice.stopSpeaking}
+            onTranscribeFile={voice.transcribeAudioFile}
+            onCancelTranscription={voice.cancelTranscription}
+            isSpeaking={voice.voiceState === 'SPEAKING'}
             onRefresh={refreshState}
             onRefreshConfig={refreshConfig}
             onOpenWizard={() => setWizardOpen(true)}

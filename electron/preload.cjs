@@ -393,4 +393,22 @@ contextBridge.exposeInMainWorld('jarvisDesktop', Object.freeze({
     return ipcRenderer.invoke('jarvis:recorder-shutdown-ack', requestId.trim(), payload);
   },
   onRecorderStateChange: (cb) => subscribe('jarvis:recorder-state-changed', cb),
+  browserCaptureViewport: (options) =>
+    ipcRenderer.invoke('jarvis:browser-capture', options && typeof options === 'object' ? options : {}),
+  browserAutomateAction: (action, target, authGrant) =>
+    ipcRenderer.invoke(
+      'jarvis:browser-automate-action',
+      action && typeof action === 'object' ? action : {},
+      target && typeof target === 'object' ? target : {},
+      authGrant && typeof authGrant === 'object' ? authGrant : undefined
+    ),
+  browserAutomateEmergencyStop: (engaged, reason, recoveryGrant) =>
+    ipcRenderer.invoke(
+      'jarvis:browser-automate-estop',
+      Boolean(engaged),
+      typeof reason === 'string' ? reason : undefined,
+      recoveryGrant && typeof recoveryGrant === 'object' ? recoveryGrant : undefined
+    ),
+  browserAutomateStatus: () => ipcRenderer.invoke('jarvis:browser-automate-status'),
+  desktopAutomationStatus: () => ipcRenderer.invoke('jarvis:desktop-automation-status'),
 }));

@@ -1,0 +1,1811 @@
+import assert from 'node:assert/strict';
+import { spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { getCuratedVoiceModel } from '../../src/shared/voiceCatalog';
+import { encodePcm16Wav } from '../../src/shared/voiceWav';
+import { validateConfigPatch, validateVoiceSettingsPatch } from '../security/validation';
+import { detectVoiceCapabilities } from '../system/software-detection';
+import type { ExecFileRunner } from './engine-interfaces';
+import { VoiceModelManager, resolveSafeVoiceSubpath } from './voice-model-manager';
+import { VoiceService, buildPiperArgs, classifyPiperHelpOutput, classifyWhisperHelpOutput } from './voice-service';
+
+function makeTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function makeChunkedStream(chunks: Uint8Array[], delayMs = 0): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    async start(controller) {
+      for (const chunk of chunks) {
+        if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+        controller.enqueue(chunk);
+      }
+      controller.close();
+    },
+  });
+}
+
+function makeValidWhisperWav(durationSec = 0.25): Buffer {
+  const sampleCount = Math.max(160, Math.round(16_000 * durationSec));
+  const samples = new Float32Array(sampleCount);
+  for (let i = 0; i < sampleCount; i += 1) {
+    samples[i] = 0.2 * Math.sin((2 * Math.PI * 440 * i) / 16_000);
+  }
+  return Buffer.from(encodePcm16Wav(samples, 16_000));
+}
+
+const WHISPER_CPP_HELP = `
+usage: whisper-cli [options] file0 file1 ...
+  -m FNAME, --model FNAME     model path
+  -f FNAME, --file FNAME      input WAV file path
+  -l LANG,  --language LANG   spoken language
+  -otxt,    --output-txt      output result in a text file
+  -of FNAME, --output-file    output file path (without file extension)
+  -ng,      --no-gpu          disable GPU
+`;
+
+const PYTHON_WHISPER_HELP = `
+usage: whisper [-h] [--model MODEL] [--model_dir MODEL_DIR] [--output_format {txt,vtt,srt,tsv,json,all}] [--fp16 FP16]
+`;
+
+const PIPER_RHASSPY_HELP = `
+usage: piper [options]
+  --model FILE          path to ONNX voice model
+  --output_file FILE    path to output WAV file
+  --length_scale VALUE  phoneme length scale
+`;
+
+const PIPER_GPL_HELP = `
+usage: piper [options]
+  --model FILE          path to ONNX voice model
+  --output-file FILE    path to output WAV file
+  --length-scale VALUE  phoneme length scale
+  --input-file FILE     path to input text file
+`;
+
+test('VoiceModelManager: no auto-download, accented external discovery, Alan blocked, and delete protections', async () => {
+  const tmp = makeTempDir('jarvis-voice-mgr-');
+  const extDir = path.join(tmp, 'external');
+  fs.mkdirSync(extDir, { recursive: true });
+  fs.writeFileSync(path.join(extDir, 'ggml-base-q5_1.bin'), Buffer.from('external-whisper-weights'));
+  // Accented Tugão filenames discovered without renaming user files
+  fs.writeFileSync(path.join(extDir, 'pt_PT-tugão-medium.onnx'), Buffer.from('external-tugao-onnx'));
+  fs.writeFileSync(path.join(extDir, 'pt_PT-tugão-medium.onnx.json'), Buffer.from('{}'));
+
+  let fetchCalled = 0;
+  const mgr = new VoiceModelManager({
+    modelsDir: path.join(tmp, 'models'),
+    externalSearchDirs: [extDir],
+    diskSpaceCheck: () => 5 * 1024 ** 3,
+    fetchImpl: async () => {
+      fetchCalled += 1;
+      return new Response('nope', { status: 500 });
+    },
+  });
+
+  try {
+    const catalog = mgr.getAssessedCatalog({ totalRamGb: 32, vramGb: 12, hasGpu: true });
+    assert.equal(fetchCalled, 0);
+
+    const base = catalog.find((m) => m.id === 'whisper-base-q5')!;
+    assert.equal(base.installed, true);
+    assert.equal(base.externalDetected, true);
+
+    const tugao = catalog.find((m) => m.id === 'piper-pt-pt-tugao-medium')!;
+    assert.equal(tugao.installed, true);
+    assert.equal(tugao.externalDetected, true);
+    assert.match(mgr.resolveInstalledModel('piper-pt-pt-tugao-medium').primaryFile ?? '', /tugão/);
+
+    // Asking to download externally detected model returns alreadyInstalled without fetching
+    const dup = mgr.startDownload('whisper-base-q5');
+    assert.equal(dup.ok, true);
+    if (dup.ok) assert.equal(dup.alreadyInstalled, true);
+    assert.equal(fetchCalled, 0);
+
+    // Refuses deleting external models
+    const delExt = mgr.deleteModel('whisper-base-q5', true);
+    assert.equal(delExt.ok, false);
+    assert.equal(fs.existsSync(path.join(extDir, 'ggml-base-q5_1.bin')), true);
+
+    // Refuses unconfirmed delete
+    const unconfirmed = mgr.deleteModel('whisper-small-q5', false);
+    assert.equal(unconfirmed.ok, false);
+    assert.equal(unconfirmed.statusCode, 400);
+
+    // Refuses restricted model download (Alan — All Rights Reserved)
+    const alan = mgr.startDownload('piper-en-gb-alan-medium');
+    assert.equal(alan.ok, false);
+    assert.equal(alan.statusCode, 400);
+    assert.match(alan.error, /desativada|All Rights Reserved/i);
+
+    // Refuses external-runtime-only model download (Chatterbox)
+    const cb = mgr.startDownload('chatterbox-multilingual-local');
+    assert.equal(cb.ok, false);
+    assert.equal(cb.statusCode, 400);
+
+    // Path traversal helper blocks escape
+    assert.equal(resolveSafeVoiceSubpath(path.join(tmp, 'models'), ['..', 'secret']), null);
+  } finally {
+    await mgr.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('VoiceModelManager: SHA-256 verification, unverified stage honesty, disk check, maxBytes, dedup, and in-use lock', async () => {
+  const tmp = makeTempDir('jarvis-voice-dl-');
+  const smallEntry = getCuratedVoiceModel('whisper-small-q5')!;
+  const origSha = smallEntry.artifacts[0].sha256;
+  const origMax = smallEntry.artifacts[0].maxBytes;
+  const payload = Buffer.from('mock-whisper-small-ggml-binary-payload-verified');
+  const payloadSha = crypto.createHash('sha256').update(payload).digest('hex');
+
+  // 1. Verified SHA-256 success + dedup + delete blocked while downloading/in-use
+  smallEntry.artifacts[0].sha256 = payloadSha;
+  const emitted: number[] = [];
+  const mgr = new VoiceModelManager({
+    modelsDir: path.join(tmp, 'models'),
+    externalSearchDirs: [],
+    diskSpaceCheck: () => 5 * 1024 ** 3,
+    onJobUpdate: (job) => emitted.push(job.progressPct),
+    fetchImpl: async (url, init) => {
+      assert.equal(init?.redirect, 'manual');
+      assert.match(String(url), /^https:\/\/huggingface\.co\//);
+      return new Response(makeChunkedStream([payload.subarray(0, 15), payload.subarray(15)], 10), {
+        status: 200,
+      });
+    },
+  });
+
+  try {
+    const start1 = mgr.startDownload('whisper-small-q5');
+    assert.equal(start1.ok, true);
+    if (!start1.ok || !start1.donePromise) throw new Error('expected download promise');
+
+    const start2 = mgr.startDownload('whisper-small-q5');
+    assert.equal(start2.ok, true);
+    if (start2.ok) assert.equal(start2.alreadyRunning, true);
+
+    const delDuring = mgr.deleteModel('whisper-small-q5', true);
+    assert.equal(delDuring.ok, false);
+    assert.equal(delDuring.statusCode, 409);
+
+    const finished = await start1.donePromise;
+    assert.equal(finished.status, 'completed');
+    assert.equal(finished.progressPct, 100);
+    assert.equal(finished.checksumVerified, true);
+    assert.match(finished.stage, /SHA-256 verificada/i);
+    assert.ok(emitted.length >= 2);
+
+    // Block deletion while active inference holds model refcount
+    const release = mgr.acquireModelUse('whisper-small-q5');
+    assert.equal(mgr.isModelInUse('whisper-small-q5'), true);
+    const delInUse = mgr.deleteModel('whisper-small-q5', true);
+    assert.equal(delInUse.ok, false);
+    assert.equal(delInUse.statusCode, 409);
+    release();
+    assert.equal(mgr.isModelInUse('whisper-small-q5'), false);
+
+    // Confirmed delete now succeeds
+    const deleted = mgr.deleteModel('whisper-small-q5', true);
+    assert.equal(deleted.ok, true);
+    assert.equal(mgr.resolveInstalledModel('whisper-small-q5').installed, false);
+  } finally {
+    smallEntry.artifacts[0].sha256 = origSha;
+    await mgr.shutdown();
+  }
+
+  // 2. SHA-256 mismatch rejects and cleans temp file
+  const mgrMismatch = new VoiceModelManager({
+    modelsDir: path.join(tmp, 'models-mismatch'),
+    externalSearchDirs: [],
+    diskSpaceCheck: () => 5 * 1024 ** 3,
+    fetchImpl: async () => new Response(makeChunkedStream([Buffer.from('tampered-bytes')]), { status: 200 }),
+  });
+  try {
+    const r = mgrMismatch.startDownload('whisper-small-q5');
+    assert.equal(r.ok, true);
+    if (r.ok && r.donePromise) {
+      const done = await r.donePromise;
+      assert.equal(done.status, 'failed');
+      assert.equal(done.checksumVerified, false);
+      assert.match(done.error ?? '', /SHA-256/i);
+    }
+    assert.equal(mgrMismatch.resolveInstalledModel('whisper-small-q5').installed, false);
+  } finally {
+    await mgrMismatch.shutdown();
+  }
+
+  // 3. Unverified checksum (Alba) reports truthful stage
+  const mgrUnverified = new VoiceModelManager({
+    modelsDir: path.join(tmp, 'models-alba'),
+    externalSearchDirs: [],
+    diskSpaceCheck: () => 5 * 1024 ** 3,
+    fetchImpl: async () => new Response(makeChunkedStream([Buffer.from('mock-onnx-or-json')]), { status: 200 }),
+  });
+  try {
+    const r = mgrUnverified.startDownload('piper-en-gb-alba-medium');
+    assert.equal(r.ok, true);
+    if (r.ok && r.donePromise) {
+      const done = await r.donePromise;
+      assert.equal(done.status, 'completed');
+      assert.equal(done.checksumVerified, false);
+      assert.match(done.stage, /sem checksum oficial confirmado/i);
+    }
+  } finally {
+    await mgrUnverified.shutdown();
+  }
+
+  // 4. Insufficient disk space returns HTTP 507
+  const mgrLowDisk = new VoiceModelManager({
+    modelsDir: path.join(tmp, 'models-disk'),
+    externalSearchDirs: [],
+    diskSpaceCheck: () => 1024,
+  });
+  try {
+    const low = mgrLowDisk.startDownload('whisper-small-q5');
+    assert.equal(low.ok, false);
+    assert.equal(low.statusCode, 507);
+  } finally {
+    await mgrLowDisk.shutdown();
+  }
+
+  // 5. Streaming maxBytes cap enforced
+  smallEntry.artifacts[0].maxBytes = 10;
+  const mgrCap = new VoiceModelManager({
+    modelsDir: path.join(tmp, 'models-cap'),
+    externalSearchDirs: [],
+    diskSpaceCheck: () => 5 * 1024 ** 3,
+    fetchImpl: async () => new Response(makeChunkedStream([Buffer.alloc(16, 1)]), { status: 200 }),
+  });
+  try {
+    const r = mgrCap.startDownload('whisper-small-q5');
+    assert.equal(r.ok, true);
+    if (r.ok && r.donePromise) {
+      const done = await r.donePromise;
+      assert.equal(done.status, 'failed');
+      assert.match(done.error ?? '', /limite/i);
+    }
+  } finally {
+    smallEntry.artifacts[0].maxBytes = origMax;
+    await mgrCap.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('VoiceModelManager: manual redirect hops, symlinked temp file rejection, and cancel cleaning lock', async () => {
+  const tmp = makeTempDir('jarvis-voice-sec-');
+
+  // 1. Allowlisted 302 hop succeeds; evil 302 hop is blocked BEFORE contacting evil host
+  const hitUrls: string[] = [];
+  const mgrEvilRedir = new VoiceModelManager({
+    modelsDir: path.join(tmp, 'models-evil'),
+    externalSearchDirs: [],
+    diskSpaceCheck: () => 5 * 1024 ** 3,
+    fetchImpl: async (url) => {
+      const u = String(url);
+      hitUrls.push(u);
+      return new Response(null, {
+        status: 302,
+        headers: { location: 'https://evil.example.com/payload.bin' },
+      });
+    },
+  });
+  try {
+    const r = mgrEvilRedir.startDownload('whisper-small-q5');
+    assert.equal(r.ok, true);
+    if (r.ok && r.donePromise) {
+      const done = await r.donePromise;
+      assert.equal(done.status, 'failed');
+      assert.match(done.error ?? '', /Redirecionamento bloqueado|não autorizado/i);
+    }
+    assert.equal(hitUrls.length, 1); // Never contacted evil host!
+  } finally {
+    await mgrEvilRedir.shutdown();
+  }
+
+  const hopUrls: string[] = [];
+  const mgrGoodRedir = new VoiceModelManager({
+    modelsDir: path.join(tmp, 'models-good-redir'),
+    externalSearchDirs: [],
+    diskSpaceCheck: () => 5 * 1024 ** 3,
+    fetchImpl: async (url) => {
+      const u = String(url);
+      hopUrls.push(u);
+      if (hopUrls.length === 1) {
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'https://cdn-lfs.huggingface.co/model/file.onnx' },
+        });
+      }
+      return new Response(makeChunkedStream([Buffer.from('ok')]), { status: 200 });
+    },
+  });
+  try {
+    const r = mgrGoodRedir.startDownload('piper-en-gb-alba-medium');
+    assert.equal(r.ok, true);
+    if (r.ok && r.donePromise) {
+      const done = await r.donePromise;
+      assert.equal(done.status, 'completed');
+    }
+    assert.ok(hopUrls.some((u) => u.startsWith('https://cdn-lfs.huggingface.co/')));
+  } finally {
+    await mgrGoodRedir.shutdown();
+  }
+
+  // 2. Symlinked temp file rejected before opening
+  const modelsSymTemp = path.join(tmp, 'models-symtemp');
+  const targetDir = path.join(modelsSymTemp, 'voice', 'stt', 'whisper-small-q5');
+  fs.mkdirSync(targetDir, { recursive: true });
+  const outsideFile = path.join(tmp, 'outside.txt');
+  fs.writeFileSync(outsideFile, 'keep-me');
+  fs.symlinkSync(outsideFile, path.join(targetDir, 'ggml-small-q5_1.bin.downloading'));
+  const mgrSymTemp = new VoiceModelManager({
+    modelsDir: modelsSymTemp,
+    externalSearchDirs: [],
+    diskSpaceCheck: () => 5 * 1024 ** 3,
+    fetchImpl: async () => new Response(makeChunkedStream([Buffer.from('overwrite')]), { status: 200 }),
+  });
+  try {
+    const r = mgrSymTemp.startDownload('whisper-small-q5');
+    assert.equal(r.ok, true);
+    if (r.ok && r.donePromise) {
+      const done = await r.donePromise;
+      assert.equal(done.status, 'failed');
+      assert.match(done.error ?? '', /symlink/i);
+    }
+    assert.equal(fs.readFileSync(outsideFile, 'utf8'), 'keep-me');
+  } finally {
+    await mgrSymTemp.shutdown();
+  }
+
+  // 3. Cancel keeps cleaning lock so immediate restart returns HTTP 409 until cleanup completes
+  const mgrCancel = new VoiceModelManager({
+    modelsDir: path.join(tmp, 'models-cancel'),
+    externalSearchDirs: [],
+    diskSpaceCheck: () => 5 * 1024 ** 3,
+    fetchImpl: async (_url, init) =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(Buffer.from('partial-data'));
+            init?.signal?.addEventListener('abort', () => {
+              setTimeout(() => controller.error(new Error('aborted')), 40);
+            });
+          },
+        }),
+        { status: 200 }
+      ),
+  });
+  try {
+    const r = mgrCancel.startDownload('whisper-small-q5');
+    assert.equal(r.ok, true);
+    await new Promise((res) => setTimeout(res, 15));
+    const cancelled = mgrCancel.cancelDownload('whisper-small-q5');
+    assert.equal(cancelled.ok, true);
+    assert.equal(cancelled.cancelled, true);
+
+    const immediateRestart = mgrCancel.startDownload('whisper-small-q5');
+    assert.equal(immediateRestart.ok, false);
+    assert.equal(immediateRestart.statusCode, 409);
+
+    if (r.ok && r.donePromise) {
+      const done = await r.donePromise;
+      assert.equal(done.status, 'cancelled');
+    }
+    const cancelDir = path.join(tmp, 'models-cancel', 'voice', 'stt', 'whisper-small-q5');
+    if (fs.existsSync(cancelDir)) {
+      assert.equal(fs.readdirSync(cancelDir).some((f) => f.endsWith('.downloading')), false);
+    }
+  } finally {
+    await mgrCancel.shutdown();
+  }
+
+  // 4. Symlinked model directory rejected on delete
+  const realOutside = path.join(tmp, 'outside-dir');
+  fs.mkdirSync(realOutside, { recursive: true });
+  fs.writeFileSync(path.join(realOutside, 'ggml-base-q5_1.bin'), Buffer.from('x'));
+  const sttDir = path.join(tmp, 'models-symdir', 'voice', 'stt');
+  fs.mkdirSync(sttDir, { recursive: true });
+  fs.symlinkSync(realOutside, path.join(sttDir, 'whisper-base-q5'));
+  const mgrSymDir = new VoiceModelManager({ modelsDir: path.join(tmp, 'models-symdir'), externalSearchDirs: [] });
+  try {
+    const del = mgrSymDir.deleteModel('whisper-base-q5', true);
+    assert.equal(del.ok, false);
+    assert.match(del.error ?? '', /symlink/i);
+  } finally {
+    await mgrSymDir.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('VoiceService: Piper variants (rhasspy-cpp vs piper1-gpl vs unknown) via UTF-8 stdin and Whisper/Sherpa/eSpeak contracts', async () => {
+  // Pure classifier checks
+  assert.equal(classifyWhisperHelpOutput(WHISPER_CPP_HELP).compatible, true);
+  assert.equal(classifyWhisperHelpOutput(PYTHON_WHISPER_HELP).compatible, false);
+  assert.equal(classifyWhisperHelpOutput(PYTHON_WHISPER_HELP).variant, 'incompatible-python');
+  assert.equal(classifyPiperHelpOutput(PIPER_RHASSPY_HELP).variant, 'rhasspy-cpp');
+  assert.equal(classifyPiperHelpOutput(PIPER_GPL_HELP).variant, 'piper1-gpl');
+  assert.equal(classifyPiperHelpOutput('random cli tool').compatible, false);
+  assert.ok(!buildPiperArgs('rhasspy-cpp', '/m.onnx', '/o.wav', 1.0).includes('--input_file'));
+  assert.ok(!buildPiperArgs('piper1-gpl', '/m.onnx', '/o.wav', 1.0).includes('--input-file'));
+
+  const tmp = makeTempDir('jarvis-voice-svc-');
+  const modelsDir = path.join(tmp, 'models');
+  const cacheDir = path.join(tmp, 'cache');
+
+  const whisperModelDir = path.join(modelsDir, 'voice', 'stt', 'whisper-small-q5');
+  fs.mkdirSync(whisperModelDir, { recursive: true });
+  fs.writeFileSync(path.join(whisperModelDir, 'ggml-small-q5_1.bin'), Buffer.from('ggml'));
+
+  const piperModelDir = path.join(modelsDir, 'voice', 'tts', 'piper-pt-pt-tugao-medium');
+  fs.mkdirSync(piperModelDir, { recursive: true });
+  fs.writeFileSync(path.join(piperModelDir, 'pt_PT-tugao-medium.onnx'), Buffer.from('onnx'));
+  fs.writeFileSync(path.join(piperModelDir, 'pt_PT-tugao-medium.onnx.json'), Buffer.from('{}'));
+
+  const mgr = new VoiceModelManager({ modelsDir, externalSearchDirs: [] });
+  const validWav = makeValidWhisperWav(0.2);
+  let whisperHelp = WHISPER_CPP_HELP;
+  let piperHelp = PIPER_RHASSPY_HELP;
+  let simulatedWhisperError: string | null = null;
+  let whisperSpawnCount = 0;
+  let capturedWhisperArgs: string[] = [];
+  let capturedPiperArgs: string[] = [];
+  let capturedPiperStdin = '';
+  let capturedEspeakArgs: string[] = [];
+  const probedNames: string[] = [];
+
+  const ESPEAK_NG_HELP = `
+eSpeak NG text-to-speech: 1.51
+  -f <text file>   Text file to speak
+  -v <voice name>  Use voice file
+  -s <integer>     Speed in words per minute
+  -p <integer>     Pitch adjustment
+  -w <wave file>   Write speech to this WAV file
+`;
+  const piperVersion = '1.5.0';
+
+  const fakeExec: ExecFileRunner = async (file, args, options) => {
+    if (file === 'which' || file === 'where') {
+      const bin = args[0];
+      probedNames.push(bin);
+      if (bin === 'whisper-cli' || bin === 'piper' || bin === 'espeak-ng') {
+        return { stdout: `/usr/local/bin/${bin}\n`, stderr: '' };
+      }
+      throw new Error('not found');
+    }
+    if (file.endsWith('whisper-cli')) {
+      if (args.includes('--help')) return { stdout: whisperHelp, stderr: '' };
+      whisperSpawnCount += 1;
+      capturedWhisperArgs = args;
+      if (simulatedWhisperError) throw new Error(simulatedWhisperError);
+      const outIdx = args.indexOf('-of');
+      if (outIdx !== -1) fs.writeFileSync(`${args[outIdx + 1]}.txt`, 'Olá Jarvis, estado do sistema.\n', 'utf8');
+      return { stdout: '', stderr: '' };
+    }
+    if (file.endsWith('piper')) {
+      if (args.includes('--help')) return { stdout: piperHelp, stderr: '' };
+      if (args.includes('--version')) return { stdout: `piper ${piperVersion}\n`, stderr: '' };
+      capturedPiperArgs = args;
+      capturedPiperStdin = typeof options.stdin === 'string' ? options.stdin : options.stdin?.toString('utf8') ?? '';
+      const outFlag = args.indexOf('--output_file') !== -1 ? '--output_file' : '--output-file';
+      const outIdx = args.indexOf(outFlag);
+      if (outIdx !== -1) fs.writeFileSync(args[outIdx + 1], validWav);
+      return { stdout: '', stderr: '' };
+    }
+    if (file.endsWith('espeak-ng')) {
+      if (args.includes('--help')) return { stdout: ESPEAK_NG_HELP, stderr: '' };
+      capturedEspeakArgs = args;
+      const outIdx = args.indexOf('-w');
+      if (outIdx !== -1) fs.writeFileSync(args[outIdx + 1], validWav);
+      return { stdout: '', stderr: '' };
+    }
+    throw new Error(`unexpected exec ${file}`);
+  };
+
+  const service = new VoiceService({
+    cacheDir,
+    modelManager: mgr,
+    execRunner: fakeExec,
+    fetchImpl: async (url) => {
+      if (String(url).endsWith('/health')) return new Response('ok', { status: 200 });
+      return new Response(validWav, { status: 200, headers: { 'Content-Type': 'audio/wav' } });
+    },
+  });
+
+  try {
+    const probes = await service.probeEngines({ chatterboxEndpoint: 'http://127.0.0.1:8123', forceRefresh: true });
+    // Never probes Python whisper / faster-whisper
+    assert.ok(!probedNames.includes('whisper'));
+    assert.ok(!probedNames.includes('faster-whisper'));
+    assert.equal(probes.find((p) => p.id === 'whisper-cpp')?.compatible, true);
+    assert.equal(probes.find((p) => p.id === 'piper')?.variant, 'rhasspy-cpp');
+    assert.equal(probes.find((p) => p.id === 'sherpa-onnx')?.status, 'planned');
+    assert.equal(probes.find((p) => p.id === 'sherpa-onnx')?.available, false);
+
+    // 1. Rejects raw WebM BEFORE spawning whisper-cli
+    const webmReject = await service.transcribeAudio({
+      requestId: 'stt-webm-1',
+      audioBuffer: Buffer.from('\x1a\x45\xdf\xa3fake-webm-audio-data-not-wav-pcm-16khz-mono-header'),
+      mimeType: 'audio/webm',
+      engineId: 'whisper-cpp',
+      modelId: 'whisper-small-q5',
+      languageMode: 'manual',
+      language: 'pt-PT',
+      quality: 'balanced',
+    });
+    assert.equal(webmReject.ok, false);
+    assert.equal(webmReject.errorCode, 'unsupported_format');
+    assert.equal(whisperSpawnCount, 0);
+
+    // 2. Sherpa-ONNX always returns engine_not_implemented
+    const sherpaRes = await service.transcribeAudio({
+      requestId: 'stt-sherpa-1',
+      audioBuffer: validWav,
+      mimeType: 'audio/wav',
+      engineId: 'sherpa-onnx',
+      modelId: 'default',
+      languageMode: 'auto',
+      language: 'pt-PT',
+      quality: 'balanced',
+    });
+    assert.equal(sherpaRes.ok, false);
+    assert.equal(sherpaRes.errorCode, 'engine_not_implemented');
+
+    // 3. Valid 16 kHz mono WAV succeeds with -l pt and -ng
+    const sttOk = await service.transcribeAudio({
+      requestId: 'stt-ok-1',
+      audioBuffer: validWav,
+      mimeType: 'audio/wav',
+      engineId: 'whisper-cpp',
+      modelId: 'whisper-small-q5',
+      languageMode: 'manual',
+      language: 'pt-PT',
+      quality: 'accurate',
+      useCpuFallback: true,
+    });
+    assert.equal(sttOk.ok, true);
+    assert.equal(sttOk.text, 'Olá Jarvis, estado do sistema.');
+    assert.ok(capturedWhisperArgs.includes('-l') && capturedWhisperArgs.includes('pt'));
+    assert.ok(capturedWhisperArgs.includes('-ng'));
+    assert.equal(fs.readdirSync(path.join(cacheDir, 'voice-tmp')).length, 0);
+
+    // 4. OOM error classification & temp cleanup
+    simulatedWhisperError = 'cudaMalloc failed: out of memory';
+    const sttOom = await service.transcribeAudio({
+      requestId: 'stt-oom-1',
+      audioBuffer: validWav,
+      mimeType: 'audio/wav',
+      engineId: 'whisper-cpp',
+      modelId: 'whisper-small-q5',
+      languageMode: 'auto',
+      language: 'pt-PT',
+      quality: 'fast',
+    });
+    assert.equal(sttOom.ok, false);
+    assert.equal(sttOom.errorCode, 'oom');
+    assert.equal(sttOom.fallbackSuggested, 'web-speech');
+    assert.equal(fs.readdirSync(path.join(cacheDir, 'voice-tmp')).length, 0);
+
+    // 5. Piper rhasspy-cpp via UTF-8 stdin (no --input_file)
+    const piperCppRes = await service.synthesizeSpeech({
+      requestId: 'tts-piper-cpp',
+      text: 'Olá em Português de Portugal: ação, coração!',
+      engineId: 'piper',
+      modelId: 'piper-pt-pt-tugao-medium',
+      language: 'pt-PT',
+      rate: 1.0,
+      pitch: 1.0,
+    });
+    assert.equal(piperCppRes.ok, true);
+    assert.equal(piperCppRes.mode, 'audio');
+    assert.ok(capturedPiperArgs.includes('--output_file'));
+    assert.ok(capturedPiperArgs.includes('--length_scale'));
+    assert.ok(!capturedPiperArgs.includes('--input_file'));
+    assert.equal(capturedPiperStdin, 'Olá em Português de Portugal: ação, coração!\n');
+    assert.equal(fs.readdirSync(path.join(cacheDir, 'voice-tmp')).length, 0);
+
+    // 6. Piper piper1-gpl variant via UTF-8 stdin (no --input-file / --input_file)
+    piperHelp = PIPER_GPL_HELP;
+    await service.probeEngines({ forceRefresh: true });
+    const piperGplRes = await service.synthesizeSpeech({
+      requestId: 'tts-piper-gpl',
+      text: 'Teste piper1-gpl.',
+      engineId: 'piper',
+      modelId: 'piper-pt-pt-tugao-medium',
+      language: 'pt-PT',
+      rate: 1.2,
+      pitch: 1.0,
+    });
+    assert.equal(piperGplRes.ok, true);
+    assert.ok(capturedPiperArgs.includes('--output-file'));
+    assert.ok(capturedPiperArgs.includes('--length-scale'));
+    assert.ok(!capturedPiperArgs.includes('--input-file'));
+    assert.ok(!capturedPiperArgs.includes('--input_file'));
+    assert.equal(capturedPiperStdin, 'Teste piper1-gpl.\n');
+
+    // 7. Unknown Piper binary rejected as incompatible_binary
+    piperHelp = 'not piper at all';
+    await service.probeEngines({ forceRefresh: true });
+    const piperUnknown = await service.synthesizeSpeech({
+      requestId: 'tts-piper-bad',
+      text: 'Teste',
+      engineId: 'piper',
+      modelId: 'piper-pt-pt-tugao-medium',
+      language: 'pt-PT',
+      rate: 1.0,
+      pitch: 1.0,
+    });
+    assert.equal(piperUnknown.ok, false);
+    assert.equal(piperUnknown.errorCode, 'incompatible_binary');
+
+    // 8. Python whisper binary rejected as incompatible_binary
+    whisperHelp = PYTHON_WHISPER_HELP;
+    await service.probeEngines({ forceRefresh: true });
+    const pyWhisper = await service.transcribeAudio({
+      requestId: 'stt-py-bad',
+      audioBuffer: validWav,
+      mimeType: 'audio/wav',
+      engineId: 'whisper-cpp',
+      modelId: 'whisper-small-q5',
+      languageMode: 'manual',
+      language: 'pt-PT',
+      quality: 'fast',
+    });
+    assert.equal(pyWhisper.ok, false);
+    assert.equal(pyWhisper.errorCode, 'incompatible_binary');
+
+    // 9. eSpeak-NG uses pt-pt voice code and validates WAV
+    const espeakRes = await service.synthesizeSpeech({
+      requestId: 'tts-espeak-1',
+      text: 'Teste eSpeak.',
+      engineId: 'espeak',
+      modelId: 'default',
+      language: 'pt-PT',
+      rate: 1.0,
+      pitch: 1.0,
+    });
+    assert.equal(espeakRes.ok, true);
+    assert.ok(capturedEspeakArgs.includes('pt-pt'));
+  } finally {
+    await service.shutdown();
+    await mgr.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('VoiceService: Chatterbox loopback redirect, content-type, size/WAV validation, consent, and config validation', async () => {
+  const tmp = makeTempDir('jarvis-voice-cb-');
+  const mgr = new VoiceModelManager({ modelsDir: path.join(tmp, 'models'), externalSearchDirs: [] });
+  const validWav = makeValidWhisperWav(0.15);
+
+  let mode: 'ok' | 'redirect-url' | 'html' | 'empty' | 'bad-wav' = 'ok';
+  let sawRedirectError = false;
+  const service = new VoiceService({
+    cacheDir: path.join(tmp, 'cache'),
+    modelManager: mgr,
+    fetchImpl: async (_url, init) => {
+      if (init?.redirect === 'error') sawRedirectError = true;
+      if (mode === 'redirect-url') {
+        const resp = new Response(validWav, { status: 200, headers: { 'Content-Type': 'audio/wav' } });
+        Object.defineProperty(resp, 'url', { value: 'https://evil.example.com/synth' });
+        return resp;
+      }
+      if (mode === 'html') return new Response('<html>oops</html>', { status: 200, headers: { 'Content-Type': 'text/html' } });
+      if (mode === 'empty') return new Response(Buffer.alloc(0), { status: 200, headers: { 'Content-Type': 'audio/wav' } });
+      if (mode === 'bad-wav') return new Response(Buffer.from('NOT-A-WAV-FILE-BODY-123456789012345678901234567890'), { status: 200, headers: { 'Content-Type': 'audio/wav' } });
+      return new Response(validWav, { status: 200, headers: { 'Content-Type': 'audio/wav' } });
+    },
+  });
+
+  const baseReq = {
+    text: 'Olá Jarvis.',
+    engineId: 'chatterbox-local' as const,
+    modelId: 'chatterbox-multilingual-local',
+    language: 'pt-PT' as const,
+    rate: 1.0,
+    pitch: 1.0,
+    chatterboxEndpoint: 'http://127.0.0.1:8123',
+  };
+
+  try {
+    const okRes = await service.synthesizeSpeech({ ...baseReq, requestId: 'tts-cb-ok' });
+    assert.equal(okRes.ok, true);
+    assert.equal(sawRedirectError, true);
+
+    mode = 'redirect-url';
+    const redirRes = await service.synthesizeSpeech({ ...baseReq, requestId: 'tts-cb-redir' });
+    assert.equal(redirRes.ok, false);
+    assert.equal(redirRes.errorCode, 'invalid_endpoint');
+
+    mode = 'html';
+    const htmlRes = await service.synthesizeSpeech({ ...baseReq, requestId: 'tts-cb-html' });
+    assert.equal(htmlRes.ok, false);
+    assert.equal(htmlRes.errorCode, 'unsupported_format');
+
+    mode = 'empty';
+    const emptyRes = await service.synthesizeSpeech({ ...baseReq, requestId: 'tts-cb-empty' });
+    assert.equal(emptyRes.ok, false);
+    assert.equal(emptyRes.errorCode, 'invalid_audio');
+
+    mode = 'bad-wav';
+    const badWavRes = await service.synthesizeSpeech({ ...baseReq, requestId: 'tts-cb-badwav' });
+    assert.equal(badWavRes.ok, false);
+    assert.equal(badWavRes.errorCode, 'unsupported_format');
+
+    const consentBlock = await service.synthesizeSpeech({
+      ...baseReq,
+      requestId: 'tts-cb-consent',
+      useReferenceAudio: true,
+      voiceCloningConsent: false,
+    });
+    assert.equal(consentBlock.ok, false);
+    assert.equal(consentBlock.errorCode, 'consent_required');
+
+    const nonLoopback = await service.synthesizeSpeech({
+      ...baseReq,
+      requestId: 'tts-cb-remote',
+      chatterboxEndpoint: 'https://cloud.example.com/tts',
+    });
+    assert.equal(nonLoopback.ok, false);
+    assert.equal(nonLoopback.errorCode, 'missing_endpoint');
+
+    // Config & voice validation checks
+    assert.equal(
+      validateVoiceSettingsPatch({
+        language: 'pt-PT',
+        sttEngine: 'whisper-cpp',
+        sttModelId: 'whisper-small-q5',
+        sttUseCpuFallback: true,
+        ttsEngine: 'piper',
+        ttsModelId: 'piper-pt-pt-tugao-medium',
+        ttsUseCpuFallback: false,
+        chatterboxEndpoint: 'http://127.0.0.1:8123',
+      }).ok,
+      true
+    );
+    assert.equal(validateVoiceSettingsPatch({ sttEngine: 'sherpa-onnx' }).ok, false);
+    assert.equal(validateVoiceSettingsPatch({ language: 'es-ES' }).ok, false);
+    assert.equal(validateVoiceSettingsPatch({ chatterboxEndpoint: 'http://user:pass@127.0.0.1:8123' }).ok, false);
+    assert.equal(validateVoiceSettingsPatch({ ttsEngine: 'piper', ttsModelId: 'whisper-small-q5' }).ok, false);
+    assert.equal(validateVoiceSettingsPatch({ rate: 99 }).ok, false);
+
+    // validateConfigPatch delegates voice subtree strictly
+    assert.equal(validateConfigPatch({ voice: { sttEngine: 'sherpa-onnx' } }).ok, false);
+    assert.equal(validateConfigPatch({ voice: { chatterboxEndpoint: 'https://evil.example.com' } }).ok, false);
+    assert.equal(validateConfigPatch({ voice: { sttUseCpuFallback: true, language: 'en-GB' } }).ok, true);
+
+    // Static check: sensitive voice endpoints in server.ts enforce requireOwnerOrDesktop & persistence
+    const serverSrc = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
+    const statusIdx = serverSrc.indexOf("app.get('/api/voice/status'");
+    const modelsIdx = serverSrc.indexOf("app.get('/api/voice/models'");
+    const settingsIdx = serverSrc.indexOf("app.put('/api/settings/voice'");
+    assert.ok(statusIdx !== -1 && serverSrc.slice(statusIdx, statusIdx + 180).includes('requireOwnerOrDesktop'));
+    assert.ok(modelsIdx !== -1 && serverSrc.slice(modelsIdx, modelsIdx + 180).includes('requireOwnerOrDesktop'));
+    assert.ok(settingsIdx !== -1 && serverSrc.slice(settingsIdx, settingsIdx + 2400).includes('configManager.updateUserPreferences'));
+  } finally {
+    await service.shutdown();
+    await mgr.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('VoiceService: Piper 1.5+ version gating, model_missing readiness, eSpeak verification, Alan notice, and software-detection', async () => {
+  const tmp = makeTempDir('jarvis-voice-p311-');
+  const modelsDir = path.join(tmp, 'models');
+  const cacheDir = path.join(tmp, 'cache');
+  const mgr = new VoiceModelManager({ modelsDir, externalSearchDirs: [] });
+  const validWav = makeValidWhisperWav(0.2);
+
+  let piperVersionOut = 'piper 1.5.0';
+  let espeakHelpOut = `
+eSpeak NG text-to-speech: 1.51
+  -f <text file>   Text file
+  -v <voice name>  Voice
+  -s <integer>     Speed
+  -p <integer>     Pitch
+  -w <wave file>   Output WAV
+`;
+
+  const execRunner: ExecFileRunner = async (file, args) => {
+    if (file === 'which' || file === 'where') {
+      const bin = args[0];
+      if (bin === 'whisper-cli' || bin === 'piper' || bin === 'espeak-ng') {
+        return { stdout: `/usr/local/bin/${bin}\n`, stderr: '' };
+      }
+      throw new Error('not found');
+    }
+    if (file.endsWith('whisper-cli')) {
+      if (args.includes('--help')) return { stdout: WHISPER_CPP_HELP, stderr: '' };
+      return { stdout: '', stderr: '' };
+    }
+    if (file.endsWith('piper')) {
+      if (args.includes('--help')) return { stdout: PIPER_GPL_HELP, stderr: '' };
+      if (args.includes('--version')) {
+        if (piperVersionOut === 'THROW') throw new Error('unknown option --version');
+        return { stdout: piperVersionOut, stderr: '' };
+      }
+      const outIdx = args.indexOf('--output-file');
+      if (outIdx !== -1) fs.writeFileSync(args[outIdx + 1], validWav);
+      return { stdout: '', stderr: '' };
+    }
+    if (file.endsWith('espeak-ng')) {
+      if (args.includes('--help')) return { stdout: espeakHelpOut, stderr: '' };
+      const outIdx = args.indexOf('-w');
+      if (outIdx !== -1) fs.writeFileSync(args[outIdx + 1], validWav);
+      return { stdout: '', stderr: '' };
+    }
+    throw new Error(`unexpected exec ${file}`);
+  };
+
+  const service = new VoiceService({ cacheDir, modelManager: mgr, execRunner });
+
+  try {
+    // 1. Binaries valid but NO models installed -> model_missing & available: false
+    const noModelProbes = await service.probeEngines({ forceRefresh: true });
+    const whisperNoModel = noModelProbes.find((p) => p.id === 'whisper-cpp')!;
+    const piperNoModel = noModelProbes.find((p) => p.id === 'piper')!;
+    assert.equal(whisperNoModel.status, 'model_missing');
+    assert.equal(whisperNoModel.available, false);
+    assert.equal(whisperNoModel.executableFound, true);
+    assert.equal(whisperNoModel.compatible, true);
+    assert.equal(whisperNoModel.modelInstalled, false);
+
+    assert.equal(piperNoModel.status, 'model_missing');
+    assert.equal(piperNoModel.available, false);
+    assert.equal(piperNoModel.executableFound, true);
+    assert.equal(piperNoModel.compatible, true);
+    assert.equal(piperNoModel.modelInstalled, false);
+
+    // Install Piper models (Tugão pt-PT, Alba en-GB, Alan en-GB)
+    for (const [id, onnx] of [
+      ['piper-pt-pt-tugao-medium', 'pt_PT-tugao-medium.onnx'],
+      ['piper-en-gb-alba-medium', 'en_GB-alba-medium.onnx'],
+      ['piper-en-gb-alan-medium', 'en_GB-alan-medium.onnx'],
+    ] as const) {
+      const dir = path.join(modelsDir, 'voice', 'tts', id);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, onnx), Buffer.from('onnx'));
+      fs.writeFileSync(path.join(dir, `${onnx}.json`), Buffer.from('{}'));
+    }
+
+    // 2. Piper 1.2.0 blocks Tugão (>= 1.5.0 required), allows Alba, and warns on Alan
+    piperVersionOut = 'piper v1.2.0';
+    const probe12 = await service.probeEngines({ forceRefresh: true });
+    const piperProbe12 = probe12.find((p) => p.id === 'piper')!;
+    assert.equal(piperProbe12.version, '1.2.0');
+    assert.equal(piperProbe12.meetsPiper15, false);
+    assert.equal(piperProbe12.available, true);
+
+    const tugaoBlocked12 = await service.synthesizeSpeech({
+      requestId: 'tts-tugao-12',
+      text: 'Olá Portugal.',
+      engineId: 'piper',
+      modelId: 'piper-pt-pt-tugao-medium',
+      language: 'pt-PT',
+      rate: 1.0,
+      pitch: 1.0,
+    });
+    assert.equal(tugaoBlocked12.ok, false);
+    assert.equal(tugaoBlocked12.errorCode, 'incompatible_binary');
+    assert.match(tugaoBlocked12.error ?? '', /1\.5\.0/);
+
+    const albaOk12 = await service.synthesizeSpeech({
+      requestId: 'tts-alba-12',
+      text: 'Hello Britain.',
+      engineId: 'piper',
+      modelId: 'piper-en-gb-alba-medium',
+      language: 'en-GB',
+      rate: 1.0,
+      pitch: 1.0,
+    });
+    assert.equal(albaOk12.ok, true);
+    assert.equal(albaOk12.notice, undefined);
+
+    const alanNotice = await service.synthesizeSpeech({
+      requestId: 'tts-alan-notice',
+      text: 'Legacy Alan notice check.',
+      engineId: 'piper',
+      modelId: 'piper-en-gb-alan-medium',
+      language: 'en-GB',
+      rate: 1.0,
+      pitch: 1.0,
+    });
+    assert.equal(alanNotice.ok, true);
+    assert.match(alanNotice.notice ?? '', /All Rights Reserved|não comercial|Alba/i);
+
+    // 3. Unconfirmed --version (THROW) also fails closed for Tugão
+    piperVersionOut = 'THROW';
+    await service.probeEngines({ forceRefresh: true });
+    const tugaoUnconfirmed = await service.synthesizeSpeech({
+      requestId: 'tts-tugao-unknown-ver',
+      text: 'Teste versão desconhecida.',
+      engineId: 'piper',
+      modelId: 'piper-pt-pt-tugao-medium',
+      language: 'pt-PT',
+      rate: 1.0,
+      pitch: 1.0,
+    });
+    assert.equal(tugaoUnconfirmed.ok, false);
+    assert.equal(tugaoUnconfirmed.errorCode, 'incompatible_binary');
+
+    // 4. Piper 1.5.0 passes Tugão and assessed catalog reflects meetsMinPiperVersion
+    piperVersionOut = '1.5.0';
+    const probes15 = await service.probeEngines({ forceRefresh: true });
+    const piper15 = probes15.find((p) => p.id === 'piper')!;
+    assert.equal(piper15.version, '1.5.0');
+    assert.equal(piper15.meetsPiper15, true);
+
+    const tugaoOk15 = await service.synthesizeSpeech({
+      requestId: 'tts-tugao-15',
+      text: 'Olá em 1.5.0!',
+      engineId: 'piper',
+      modelId: 'piper-pt-pt-tugao-medium',
+      language: 'pt-PT',
+      rate: 1.0,
+      pitch: 1.0,
+    });
+    assert.equal(tugaoOk15.ok, true);
+
+    // 5. Incompatible eSpeak --help rejected in probeEngines and synthesizeSpeech
+    espeakHelpOut = 'unrelated binary tool usage';
+    const badEspeakProbes = await service.probeEngines({ forceRefresh: true });
+    const badEspeakProbe = badEspeakProbes.find((p) => p.id === 'espeak')!;
+    assert.equal(badEspeakProbe.status, 'incompatible');
+    assert.equal(badEspeakProbe.available, false);
+    assert.equal(badEspeakProbe.compatible, false);
+
+    const badEspeakSynth = await service.synthesizeSpeech({
+      requestId: 'tts-espeak-bad',
+      text: 'Should reject',
+      engineId: 'espeak',
+      modelId: 'default',
+      language: 'pt-PT',
+      rate: 1.0,
+      pitch: 1.0,
+    });
+    assert.equal(badEspeakSynth.ok, false);
+    assert.equal(badEspeakSynth.errorCode, 'incompatible_binary');
+
+    // 6. software-detection verifies --help across Linux/Windows PATH mocks
+    const swCaps = await detectVoiceCapabilities({
+      platform: 'win32',
+      execRunner: async (file, args) => {
+        if (file === 'where') return { stdout: `C:\\Tools\\${args[0]}.exe\r\n`, stderr: '' };
+        if (file.endsWith('piper.exe') && args.includes('--help')) return { stdout: PIPER_GPL_HELP, stderr: '' };
+        if (file.endsWith('whisper-cli.exe') && args.includes('--help')) return { stdout: PYTHON_WHISPER_HELP, stderr: '' };
+        if (file.endsWith('espeak-ng.exe') && args.includes('--help')) return { stdout: 'wrong tool', stderr: '' };
+        throw new Error('not found');
+      },
+    });
+    assert.equal(swCaps.osTtsEngines.find((e) => e.id === 'piper')?.available, true);
+    assert.equal(swCaps.osTtsEngines.find((e) => e.id === 'local-whisper')?.available, false);
+    assert.equal(swCaps.osTtsEngines.find((e) => e.id === 'espeak')?.available, false);
+  } finally {
+    await service.shutdown();
+    await mgr.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('VoiceModelManager: redirect response body is cancelled and shutdown retains unsettled activeDownloads entries', async () => {
+  const tmp = makeTempDir('jarvis-voice-b2b3-');
+  let redirectBodyCancelled = 0;
+
+  const mgrRedir = new VoiceModelManager({
+    modelsDir: path.join(tmp, 'models-redir'),
+    externalSearchDirs: [],
+    diskSpaceCheck: () => 5 * 1024 ** 3,
+    fetchImpl: async (url) => {
+      if (String(url).includes('tug')) {
+        const redirectStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array([1, 2, 3]));
+          },
+          cancel() {
+            redirectBodyCancelled += 1;
+          },
+        });
+        return new Response(redirectStream, {
+          status: 302,
+          headers: { location: 'https://cdn-lfs.huggingface.co/ok/model.onnx' },
+        });
+      }
+      return new Response(makeChunkedStream([Buffer.from('ok')]), { status: 200 });
+    },
+  });
+
+  try {
+    const res = mgrRedir.startDownload('piper-pt-pt-tugao-medium');
+    assert.equal(res.ok, true);
+    if (res.ok && res.donePromise) {
+      const done = await res.donePromise;
+      assert.equal(done.status, 'completed');
+    }
+    assert.ok(redirectBodyCancelled >= 2);
+  } finally {
+    await mgrRedir.shutdown();
+  }
+
+  const slowDownloadControl: { release: (() => void) | null } = { release: null };
+  const mgrShutdown = new VoiceModelManager({
+    modelsDir: path.join(tmp, 'models-shutdown'),
+    externalSearchDirs: [],
+    diskSpaceCheck: () => 5 * 1024 ** 3,
+    fetchImpl: async () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(Buffer.from('partial'));
+            slowDownloadControl.release = () => {
+              try {
+                controller.close();
+              } catch {
+                // ignore
+              }
+            };
+          },
+        }),
+        { status: 200 }
+      ),
+  });
+
+  try {
+    const slowStart = mgrShutdown.startDownload('piper-en-gb-alba-medium');
+    assert.equal(slowStart.ok, true);
+    await new Promise((r) => setTimeout(r, 20));
+
+    // shutdown() times out at 1500ms because stream ignores abort -> entry MUST stay tracked in activeDownloads (blocks new start with 409)
+    await mgrShutdown.shutdown();
+    const overlapping = mgrShutdown.startDownload('piper-en-gb-alba-medium');
+    assert.equal(overlapping.ok, false);
+    assert.equal(overlapping.statusCode, 409);
+
+    // Release slow stream so runDownload finishes cleanly and deletes entry via finalize()
+    slowDownloadControl.release?.();
+    if (slowStart.ok && slowStart.donePromise) {
+      await slowStart.donePromise;
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+async function startVoiceHttpTestServer(existingDataDir?: string): Promise<{
+  port: number;
+  baseUrl: string;
+  dataDir: string;
+  stop: (cleanupDir?: boolean) => Promise<void>;
+}> {
+  const dataDir = existingDataDir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-voice-srv-'));
+  const port = 45000 + Math.floor(Math.random() * 2000);
+  const child: ChildProcess = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      NODE_ENV: 'production',
+      PORT: String(port),
+      JARVIS_HOST: '127.0.0.1',
+      BIND_HOST: '127.0.0.1',
+      JARVIS_DATA_DIR: dataDir,
+      OPENJARVIS_DATA_DIR: dataDir,
+      OPEN_JARVIS_DATA_DIR: dataDir,
+      GEMINI_API_KEY: '',
+      NO_OPEN: '1',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  let ready = false;
+  for (let i = 0; i < 60; i += 1) {
+    try {
+      const resp = await fetch(`${baseUrl}/api/health`);
+      if (resp.ok) {
+        ready = true;
+        break;
+      }
+    } catch {
+      // Wait for boot
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  if (!ready) {
+    child.kill('SIGKILL');
+    throw new Error(`Jarvis voice HTTP test server failed to start on ${baseUrl}`);
+  }
+
+  return {
+    port,
+    baseUrl,
+    dataDir,
+    stop: async (cleanupDir = true) => {
+      if (child.exitCode === null && !child.killed) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            child.kill('SIGKILL');
+            resolve();
+          }, 2500);
+          timer.unref();
+          child.once('exit', () => {
+            clearTimeout(timer);
+            resolve();
+          });
+          child.kill('SIGTERM');
+        });
+      }
+      if (cleanupDir) {
+        fs.rmSync(dataDir, { recursive: true, force: true });
+      }
+    },
+  };
+}
+
+test('Voice HTTP integration: 13-field settings persistence across restart, requestId 400 validation, and persistTranscripts gating', async () => {
+  const passphrase = 'VoicePhase311StrongPassphrase!123';
+  const mockOllama = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => {
+      raw += String(chunk);
+    });
+    req.on('end', () => {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/api/tags') {
+        res.end(
+          JSON.stringify({
+            models: [
+              {
+                name: 'qwen2.5:1.5b',
+                size: 1.5 * 1024 ** 3,
+                details: { family: 'qwen2', parameter_size: '1.5B', quantization_level: 'Q4_K_M' },
+              },
+            ],
+          })
+        );
+        return;
+      }
+      if (req.url === '/api/ps') {
+        res.end(JSON.stringify({ models: [] }));
+        return;
+      }
+      if (req.url === '/api/version') {
+        res.end(JSON.stringify({ version: '0.5.7' }));
+        return;
+      }
+      if (req.url === '/api/show') {
+        res.end(JSON.stringify({ modelfile: '', parameters: '' }));
+        return;
+      }
+      if (req.url === '/api/chat' && req.method === 'POST') {
+        const parsed = JSON.parse(raw || '{}') as { messages?: Array<{ role: string; content: string }> };
+        const lastUser = parsed.messages?.filter((m) => m.role === 'user').pop()?.content ?? '';
+        res.setHeader('Content-Type', 'application/x-ndjson');
+        res.end(`${JSON.stringify({ message: { role: 'assistant', content: `Ack: ${lastUser}` }, done: true })}\n`);
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: 'Not found' }));
+    });
+  });
+  await new Promise<void>((resolve) => mockOllama.listen(0, '127.0.0.1', resolve));
+  const ollamaAddr = mockOllama.address();
+  assert.ok(ollamaAddr && typeof ollamaAddr !== 'string');
+  const mockOllamaUrl = `http://127.0.0.1:${ollamaAddr.port}`;
+
+  let srv2: Awaited<ReturnType<typeof startVoiceHttpTestServer>> | null = null;
+  const srv1 = await startVoiceHttpTestServer();
+  const dataDir = srv1.dataDir;
+
+  try {
+    const setupResp = await fetch(`${srv1.baseUrl}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-jarvis-token-response': 'bearer' },
+      body: JSON.stringify({ passphrase }),
+    });
+    assert.equal(setupResp.status, 201);
+    const { sessionToken } = (await setupResp.json()) as { sessionToken: string };
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${sessionToken}`,
+    };
+
+    // Probe mock Ollama server so qwen2.5:1.5b is registered as installed, then select it manually
+    const probeRes = await fetch(`${srv1.baseUrl}/api/models/ollama/probe`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ url: mockOllamaUrl }),
+    });
+    assert.equal(probeRes.status, 200);
+
+    const modelCfgRes = await fetch(`${srv1.baseUrl}/api/models/config`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        ollamaUrl: mockOllamaUrl,
+        activeLocalModelId: 'qwen2.5:1.5b',
+        selectionMode: 'manual',
+        manualModelId: 'qwen2.5:1.5b',
+        manualProvider: 'ollama',
+        cloudEnabled: false,
+      }),
+    });
+    assert.equal(modelCfgRes.status, 200);
+
+    // 1. Validate invalid explicit requestId on STT and TTS returns HTTP 400
+    const badSttReq = await fetch(`${srv1.baseUrl}/api/voice/stt/transcribe`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        requestId: '../bad',
+        audioBase64: makeValidWhisperWav(0.1).toString('base64'),
+        mimeType: 'audio/wav',
+      }),
+    });
+    assert.equal(badSttReq.status, 400);
+    const badSttJson = (await badSttReq.json()) as { errorCode: string };
+    assert.equal(badSttJson.errorCode, 'invalid_request_id');
+
+    const badTtsReq = await fetch(`${srv1.baseUrl}/api/voice/tts/synthesize`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        requestId: 'x',
+        text: 'Teste',
+        engineId: 'web-speech',
+      }),
+    });
+    assert.equal(badTtsReq.status, 400);
+    const badTtsJson = (await badTtsReq.json()) as { errorCode: string };
+    assert.equal(badTtsJson.errorCode, 'invalid_request_id');
+
+    // 2. PUT /api/settings/voice saves all 13 Phase 3 voice fields + legacy fields (with persistTranscripts: false first)
+    const desiredSettings = {
+      language: 'en-GB',
+      wakeWord: 'Jarvis Integrado',
+      continuousListening: true,
+      pushToTalkKey: 'Control+Shift+V',
+      voiceName: 'Microsoft Hazel',
+      rate: 1.15,
+      pitch: 0.95,
+      spokenConfirmations: false,
+      remoteMicEnabled: true,
+      micKilled: false,
+      sttEngine: 'whisper-cpp',
+      sttModelId: 'whisper-large-v3-turbo-q5',
+      sttLanguageMode: 'auto',
+      sttQuality: 'accurate',
+      sttDeviceId: 'mic-usb-studio',
+      ttsEngine: 'piper',
+      ttsModelId: 'piper-en-gb-alba-medium',
+      ttsExpressiveness: 0.65,
+      sttUseCpuFallback: true,
+      ttsUseCpuFallback: true,
+      chatterboxEndpoint: 'http://127.0.0.1:8123',
+      voiceCloningConsent: true,
+      persistTranscripts: false,
+    };
+
+    const putResp = await fetch(`${srv1.baseUrl}/api/settings/voice`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify(desiredSettings),
+    });
+    assert.equal(putResp.status, 200);
+
+    // 3. Seed one persisted desktop message first
+    const desktopChat = await fetch(`${srv1.baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ text: 'Olá desktop persistido', source: 'desktop' }),
+    });
+    assert.equal(desktopChat.status, 200);
+
+    // 4. Send voice turn with persistTranscripts: false and explicit remember keyword
+    const voiceEphemeralChat = await fetch(`${srv1.baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        text: 'Lembra-te que a senha secreta do laboratório é Alfa99',
+        source: 'voice',
+      }),
+    });
+    assert.equal(voiceEphemeralChat.status, 200);
+    const ephemeralChatJson = (await voiceEphemeralChat.json()) as {
+      message?: { toolActions?: Array<{ name: string; status: string }> };
+    };
+    const memAction = ephemeralChatJson.message?.toolActions?.find((a) => a.name === 'memory_extract');
+    assert.equal(memAction?.status, 'blocked');
+
+    // Present in live RAM state during session
+    const liveStateResp = await fetch(`${srv1.baseUrl}/api/state`, { headers: authHeaders });
+    const liveState = (await liveStateResp.json()) as {
+      messages: Array<{ text: string; ephemeral?: boolean; source?: string }>;
+    };
+    assert.ok(liveState.messages.some((m) => m.text.includes('Alfa99') && m.ephemeral === true));
+    assert.ok(liveState.messages.some((m) => m.text === 'Olá desktop persistido'));
+
+    // Absent from SQLite knowledge graph
+    const graphResp = await fetch(`${srv1.baseUrl}/api/memory/graph`, { headers: authHeaders });
+    const graphJson = (await graphResp.json()) as { nodes: Array<{ name: string; summary?: string }> };
+    assert.equal(graphJson.nodes.some((n) => JSON.stringify(n).includes('Alfa99')), false);
+
+    // Absent from openjarvis-store.json on disk & backups
+    const storeFilePath = path.join(dataDir, 'openjarvis-store.json');
+    const diskStoreRaw = fs.readFileSync(storeFilePath, 'utf8');
+    assert.equal(diskStoreRaw.includes('Alfa99'), false);
+    assert.equal(diskStoreRaw.includes('Olá desktop persistido'), true);
+
+    const backupResp = await fetch(`${srv1.baseUrl}/api/backup`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    assert.equal(backupResp.status, 200);
+    const backupInfo = (await backupResp.json()) as { filename: string };
+    const backupRaw = fs.readFileSync(path.join(dataDir, 'backups', backupInfo.filename), 'utf8');
+    assert.equal(backupRaw.includes('Alfa99'), false);
+
+    // Stop server 1 without wiping dataDir, then boot server 2 on the same dataDir
+    await srv1.stop(false);
+
+    srv2 = await startVoiceHttpTestServer(dataDir);
+    const loginResp = await fetch(`${srv2.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-jarvis-token-response': 'bearer' },
+      body: JSON.stringify({ passphrase }),
+    });
+    assert.equal(loginResp.status, 200);
+    const { sessionToken: sessionToken2 } = (await loginResp.json()) as { sessionToken: string };
+    const authHeaders2 = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${sessionToken2}`,
+    };
+
+    // Confirm all 13 Phase 3 voice fields survived full restart in /api/config and /api/voice/status
+    const cfgResp = await fetch(`${srv2.baseUrl}/api/config`, { headers: authHeaders2 });
+    assert.equal(cfgResp.status, 200);
+    const cfgJson = (await cfgResp.json()) as { config: { voice: Record<string, unknown> } };
+    const v = cfgJson.config.voice;
+    assert.equal(v.sttEngine, 'whisper-cpp');
+    assert.equal(v.sttModelId, 'whisper-large-v3-turbo-q5');
+    assert.equal(v.sttLanguageMode, 'auto');
+    assert.equal(v.sttQuality, 'accurate');
+    assert.equal(v.sttDeviceId, 'mic-usb-studio');
+    assert.equal(v.ttsEngine, 'piper');
+    assert.equal(v.ttsModelId, 'piper-en-gb-alba-medium');
+    assert.equal(v.ttsExpressiveness, 0.65);
+    assert.equal(v.sttUseCpuFallback, true);
+    assert.equal(v.ttsUseCpuFallback, true);
+    assert.equal(v.chatterboxEndpoint, 'http://127.0.0.1:8123');
+    assert.equal(v.voiceCloningConsent, true);
+    assert.equal(v.persistTranscripts, false);
+
+    const statusResp = await fetch(`${srv2.baseUrl}/api/voice/status`, { headers: authHeaders2 });
+    assert.equal(statusResp.status, 200);
+    const statusJson = (await statusResp.json()) as { settings: Record<string, unknown> };
+    assert.equal(statusJson.settings.sttEngine, 'whisper-cpp');
+    assert.equal(statusJson.settings.ttsModelId, 'piper-en-gb-alba-medium');
+    assert.equal(statusJson.settings.persistTranscripts, false);
+
+    // Confirm ephemeral voice turn did NOT survive restart, while pre-existing desktop turn DID
+    const stateAfterRestartResp = await fetch(`${srv2.baseUrl}/api/state`, { headers: authHeaders2 });
+    const stateAfterRestart = (await stateAfterRestartResp.json()) as {
+      messages: Array<{ text: string }>;
+    };
+    assert.equal(stateAfterRestart.messages.some((m) => m.text.includes('Alfa99')), false);
+    assert.equal(stateAfterRestart.messages.some((m) => m.text === 'Olá desktop persistido'), true);
+
+    // Re-probe mock Ollama on restarted server & enable persistTranscripts: true -> voice turn MUST persist to disk and survive
+    await fetch(`${srv2.baseUrl}/api/models/ollama/probe`, {
+      method: 'POST',
+      headers: authHeaders2,
+      body: JSON.stringify({ url: mockOllamaUrl }),
+    });
+    const enableResp = await fetch(`${srv2.baseUrl}/api/settings/voice`, {
+      method: 'PUT',
+      headers: authHeaders2,
+      body: JSON.stringify({ persistTranscripts: true }),
+    });
+    assert.equal(enableResp.status, 200);
+
+    const persistedVoiceChat = await fetch(`${srv2.baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: authHeaders2,
+      body: JSON.stringify({
+        text: 'Lembra-te que a minha impressora principal é Prusa MK4',
+        source: 'voice',
+      }),
+    });
+    assert.equal(persistedVoiceChat.status, 200);
+
+    const diskAfterPersist = fs.readFileSync(path.join(dataDir, 'openjarvis-store.json'), 'utf8');
+    assert.equal(diskAfterPersist.includes('Prusa MK4'), true);
+    const graphAfterPersistResp = await fetch(`${srv2.baseUrl}/api/memory/graph`, { headers: authHeaders2 });
+    const graphAfterPersist = (await graphAfterPersistResp.json()) as { nodes: unknown[] };
+    assert.ok(JSON.stringify(graphAfterPersist).includes('Prusa MK4'));
+  } finally {
+    if (srv2) await srv2.stop(true);
+    else await srv1.stop(true);
+    mockOllama.closeAllConnections?.();
+    await new Promise<void>((resolve) => mockOllama.close(() => resolve()));
+  }
+});
+
+test('Voice HTTP integration (M1, M2, B2): ephemeral approvals, cloud consent voice isolation, and cancel requestId validation', async () => {
+  const passphrase = 'VoicePhase312StrongPassphrase!456';
+  const mockNvidia = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => {
+      raw += String(chunk);
+    });
+    req.on('end', () => {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/models' && req.method === 'GET') {
+        res.end(
+          JSON.stringify({
+            data: [
+              {
+                id: 'meta/llama-3.1-8b-instruct',
+                name: 'Llama 3.1 8B Instruct',
+                owned_by: 'meta',
+                supported_endpoints: ['/v1/chat/completions'],
+              },
+            ],
+          })
+        );
+        return;
+      }
+      if (req.url === '/chat/completions' && req.method === 'POST') {
+        const parsed = JSON.parse(raw || '{}') as { messages?: Array<{ role: string; content: string }> };
+        const lastUser = parsed.messages?.filter((m) => m.role === 'user').pop()?.content ?? '';
+        res.end(
+          JSON.stringify({
+            id: 'chatcmpl-mock-m2',
+            choices: [{ index: 0, message: { role: 'assistant', content: `CloudAck: ${lastUser}` }, finish_reason: 'stop' }],
+          })
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: 'Not found' }));
+    });
+  });
+  await new Promise<void>((resolve) => mockNvidia.listen(0, '127.0.0.1', resolve));
+  const nvidiaAddr = mockNvidia.address();
+  assert.ok(nvidiaAddr && typeof nvidiaAddr !== 'string');
+  const mockNvidiaUrl = `http://127.0.0.1:${nvidiaAddr.port}`;
+
+  let srv2: Awaited<ReturnType<typeof startVoiceHttpTestServer>> | null = null;
+  const srv1 = await startVoiceHttpTestServer();
+  const dataDir = srv1.dataDir;
+
+  try {
+    const setupResp = await fetch(`${srv1.baseUrl}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-jarvis-token-response': 'bearer' },
+      body: JSON.stringify({ passphrase }),
+    });
+    assert.equal(setupResp.status, 201);
+    const { sessionToken } = (await setupResp.json()) as { sessionToken: string };
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${sessionToken}`,
+    };
+
+    // B2: validate explicit requestId on STT & TTS cancel endpoints while preserving empty/omitted compatibility
+    for (const cancelPath of ['/api/voice/stt/cancel', '/api/voice/tts/cancel']) {
+      const badCancel = await fetch(`${srv1.baseUrl}${cancelPath}`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ requestId: '../bad' }),
+      });
+      assert.equal(badCancel.status, 400);
+      const badJson = (await badCancel.json()) as { errorCode: string };
+      assert.equal(badJson.errorCode, 'invalid_request_id');
+
+      const omittedCancel = await fetch(`${srv1.baseUrl}${cancelPath}`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({}),
+      });
+      assert.equal(omittedCancel.status, 200);
+
+      const emptyCancel = await fetch(`${srv1.baseUrl}${cancelPath}`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ requestId: '' }),
+      });
+      assert.equal(emptyCancel.status, 200);
+    }
+
+    // Disable voice transcript persistence
+    const disablePersist = await fetch(`${srv1.baseUrl}/api/settings/voice`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ persistTranscripts: false }),
+    });
+    assert.equal(disablePersist.status, 200);
+
+    // M1: Level 2 voice command queues ephemeral approval that functions in RAM but never hits disk
+    const l2Prompt = 'Envia email confidencial SegredoM1Nivel2 para alice@example.com';
+    const l2Resp = await fetch(`${srv1.baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ text: l2Prompt, source: 'voice' }),
+    });
+    assert.equal(l2Resp.status, 200);
+    const l2Json = (await l2Resp.json()) as {
+      message: { source?: string; ephemeral?: boolean };
+      approval: {
+        id: string;
+        level: number;
+        digest: string;
+        ephemeral?: boolean;
+        preview: string;
+        payload: { prompt?: string };
+      };
+    };
+    assert.equal(l2Json.message.source, 'voice');
+    assert.equal(l2Json.message.ephemeral, true);
+    assert.equal(l2Json.approval.level, 2);
+    assert.equal(l2Json.approval.ephemeral, true);
+    assert.equal(l2Json.approval.preview, l2Prompt);
+    assert.equal(l2Json.approval.payload.prompt, l2Prompt);
+
+    // Active-session tamper check & decision lock on Level 2 ephemeral approval
+    const l2TamperResp = await fetch(`${srv1.baseUrl}/api/approvals/${l2Json.approval.id}/decide`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        decision: 'approved',
+        expectedDigest: '0'.repeat(64),
+      }),
+    });
+    assert.equal(l2TamperResp.status, 409);
+    assert.equal(((await l2TamperResp.json()) as { code: string }).code, 'TAMPERED');
+
+    const l2RejectResp = await fetch(`${srv1.baseUrl}/api/approvals/${l2Json.approval.id}/decide`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        decision: 'rejected',
+        expectedDigest: l2Json.approval.digest,
+      }),
+    });
+    assert.equal(l2RejectResp.status, 200);
+    assert.equal(((await l2RejectResp.json()) as { code: string }).code, 'REJECTED');
+
+    const l2ReplayResp = await fetch(`${srv1.baseUrl}/api/approvals/${l2Json.approval.id}/decide`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        decision: 'approved',
+        expectedDigest: l2Json.approval.digest,
+      }),
+    });
+    assert.equal(l2ReplayResp.status, 409);
+    assert.equal(((await l2ReplayResp.json()) as { code: string }).code, 'ALREADY_DECIDED');
+
+    // M1: Level 3 voice command also stays ephemeral and functional in RAM
+    const l3Prompt = 'Apagar tudo pasta secreta SegredoM1Nivel3';
+    const l3Resp = await fetch(`${srv1.baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ text: l3Prompt, source: 'voice' }),
+    });
+    assert.equal(l3Resp.status, 200);
+    const l3Json = (await l3Resp.json()) as {
+      approval: { id: string; level: number; digest: string; ephemeral?: boolean };
+    };
+    assert.equal(l3Json.approval.level, 3);
+    assert.equal(l3Json.approval.ephemeral, true);
+
+    const l3ApproveResp = await fetch(`${srv1.baseUrl}/api/approvals/${l3Json.approval.id}/decide`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        decision: 'approved',
+        expectedDigest: l3Json.approval.digest,
+      }),
+    });
+    assert.equal(l3ApproveResp.status, 501);
+    assert.equal(((await l3ApproveResp.json()) as { code: string }).code, 'APPROVED_UNSUPPORTED');
+
+    const l3DuplicateResp = await fetch(`${srv1.baseUrl}/api/approvals/${l3Json.approval.id}/decide`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        decision: 'approved',
+        expectedDigest: l3Json.approval.digest,
+      }),
+    });
+    assert.equal(l3DuplicateResp.status, 409);
+    assert.equal(((await l3DuplicateResp.json()) as { code: string }).code, 'ALREADY_DECIDED');
+
+    // Non-voice Level 2 approval must continue persisting normally
+    const desktopApprovalPrompt = 'Envia email DesktopPersistidoM1 para bob@example.com';
+    const desktopApprovalResp = await fetch(`${srv1.baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ text: desktopApprovalPrompt, source: 'desktop' }),
+    });
+    assert.equal(desktopApprovalResp.status, 200);
+    const desktopApprovalJson = (await desktopApprovalResp.json()) as {
+      approval: { id: string; ephemeral?: boolean };
+    };
+    assert.notEqual(desktopApprovalJson.approval.ephemeral, true);
+
+    // M2: Configure mock NVIDIA cloud provider with requireSensitiveConsent: true
+    const secretRes = await fetch(`${srv1.baseUrl}/api/config/secrets`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ key: 'nvidiaApiKey', value: 'nvapi-mock-phase312' }),
+    });
+    assert.equal(secretRes.status, 200);
+
+    const setBaseUrlRes = await fetch(`${srv1.baseUrl}/api/models/config`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ nvidiaBaseUrl: mockNvidiaUrl }),
+    });
+    assert.equal(setBaseUrlRes.status, 200);
+
+    const discoverRes = await fetch(`${srv1.baseUrl}/api/ai/providers/nvidia/models`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    assert.equal(discoverRes.status, 200);
+
+    const cloudCfgRes = await fetch(`${srv1.baseUrl}/api/models/config`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        selectionMode: 'manual',
+        manualProvider: 'nvidia',
+        manualModelId: 'nvidia:meta/llama-3.1-8b-instruct',
+        cloudEnabled: true,
+        requireSensitiveConsent: true,
+        preferLocal: false,
+      }),
+    });
+    assert.equal(cloudCfgRes.status, 200);
+
+    // Voice turn triggering cloud consent challenge -> 409 + ephemeral challenge message
+    const voiceCloudPrompt = 'Analisa a minha password SegredoM2CloudVoice e lembra-te disto';
+    const voiceConsentChallengeResp = await fetch(`${srv1.baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ text: voiceCloudPrompt, source: 'voice' }),
+    });
+    assert.equal(voiceConsentChallengeResp.status, 403);
+    const challengeJson = (await voiceConsentChallengeResp.json()) as {
+      code: string;
+      consentChallenge?: { consentToken: string };
+      message?: { source?: string; ephemeral?: boolean };
+    };
+    assert.equal(challengeJson.code, 'CONSENT_REQUIRED');
+    assert.ok(challengeJson.consentChallenge?.consentToken);
+    assert.equal(challengeJson.message?.source, 'voice');
+    assert.equal(challengeJson.message?.ephemeral, true);
+
+    // Re-send preserving source: 'voice' + consentToken -> succeeds, remains ephemeral, blocks memory extraction
+    const voiceConsentedResp = await fetch(`${srv1.baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        text: voiceCloudPrompt,
+        source: 'voice',
+        consentToken: challengeJson.consentChallenge.consentToken,
+      }),
+    });
+    assert.equal(voiceConsentedResp.status, 200);
+    const voiceConsentedJson = (await voiceConsentedResp.json()) as {
+      message?: {
+        source?: string;
+        ephemeral?: boolean;
+        text?: string;
+        toolActions?: Array<{ name: string; status: string }>;
+      };
+    };
+    assert.equal(voiceConsentedJson.message?.source, 'voice');
+    assert.equal(voiceConsentedJson.message?.ephemeral, true);
+    assert.match(voiceConsentedJson.message?.text ?? '', /CloudAck:/);
+    assert.equal(
+      voiceConsentedJson.message?.toolActions?.find((a) => a.name === 'memory_extract')?.status,
+      'blocked'
+    );
+
+    // Desktop cloud-consent turn MUST persist to disk as usual
+    const desktopCloudPrompt = 'Analisa a minha password DesktopCloudPersistidoM2';
+    const desktopChallengeResp = await fetch(`${srv1.baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ text: desktopCloudPrompt, source: 'desktop' }),
+    });
+    assert.equal(desktopChallengeResp.status, 403);
+    const desktopChallengeJson = (await desktopChallengeResp.json()) as {
+      consentChallenge: { consentToken: string };
+    };
+    const desktopConsentedResp = await fetch(`${srv1.baseUrl}/api/chat`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        text: desktopCloudPrompt,
+        source: 'desktop',
+        consentToken: desktopChallengeJson.consentChallenge.consentToken,
+      }),
+    });
+    assert.equal(desktopConsentedResp.status, 200);
+
+    // Create backup and inspect disk store, backup, memory graph, and audit logs for zero leakage
+    const backupResp = await fetch(`${srv1.baseUrl}/api/backup`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    assert.equal(backupResp.status, 200);
+    const backupInfo = (await backupResp.json()) as { filename: string };
+
+    const diskStoreRaw = fs.readFileSync(path.join(dataDir, 'openjarvis-store.json'), 'utf8');
+    const backupRaw = fs.readFileSync(path.join(dataDir, 'backups', backupInfo.filename), 'utf8');
+    const graphResp = await fetch(`${srv1.baseUrl}/api/memory/graph`, { headers: authHeaders });
+    const graphRaw = await graphResp.text();
+    const auditResp = await fetch(`${srv1.baseUrl}/api/audit`, { headers: authHeaders });
+    const auditRaw = await auditResp.text();
+
+    for (const secretMarker of ['SegredoM1Nivel2', 'SegredoM1Nivel3', 'SegredoM2CloudVoice']) {
+      assert.equal(diskStoreRaw.includes(secretMarker), false, `${secretMarker} leaked into openjarvis-store.json`);
+      assert.equal(backupRaw.includes(secretMarker), false, `${secretMarker} leaked into backup`);
+      assert.equal(graphRaw.includes(secretMarker), false, `${secretMarker} leaked into SQLite knowledge graph`);
+      assert.equal(auditRaw.includes(secretMarker), false, `${secretMarker} leaked into audit log`);
+    }
+    assert.equal(diskStoreRaw.includes('DesktopPersistidoM1'), true);
+    assert.equal(backupRaw.includes('DesktopPersistidoM1'), true);
+    assert.equal(diskStoreRaw.includes('DesktopCloudPersistidoM2'), true);
+
+    // Restart server on same dataDir -> ephemeral approval IDs cannot survive or execute
+    await srv1.stop(false);
+    srv2 = await startVoiceHttpTestServer(dataDir);
+
+    const loginResp = await fetch(`${srv2.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-jarvis-token-response': 'bearer' },
+      body: JSON.stringify({ passphrase }),
+    });
+    assert.equal(loginResp.status, 200);
+    const { sessionToken: sessionToken2 } = (await loginResp.json()) as { sessionToken: string };
+    const authHeaders2 = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${sessionToken2}`,
+    };
+
+    const stateAfterRestartResp = await fetch(`${srv2.baseUrl}/api/state`, { headers: authHeaders2 });
+    const stateAfterRestart = (await stateAfterRestartResp.json()) as {
+      approvals: Array<{ id: string; preview: string }>;
+      messages: Array<{ text: string }>;
+    };
+    assert.equal(stateAfterRestart.approvals.some((a) => a.id === l2Json.approval.id), false);
+    assert.equal(stateAfterRestart.approvals.some((a) => a.id === l3Json.approval.id), false);
+    assert.equal(stateAfterRestart.approvals.some((a) => a.id === desktopApprovalJson.approval.id), true);
+    assert.equal(stateAfterRestart.messages.some((m) => m.text.includes('SegredoM2CloudVoice')), false);
+    assert.equal(stateAfterRestart.messages.some((m) => m.text.includes('DesktopCloudPersistidoM2')), true);
+
+    // Old ephemeral approval IDs must return 404 after restart
+    for (const oldApprovalId of [l2Json.approval.id, l3Json.approval.id]) {
+      const oldDecide: Response = await fetch(`${srv2.baseUrl}/api/approvals/${oldApprovalId}/decide`, {
+        method: 'POST',
+        headers: authHeaders2,
+        body: JSON.stringify({ decision: 'approved' }),
+      });
+      assert.equal(oldDecide.status, 404);
+    }
+  } finally {
+    if (srv2) await srv2.stop(true);
+    else await srv1.stop(true);
+    mockNvidia.closeAllConnections?.();
+    await new Promise<void>((resolve) => mockNvidia.close(() => resolve()));
+  }
+});
+

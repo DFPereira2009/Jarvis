@@ -4,12 +4,14 @@ import {
   ExternalLink,
   Globe,
   Link2,
+  Mic,
   RefreshCw,
   Send,
   ShieldAlert,
   ShieldCheck,
   Square,
   Unlink,
+  VolumeX,
   X,
 } from 'lucide-react';
 import type {
@@ -42,6 +44,8 @@ export interface ChatConsentChallengeState {
   expiresAt: string;
   sensitiveCategories: string[];
   reason: string;
+  source?: 'desktop' | 'voice' | 'android';
+  agentId?: string;
   browserContext?: PendingBrowserPageContext;
 }
 
@@ -74,6 +78,11 @@ interface ChatViewProps {
   onCancel: () => void;
   onRetryLast: () => Promise<void>;
   onOpenInBrowser: (url: string) => void;
+  voiceState?: string;
+  voiceNotice?: string | null;
+  onStartVoice?: (mode: 'ptt' | 'continuous') => void;
+  onStopVoice?: () => void;
+  onStopSpeaking?: () => void;
 }
 
 export function formatElapsedSeconds(elapsedMs: number): string {
@@ -109,6 +118,11 @@ export function ChatView({
   onCancel,
   onRetryLast,
   onOpenInBrowser,
+  voiceState = 'IDLE',
+  voiceNotice = null,
+  onStartVoice,
+  onStopVoice,
+  onStopSpeaking,
 }: ChatViewProps) {
   const [draft, setDraft] = useState('');
   const [elapsedMs, setElapsedMs] = useState(0);
@@ -735,7 +749,37 @@ export function ChatView({
           </div>
         )}
 
+        {voiceNotice && (
+          <div className="mb-2 rounded-lg border border-amber-400/35 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200">
+            {voiceNotice}
+          </div>
+        )}
         <form onSubmit={(e) => void handleSubmit(e)} className="flex items-end gap-2">
+          {onStartVoice && onStopVoice && (
+            <button
+              type="button"
+              disabled={state.voiceSettings.micKilled}
+              onClick={() => (voiceState === 'LISTENING' ? onStopVoice() : onStartVoice('ptt'))}
+              aria-label={voiceState === 'LISTENING' ? 'Parar microfone' : 'Falar com o Jarvis'}
+              className={`inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border transition-colors ${
+                voiceState === 'LISTENING'
+                  ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-300'
+                  : 'border-slate-300/80 bg-white text-slate-700 hover:border-sky-400 dark:border-sky-200/15 dark:bg-slate-900 dark:text-sky-200'
+              } disabled:opacity-40`}
+            >
+              {voiceState === 'LISTENING' ? <Square className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+            </button>
+          )}
+          {voiceState === 'SPEAKING' && onStopSpeaking && (
+            <button
+              type="button"
+              onClick={onStopSpeaking}
+              aria-label="Interromper fala do Jarvis"
+              className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-amber-400/50 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30"
+            >
+              <VolumeX className="h-4 w-4" />
+            </button>
+          )}
           <textarea
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
@@ -747,9 +791,13 @@ export function ChatView({
             }}
             rows={2}
             placeholder={
-              browserContext
-                ? 'Ask a question about the attached webpage...'
-                : `Message ${activeAgentName}... (Shift+Enter for new line)`
+              voiceState === 'LISTENING'
+                ? 'A ouvir... clique novamente para terminar e transcrever.'
+                : voiceState === 'PROCESSING'
+                  ? 'A transcrever áudio offline...'
+                  : browserContext
+                    ? 'Ask a question about the attached webpage...'
+                    : `Message ${activeAgentName}... (Shift+Enter for new line)`
             }
             className="flex-1 resize-none rounded-xl border border-slate-300/80 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-sky-400 focus:outline-none dark:border-sky-200/15 dark:bg-slate-900 dark:text-slate-100"
           />

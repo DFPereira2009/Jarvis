@@ -23,12 +23,22 @@ import type { ClientConfigSnapshot, SettingSourceStatus, SupportedLanguage } fro
 import type { AppUpdateState, JarvisBrowserState, JarvisSearchEngine, OpenJarvisState, PermissionLevel } from '../shared/types';
 import { formatPermissionLabel } from '../shared/core';
 import { apiFetch } from '../utils/apiClient';
+import { submitVoiceSettingsPatch } from '../utils/voiceSettingsUpdate';
 import { UpdatesPanel } from './UpdatesPanel';
+import { VoiceSettingsPanel } from './VoiceSettingsPanel';
+import type { AudioInputDeviceOption } from '../hooks/useVoiceEngine';
 
 interface SettingsViewProps {
   state: OpenJarvisState;
   configSnapshot: ClientConfigSnapshot | null;
   availableVoices: SpeechSynthesisVoice[];
+  audioDevices?: AudioInputDeviceOption[];
+  onRefreshAudioDevices?: () => Promise<AudioInputDeviceOption[]>;
+  onTestSpeak?: (text: string) => void;
+  onStopSpeaking?: () => void;
+  onTranscribeFile?: (file: File) => Promise<{ ok: boolean; text: string; error?: string }>;
+  onCancelTranscription?: () => void;
+  isSpeaking?: boolean;
   onRefresh: () => Promise<void>;
   onRefreshConfig: () => Promise<void>;
   onOpenWizard: () => void;
@@ -83,6 +93,13 @@ export function SettingsView({
   state,
   configSnapshot,
   availableVoices,
+  audioDevices,
+  onRefreshAudioDevices,
+  onTestSpeak,
+  onStopSpeaking,
+  onTranscribeFile,
+  onCancelTranscription,
+  isSpeaking,
   onRefresh,
   onRefreshConfig,
   onOpenWizard,
@@ -175,23 +192,15 @@ export function SettingsView({
   };
 
   const updateVoice = async (patch: Record<string, unknown>) => {
-    await apiFetch('/api/settings/voice', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
+    const result = await submitVoiceSettingsPatch(patch, {
+      fetchFn: apiFetch,
+      onRefresh,
+      onRefreshConfig,
     });
-    if (cfg) {
-      await apiFetch('/api/config', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          patch: { voice: { ...cfg.voice, ...patch } },
-          overrideKeys: Object.keys(patch).map((k) => `voice.${k}`),
-        }),
-      });
+    if (!result.ok) {
+      setNotice({ text: result.error || 'Falha ao guardar definições de voz.', tone: 'rose' });
     }
-    await onRefresh();
-    await onRefreshConfig();
+    return result;
   };
 
   const updateAppearance = async (patch: Record<string, unknown>) => {
@@ -504,7 +513,6 @@ export function SettingsView({
                         language: lang,
                         region: { ...(cfg?.region ?? {}), locale: lang },
                         voice: {
-                          ...(cfg?.voice ?? {}),
                           language: lang === 'pt-PT' ? 'pt-PT' : 'en-GB',
                         },
                       },
@@ -802,106 +810,19 @@ export function SettingsView({
 
       {/* Voice Settings */}
       {subTab === 'voice' && (
-        <section className="max-w-2xl space-y-4 rounded-xl border border-slate-800/80 bg-[#0B111C] p-5">
-          <h2 className="font-display text-base font-semibold text-slate-100">
-            Voice Engine Configuration
-          </h2>
-          {sw && (
-            <p className="text-xs text-slate-400">
-              {sw.voice.speechRecognitionNote}
-            </p>
-          )}
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <label className="block space-y-1 text-xs text-slate-400">
-              <span>Voice Language</span>
-              <select
-                value={state.voiceSettings.language}
-                onChange={(e) => void updateVoice({ language: e.target.value })}
-                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-100"
-              >
-                <option value="en-GB">English (UK) · en-GB</option>
-                <option value="pt-PT">Português (Portugal) · pt-PT</option>
-              </select>
-            </label>
-            <label className="block space-y-1 text-xs text-slate-400">
-              <span>Wake Word</span>
-              <input
-                type="text"
-                value={state.voiceSettings.wakeWord}
-                onChange={(e) => void updateVoice({ wakeWord: e.target.value })}
-                className="w-full rounded-lg border border-slate-700 bg-[#06090F] px-3 py-2 text-xs text-slate-100"
-              />
-            </label>
-            <label className="block space-y-1 text-xs text-slate-400 sm:col-span-2">
-              <span>TTS Voice</span>
-              <select
-                value={state.voiceSettings.voiceName}
-                onChange={(e) => void updateVoice({ voiceName: e.target.value })}
-                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-100"
-              >
-                <option value="default">Auto-select system voice matching language</option>
-                {availableVoices.map((v) => (
-                  <option key={v.name} value={v.name}>
-                    {v.name} ({v.lang})
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="block space-y-1 text-xs text-slate-400">
-              <span>Speech Rate ({state.voiceSettings.rate.toFixed(2)}×)</span>
-              <input
-                type="range"
-                min={0.7}
-                max={1.4}
-                step={0.05}
-                value={state.voiceSettings.rate}
-                onChange={(e) => void updateVoice({ rate: Number(e.target.value) })}
-                className="w-full accent-cyan-400"
-              />
-            </label>
-            <label className="block space-y-1 text-xs text-slate-400">
-              <span>Pitch ({state.voiceSettings.pitch.toFixed(2)})</span>
-              <input
-                type="range"
-                min={0.7}
-                max={1.3}
-                step={0.05}
-                value={state.voiceSettings.pitch}
-                onChange={(e) => void updateVoice({ pitch: Number(e.target.value) })}
-                className="w-full accent-cyan-400"
-              />
-            </label>
-          </div>
-          <div className="space-y-2 border-t border-slate-800/70 pt-3 text-xs text-slate-200">
-            <label className="flex items-center justify-between gap-3">
-              <span>Continuous listening (instant kill switch always active)</span>
-              <input
-                type="checkbox"
-                checked={state.voiceSettings.continuousListening}
-                onChange={(e) => void updateVoice({ continuousListening: e.target.checked })}
-                className="h-4 w-4 accent-cyan-400"
-              />
-            </label>
-            <label className="flex items-center justify-between gap-3">
-              <span>Spoken confirmations for assistant replies</span>
-              <input
-                type="checkbox"
-                checked={state.voiceSettings.spokenConfirmations}
-                onChange={(e) => void updateVoice({ spokenConfirmations: e.target.checked })}
-                className="h-4 w-4 accent-cyan-400"
-              />
-            </label>
-            <label className="flex items-center justify-between gap-3">
-              <span>Allow remote microphone from paired companion device</span>
-              <input
-                type="checkbox"
-                checked={state.voiceSettings.remoteMicEnabled}
-                onChange={(e) => void updateVoice({ remoteMicEnabled: e.target.checked })}
-                className="h-4 w-4 accent-cyan-400"
-              />
-            </label>
-          </div>
-        </section>
+        <VoiceSettingsPanel
+          state={state}
+          sw={sw}
+          availableVoices={availableVoices}
+          audioDevices={audioDevices}
+          onRefreshAudioDevices={onRefreshAudioDevices}
+          onUpdateVoice={updateVoice}
+          onTestSpeak={onTestSpeak}
+          onStopSpeaking={onStopSpeaking}
+          onTranscribeFile={onTranscribeFile}
+          onCancelTranscription={onCancelTranscription}
+          isSpeaking={isSpeaking}
+        />
       )}
 
       {/* Storage Paths, Export / Import & Reset */}

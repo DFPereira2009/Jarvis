@@ -9,17 +9,45 @@ export interface ProviderCapabilities {
   customEndpoint: boolean;
 }
 
+export interface ProviderImageInput {
+  base64: string;
+  mimeType: string;
+}
+
 export interface ProviderCompletionRequest {
   modelId: string;
   systemPrompt?: string;
   userPrompt: string;
   history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+  images?: ProviderImageInput[];
   temperature?: number;
   maxTokens?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
   stream?: boolean;
   onToken?: (chunk: string) => void;
+}
+
+export function buildOpenAiCompatibleUserContent(
+  text: string,
+  images?: ProviderImageInput[]
+): string | Array<{ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }> {
+  const validImages = (images ?? []).filter(
+    (img) => img && typeof img.base64 === 'string' && img.base64.trim().length > 0
+  );
+  if (validImages.length === 0) return text;
+  const parts: Array<{ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }> = [
+    { type: 'text', text },
+  ];
+  for (const img of validImages) {
+    const cleanBase64 = img.base64.replace(/^data:[^;]+;base64,/i, '').trim();
+    const safeMime = img.mimeType === 'image/png' ? 'image/png' : img.mimeType === 'image/webp' ? 'image/webp' : 'image/jpeg';
+    parts.push({
+      type: 'image_url',
+      image_url: { url: `data:${safeMime};base64,${cleanBase64}` },
+    });
+  }
+  return parts;
 }
 
 export type ProviderCompletionResult =

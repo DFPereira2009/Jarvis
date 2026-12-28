@@ -35,6 +35,11 @@ export type WorkspaceTab =
   | 'recorder'
   | 'research'
   | 'devices'
+  | 'workspace'
+  | 'projects'
+  | 'calendar'
+  | 'content'
+  | 'inbox'
   | 'integrations'
   | 'settings';
 
@@ -426,6 +431,7 @@ export interface ChatMessage {
   agentId?: string;
   agentName?: string;
   source?: 'desktop' | 'android' | 'voice';
+  ephemeral?: boolean;
   routing?: RoutingDecision;
   approvalId?: string;
   attachmentName?: string;
@@ -650,6 +656,7 @@ export interface ApprovalRequest {
   createdAt: string;
   expiresAt?: string;
   digest?: string;
+  ephemeral?: boolean;
   status: 'pending' | 'approved' | 'rejected' | 'expired' | 'cancelled' | 'revoked';
   executionStatus?: ApprovalExecutionStatus;
   executionResult?: string;
@@ -1145,6 +1152,20 @@ export interface VoiceSettings {
   spokenConfirmations: boolean;
   remoteMicEnabled: boolean;
   micKilled: boolean;
+  // Phase 3 offline STT/TTS optional extensions (preserving existing defaults)
+  sttEngine?: 'web-speech' | 'whisper-cpp' | 'sherpa-onnx';
+  sttModelId?: string;
+  sttLanguageMode?: 'manual' | 'auto';
+  sttQuality?: 'fast' | 'balanced' | 'accurate';
+  sttDeviceId?: string;
+  ttsEngine?: 'web-speech' | 'piper' | 'chatterbox-local' | 'espeak';
+  ttsModelId?: string;
+  ttsExpressiveness?: number;
+  sttUseCpuFallback?: boolean;
+  ttsUseCpuFallback?: boolean;
+  chatterboxEndpoint?: string;
+  voiceCloningConsent?: boolean;
+  persistTranscripts?: boolean;
 }
 
 export interface AppearanceSettings {
@@ -2263,6 +2284,20 @@ export interface JarvisDesktopBridge {
   onRecorderStateChange?: (
     cb: (state: import('./screenRecorder').ScreenRecorderState) => void
   ) => () => void;
+  // Phase 4 Browser Automation (grant-authorized IPC)
+  browserCaptureViewport?: (options?: Record<string, unknown>) => Promise<import('./browserAgentTypes').BrowserCaptureResult>;
+  browserAutomateAction?: (
+    action: Record<string, unknown>,
+    target: Record<string, unknown>,
+    authGrant?: Record<string, unknown>
+  ) => Promise<import('./browserAgentTypes').BrowserActionExecutionResult>;
+  browserAutomateEmergencyStop?: (
+    engaged: boolean,
+    reason?: string,
+    recoveryGrant?: Record<string, unknown>
+  ) => Promise<{ ok: boolean; error?: string; status?: Record<string, unknown> }>;
+  browserAutomateStatus?: () => Promise<{ ok: boolean; status?: Record<string, unknown>; error?: string }>;
+  desktopAutomationStatus?: () => Promise<{ ok: boolean; status?: import('./browserAgentTypes').DesktopAutomationStatus }>;
 }
 
 export type OllamaDesktopRuntimeStatus =

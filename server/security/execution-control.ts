@@ -29,6 +29,7 @@ export class ExecutionControlManager {
   private readonly activeOps = new Map<string, ActiveOperation>();
   private readonly runningWorkflowIds = new Set<string>();
   private preStopPausedWorkflowIds = new Set<string>();
+  private readonly emergencyStopListeners = new Set<(engaged: boolean, reason?: string) => void>();
 
   constructor(initialEmergencyStop = false) {
     if (initialEmergencyStop) {
@@ -37,6 +38,23 @@ export class ExecutionControlManager {
       this.engagedAt = new Date().toISOString();
       this.engagedBy = 'persisted-state';
       this.reason = 'Restored active emergency-stop state from disk.';
+    }
+  }
+
+  public onEmergencyStopChange(listener: (engaged: boolean, reason?: string) => void): () => void {
+    this.emergencyStopListeners.add(listener);
+    return () => {
+      this.emergencyStopListeners.delete(listener);
+    };
+  }
+
+  private notifyEmergencyStopListeners(engaged: boolean, reason?: string): void {
+    for (const listener of this.emergencyStopListeners) {
+      try {
+        listener(engaged, reason);
+      } catch {
+        // Never allow a listener error to block emergency stop
+      }
     }
   }
 
@@ -71,6 +89,7 @@ export class ExecutionControlManager {
     this.engagedBy = params.actor;
     this.reason = params.reason ?? 'Emergency stop engaged by user control.';
 
+    this.notifyEmergencyStopListeners(true, this.reason);
     const abortedCount = this.cancelAllOperations(this.reason);
     return { abortedCount, status: this.getStatus() };
   }
@@ -94,6 +113,7 @@ export class ExecutionControlManager {
     this.engagedBy = null;
     this.reason = null;
     this.preStopPausedWorkflowIds.clear();
+    this.notifyEmergencyStopListeners(false);
 
     return {
       ok: true,

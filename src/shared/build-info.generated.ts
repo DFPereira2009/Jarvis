@@ -8,7 +8,7 @@ export interface GeneratedBuildInfo {
 
 export const GENERATED_BUILD_INFO: GeneratedBuildInfo = {
   version: "1.4.0",
-  buildId: "1.4.0-8c8ba345c7",
-  builtAt: "2026-12-27T12:24:24.206Z",
+  buildId: "1.4.0-d705277e6f",
+  builtAt: "2026-12-28T17:13:55.438Z",
   gitSha: null,
 } as const;

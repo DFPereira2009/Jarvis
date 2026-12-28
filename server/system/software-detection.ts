@@ -2,6 +2,11 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import {
+  classifyEspeakHelpOutput,
+  classifyPiperHelpOutput,
+  classifyWhisperHelpOutput,
+} from '../../src/shared/voiceCatalog';
 import type { ExecRunner } from './hardware-detection';
 
 const execFileAsync = promisify(execFile);
@@ -202,6 +207,21 @@ export async function probeOllamaRuntime(
   };
 }
 
+async function verifyCliHelp(
+  execPath: string | null,
+  classifier: (text: string) => { compatible: boolean },
+  exec: ExecRunner
+): Promise<boolean> {
+  if (!execPath) return false;
+  try {
+    const { stdout, stderr } = await exec(execPath, ['--help'], 2500);
+    return classifier(`${stdout ?? ''}\n${stderr ?? ''}`).compatible;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return classifier(msg).compatible;
+  }
+}
+
 export async function detectVoiceCapabilities(options: {
   platform?: NodeJS.Platform;
   execRunner?: ExecRunner;
@@ -223,26 +243,50 @@ export async function detectVoiceCapabilities(options: {
       label: 'macOS Speech Synthesis',
       available: Boolean(sayPath),
     });
-  } else {
-    const espeak = await findExecutable(['espeak-ng', 'espeak'], platform, exec);
-    const piper = await findExecutable(['piper'], platform, exec);
+  }
+
+  const [whisperBin, piperBin, espeakBin] = await Promise.all([
+    findExecutable(['whisper-cli', 'whisper-cpp'], platform, exec),
+    findExecutable(['piper'], platform, exec),
+    findExecutable(['espeak-ng', 'espeak'], platform, exec),
+  ]);
+
+  const [whisperCompatible, piperCompatible, espeakCompatible] = await Promise.all([
+    verifyCliHelp(whisperBin, classifyWhisperHelpOutput, exec),
+    verifyCliHelp(piperBin, classifyPiperHelpOutput, exec),
+    verifyCliHelp(espeakBin, classifyEspeakHelpOutput, exec),
+  ]);
+
+  if (platform !== 'win32' && platform !== 'darwin') {
     osTtsEngines.push(
-      { id: 'piper', label: 'Piper Local Neural TTS', available: Boolean(piper) },
-      { id: 'espeak', label: 'eSpeak / eSpeak-NG', available: Boolean(espeak) }
+      { id: 'piper', label: 'Piper Local Neural TTS', available: piperCompatible },
+      { id: 'espeak', label: 'eSpeak / eSpeak-NG', available: espeakCompatible }
     );
   }
 
-  const whisper = await findExecutable(['whisper', 'whisper-cli', 'faster-whisper'], platform, exec);
   osTtsEngines.push({
     id: 'local-whisper',
-    label: 'Local Whisper CLI STT',
-    available: Boolean(whisper),
+    label: 'Local Whisper.cpp CLI STT',
+    available: whisperCompatible,
   });
+
+  osTtsEngines.push({
+    id: 'sherpa-onnx',
+    label: 'Sherpa-ONNX Local STT (Em preparação — desativado)',
+    available: false,
+  });
+
+  if (platform === 'win32' || platform === 'darwin') {
+    osTtsEngines.push(
+      { id: 'piper', label: 'Piper Local Neural TTS', available: piperCompatible },
+      { id: 'espeak', label: 'eSpeak / eSpeak-NG', available: espeakCompatible }
+    );
+  }
 
   return {
     speechSynthesisSupportedInRenderer: true,
     speechRecognitionNote:
-      'Browser/Electron Web Speech API is available when supported by the host OS microphone permissions; Whisper local CLI is optional.',
+      'Browser/Electron Web Speech API is available when supported by the host OS microphone permissions; offline Whisper.cpp (WAV 16 kHz mono) and Piper (rhasspy/piper ou piper1-gpl via stdin) are managed in Settings -> Voice. Sherpa-ONNX is currently disabled.',
     osTtsEngines,
   };
 }

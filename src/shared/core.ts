@@ -401,6 +401,23 @@ export function selectModelRoute(
           estimatedVramGb: manualModel.vramRequiredGb,
         };
       }
+      if (options.hasImage && !manualModel.supportsVision) {
+        return {
+          provider: 'blocked',
+          providerId: 'ollama',
+          modelId: manualModel.id,
+          modelName: manualModel.name,
+          complexity: 'vision',
+          selectionMode: 'manual',
+          errorCode: 'policy_blocked',
+          executionTier: 'unavailable',
+          fallbackApplied: false,
+          reason: `Manually selected local model "${manualModel.name}" is text-only and cannot process screenshots/images.`,
+          requiresConsent: false,
+          sensitiveDetected,
+          estimatedVramGb: 0,
+        };
+      }
       const estimate = estimateModelMemoryRequirement(
         manualModel,
         {
@@ -504,6 +521,23 @@ export function selectModelRoute(
 
   if (preferred) {
     if (preferred.provider === 'ollama' && preferred.installed) {
+      if (options.hasImage && !preferred.supportsVision) {
+        return {
+          provider: 'blocked',
+          providerId: 'ollama',
+          modelId: preferred.id,
+          modelName: preferred.name,
+          complexity: 'vision',
+          selectionMode: 'auto',
+          errorCode: 'policy_blocked',
+          executionTier: 'unavailable',
+          fallbackApplied: false,
+          reason: `Local model "${preferred.name}" is text-only and cannot process screenshot/image inputs. Select a vision-capable model (e.g. qwen2.5-vl:7b, qwen3-vl:8b, llava:7b).`,
+          requiresConsent: false,
+          sensitiveDetected,
+          estimatedVramGb: 0,
+        };
+      }
       const estimate = estimateModelMemoryRequirement(
         preferred,
         {

@@ -21,6 +21,23 @@ import {
 import { ConfigManager } from './server/config/config-manager';
 import { ALLOWED_LANGUAGES, type JarvisConfig } from './server/config/config-schema';
 import { detectLocalLanIpv4Addresses, detectPrimaryHostHint } from './server/system/environment';
+import { VoiceModelManager } from './server/voice/voice-model-manager';
+import { VoiceService } from './server/voice/voice-service';
+import { registerExpansionRoutes } from './server/expansion-routes';
+import {
+  STT_REQUEST_LANGUAGES,
+  getDefaultTtsModelForLanguage,
+  sanitizeAudioMimeType,
+  validateLocalLoopbackUrl,
+  validateVoiceModelForEngine,
+  validateVoiceModelId,
+  validateVoiceRequestId,
+  type SttEngineId,
+  type SttLanguageMode,
+  type SttQualityProfile,
+  type TtsEngineId,
+  type VoiceLanguageCode,
+} from './src/shared/voiceCatalog';
 import { CURRENT_SCHEMA_VERSION, MemoryDatabase, deriveProjectKey, hydrateInitialGraphFromState } from './server/memory/db';
 import { KnowledgeGraphStore, normalizeRelationshipType } from './server/memory/graph';
 import {
@@ -433,6 +450,18 @@ const ollamaModelManager = new OllamaModelManager({
   },
 });
 
+const voiceModelManager = new VoiceModelManager({
+  modelsDir: STORAGE_LAYOUT.modelsDir,
+  onJobUpdate: (job) => {
+    broadcast('voice:download', job);
+  },
+});
+
+const voiceService = new VoiceService({
+  cacheDir: STORAGE_LAYOUT.cacheDir,
+  modelManager: voiceModelManager,
+});
+
 const toolRunner = new ToolExecutionRunner({
   store,
   control: executionControl,
@@ -524,6 +553,19 @@ function syncStoreWithConfig(cfg: JarvisConfig): void {
     draft.voiceSettings.spokenConfirmations = cfg.voice.spokenConfirmations;
     draft.voiceSettings.remoteMicEnabled = cfg.voice.remoteMicEnabled;
     draft.voiceSettings.micKilled = cfg.voice.micKilled;
+    if (cfg.voice.sttEngine !== undefined) draft.voiceSettings.sttEngine = cfg.voice.sttEngine;
+    if (cfg.voice.sttModelId !== undefined) draft.voiceSettings.sttModelId = cfg.voice.sttModelId;
+    if (cfg.voice.sttLanguageMode !== undefined) draft.voiceSettings.sttLanguageMode = cfg.voice.sttLanguageMode;
+    if (cfg.voice.sttQuality !== undefined) draft.voiceSettings.sttQuality = cfg.voice.sttQuality;
+    if (cfg.voice.sttDeviceId !== undefined) draft.voiceSettings.sttDeviceId = cfg.voice.sttDeviceId;
+    if (cfg.voice.ttsEngine !== undefined) draft.voiceSettings.ttsEngine = cfg.voice.ttsEngine;
+    if (cfg.voice.ttsModelId !== undefined) draft.voiceSettings.ttsModelId = cfg.voice.ttsModelId;
+    if (cfg.voice.ttsExpressiveness !== undefined) draft.voiceSettings.ttsExpressiveness = cfg.voice.ttsExpressiveness;
+    if (cfg.voice.sttUseCpuFallback !== undefined) draft.voiceSettings.sttUseCpuFallback = cfg.voice.sttUseCpuFallback;
+    if (cfg.voice.ttsUseCpuFallback !== undefined) draft.voiceSettings.ttsUseCpuFallback = cfg.voice.ttsUseCpuFallback;
+    if (cfg.voice.chatterboxEndpoint !== undefined) draft.voiceSettings.chatterboxEndpoint = cfg.voice.chatterboxEndpoint;
+    if (cfg.voice.voiceCloningConsent !== undefined) draft.voiceSettings.voiceCloningConsent = cfg.voice.voiceCloningConsent;
+    if (cfg.voice.persistTranscripts !== undefined) draft.voiceSettings.persistTranscripts = cfg.voice.persistTranscripts;
 
     draft.routingConfig.preferLocal = cfg.ai.preferLocal;
     draft.routingConfig.cloudEnabled = cfg.ai.cloudEnabled;
@@ -841,6 +883,29 @@ function requireExternalIntegrationsAuth(req: AuthenticatedRequest, res: express
   }
   return true;
 }
+
+const expansionHandles = registerExpansionRoutes({
+  app,
+  dataDir: STORAGE_LAYOUT.root,
+  getState: () => store.getState(),
+  executionControl,
+  approvalEngine,
+  getSecret: (key) => configManager.secrets.getSecret(key),
+  setSecret: (key, value) => {
+    configManager.secrets.setSecret(key, value);
+  },
+  requireOwnerOrDesktop: (req, res) => requireOwnerOrDesktop(req as AuthenticatedRequest, res),
+  requireExternalIntegrationsAuth: (req, res) => requireExternalIntegrationsAuth(req as AuthenticatedRequest, res),
+  broadcast,
+  recordAudit: (entry) =>
+    store.addAudit(
+      entry.actor,
+      entry.action,
+      entry.level,
+      entry.outcome === 'error' ? 'blocked' : entry.outcome,
+      entry.detail
+    ),
+});
 
 app.get('/api/state', (_req, res) => {
   res.json(enrichStateWithSecurity());
@@ -1172,6 +1237,7 @@ app.post('/api/system/emergency-stop', (req: AuthenticatedRequest, res) => {
   const nextActive = typeof active === 'boolean' ? active : !currentlyLocked;
   const principal = buildPrincipal(req);
 
+  let recoveryGrant: ReturnType<typeof expansionHandles.issueRecoveryGrant> | undefined;
   if (nextActive) {
     const alreadyPausedWorkflowIds = store
       .getState()
@@ -1182,6 +1248,9 @@ app.post('/api/system/emergency-stop', (req: AuthenticatedRequest, res) => {
       reason: typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 200) : undefined,
       alreadyPausedWorkflowIds,
     });
+    expansionHandles.onEmergencyStopEngaged(
+      typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 200) : undefined
+    );
     store.update((draft) => {
       draft.emergencyStop = true;
       draft.automationsKilled = true;
@@ -1209,6 +1278,7 @@ app.post('/api/system/emergency-stop', (req: AuthenticatedRequest, res) => {
       res.status(400).json({ error: release.error, code: 'RECOVERY_CONFIRMATION_REQUIRED' });
       return;
     }
+    recoveryGrant = expansionHandles.issueRecoveryGrant(principal.label);
     store.update((draft) => {
       draft.emergencyStop = false;
       draft.automationsKilled = false;
@@ -1229,7 +1299,7 @@ app.post('/api/system/emergency-stop', (req: AuthenticatedRequest, res) => {
     );
   }
   syncClients();
-  res.json(enrichStateWithSecurity());
+  res.json(recoveryGrant ? { ...enrichStateWithSecurity(), recoveryGrant } : enrichStateWithSecurity());
 });
 
 app.post('/api/backup', (req: AuthenticatedRequest, res) => {
@@ -1477,12 +1547,15 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
       })
     : '';
 
+  const shouldPersistVoiceTurn = safeSource !== 'voice' || Boolean(state.voiceSettings.persistTranscripts);
+
   const userMsg: ChatMessage = {
     id: `msg-${crypto.randomUUID().slice(0, 8)}`,
     role: 'user',
     text: trimmed,
     timestamp: new Date().toISOString(),
     source: safeSource,
+    ...(shouldPersistVoiceTurn ? {} : { ephemeral: true }),
     attachmentName: typeof attachmentName === 'string' ? attachmentName.slice(0, 160) : undefined,
     browserContext: sanitizedBrowserContext
       ? {
@@ -1551,6 +1624,7 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
       agentId: agent.id,
       agentName: agent.name,
       source: safeSource,
+      ...(shouldPersistVoiceTurn ? {} : { ephemeral: true }),
       routing: previewRoute,
       toolActions: [
         {
@@ -1590,7 +1664,7 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
                   : 'Confirmar ação sensível',
       action: risk.action,
       level: risk.level,
-      source: source === 'android' ? 'Android Companion' : source === 'voice' ? 'Voice (PT-PT)' : 'Desktop HUD',
+      source: safeSource === 'android' ? 'Android Companion' : safeSource === 'voice' ? 'Voice (PT-PT)' : 'Desktop HUD',
       agentId: agent.id,
       agentName: agent.name,
       preview: risk.preview,
@@ -1600,6 +1674,7 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
         source: safeSource,
         requestedAction: risk.action,
       },
+      ephemeral: !shouldPersistVoiceTurn,
     });
 
     const approvalMsg: ChatMessage = {
@@ -1609,7 +1684,8 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
       timestamp: new Date().toISOString(),
       agentId: agent.id,
       agentName: agent.name,
-      source,
+      source: safeSource,
+      ...(shouldPersistVoiceTurn ? {} : { ephemeral: true }),
       routing: route,
       approvalId: approval.id,
       toolActions: [
@@ -1656,6 +1732,7 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
       agentId: agent.id,
       agentName: agent.name,
       source: safeSource,
+      ...(shouldPersistVoiceTurn ? {} : { ephemeral: true }),
       routing: route,
       errorCode: route.errorCode ?? 'model_not_found',
       retryable: route.errorCode === 'connection_failed' || route.errorCode === 'timeout',
@@ -1745,6 +1822,7 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
       agentId: agent.id,
       agentName: agent.name,
       source: safeSource,
+      ...(shouldPersistVoiceTurn ? {} : { ephemeral: true }),
       routing: {
         ...route,
         provider: 'blocked',
@@ -2144,20 +2222,29 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
           : forgotten.skippedReason || 'No matching memory node found.',
     });
   } else if (isExplicitRememberRequest(trimmed)) {
-    const extracted = extractAndStoreMemory(knowledgeGraph, {
-      text: trimmed,
-      sourceRef: `chat:${userMsg.id}`,
-      explicitUserRequest: true,
-    });
-    toolActions.push({
-      name: 'memory_extract',
-      level: 1,
-      status: extracted.savedNodes.length > 0 ? 'executed' : 'blocked',
-      summary:
-        extracted.savedNodes.length > 0
-          ? `Stored "${extracted.savedNodes[0].name}" in knowledge graph.`
-          : extracted.skippedReason || 'No memory stored.',
-    });
+    if (!shouldPersistVoiceTurn) {
+      toolActions.push({
+        name: 'memory_extract',
+        level: 1,
+        status: 'blocked',
+        summary: 'Skipped storing memory: voice transcript persistence is disabled in Settings -> Voice.',
+      });
+    } else {
+      const extracted = extractAndStoreMemory(knowledgeGraph, {
+        text: trimmed,
+        sourceRef: `chat:${userMsg.id}`,
+        explicitUserRequest: true,
+      });
+      toolActions.push({
+        name: 'memory_extract',
+        level: 1,
+        status: extracted.savedNodes.length > 0 ? 'executed' : 'blocked',
+        summary:
+          extracted.savedNodes.length > 0
+            ? `Stored "${extracted.savedNodes[0].name}" in knowledge graph.`
+            : extracted.skippedReason || 'No memory stored.',
+      });
+    }
   }
 
   // Never transmit personal/sensitive memory nodes to cloud providers
@@ -2256,7 +2343,8 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
         timestamp: checkedAt,
         agentId: 'agent-main',
         agentName: 'J.A.R.V.I.S.',
-        source,
+        source: safeSource,
+        ...(shouldPersistVoiceTurn ? {} : { ephemeral: true }),
         routing: {
           ...route,
           errorCode: aiResult.errorCode,
@@ -2307,7 +2395,8 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
       timestamp: checkedAt,
       agentId: agent.id,
       agentName: agent.name,
-      source,
+      source: safeSource,
+      ...(shouldPersistVoiceTurn ? {} : { ephemeral: true }),
       routing: { ...route, errorCode: aiResult.errorCode },
       errorCode: aiResult.errorCode,
       retryable: aiResult.retryable,
@@ -2345,7 +2434,7 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
   }
 
   // Selective non-sensitive background extraction for preferences/decisions/procedures
-  if (!isExplicitRememberRequest(trimmed)) {
+  if (!isExplicitRememberRequest(trimmed) && shouldPersistVoiceTurn) {
     extractAndStoreMemory(knowledgeGraph, {
       text: trimmed,
       sourceRef: `chat:${userMsg.id}`,
@@ -2360,7 +2449,8 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
     timestamp: checkedAt,
     agentId: agent.id,
     agentName: agent.name,
-    source,
+    source: safeSource,
+    ...(shouldPersistVoiceTurn ? {} : { ephemeral: true }),
     routing: {
       ...route,
       providerId: aiResult.providerId,
@@ -2441,6 +2531,7 @@ app.post('/api/chat', async (req: AuthenticatedRequest, res) => {
       agentId: agent.id,
       agentName: agent.name,
       source: safeSource,
+      ...(shouldPersistVoiceTurn ? {} : { ephemeral: true }),
       routing: { ...previewRoute, errorCode: 'provider_error' },
       errorCode: 'provider_error',
       retryable: true,
@@ -2515,6 +2606,10 @@ app.post('/api/approvals/:id/decide', async (req: AuthenticatedRequest, res) => 
       })
     : { handled: false, resumed: false };
 
+  if (result.approval) {
+    await expansionHandles.onApprovalDecision(result.approval, decision);
+  }
+
   syncClients();
   res.status(result.httpStatus).json({
     ok: result.ok,
@@ -2543,6 +2638,9 @@ app.post('/api/approvals/:id/cancel', async (req: AuthenticatedRequest, res) => 
         principal,
       })
     : { handled: false, resumed: false };
+  if (result.approval) {
+    await expansionHandles.onApprovalDecision(result.approval, 'cancelled');
+  }
   syncClients();
   res.status(result.httpStatus).json({
     ok: result.ok,
@@ -2593,11 +2691,438 @@ app.put('/api/settings/voice', (req: AuthenticatedRequest, res) => {
     res.status(400).json({ error: validated.error });
     return;
   }
-  store.update((draft) => {
-    draft.voiceSettings = { ...draft.voiceSettings, ...validated.value };
-  });
+  const current = store.getState().voiceSettings;
+  const nextMerged = { ...current, ...validated.value };
+  // If engine changed without explicit modelId, reset to a safe compatible default instead of failing.
+  if (validated.value.sttEngine && !('sttModelId' in validated.value)) {
+    const check = validateVoiceModelForEngine(nextMerged.sttModelId || '', validated.value.sttEngine, 'stt');
+    if (!check.ok) {
+      nextMerged.sttModelId = validated.value.sttEngine === 'whisper-cpp' ? 'whisper-small-q5' : 'default';
+      validated.value.sttModelId = nextMerged.sttModelId;
+    }
+  }
+  if (validated.value.ttsEngine && !('ttsModelId' in validated.value)) {
+    const check = validateVoiceModelForEngine(nextMerged.ttsModelId || '', validated.value.ttsEngine, 'tts');
+    if (!check.ok) {
+      nextMerged.ttsModelId =
+        validated.value.ttsEngine === 'piper'
+          ? getDefaultTtsModelForLanguage(nextMerged.language)
+          : validated.value.ttsEngine === 'chatterbox-local'
+            ? 'chatterbox-multilingual-local'
+            : 'default';
+      validated.value.ttsModelId = nextMerged.ttsModelId;
+    }
+  }
+  if (nextMerged.sttEngine && nextMerged.sttModelId && nextMerged.sttEngine !== 'web-speech') {
+    const compat = validateVoiceModelForEngine(nextMerged.sttModelId, nextMerged.sttEngine, 'stt');
+    if (!compat.ok) {
+      res.status(400).json({ error: compat.error });
+      return;
+    }
+  }
+  if (nextMerged.ttsEngine && nextMerged.ttsModelId && nextMerged.ttsEngine !== 'web-speech' && nextMerged.ttsEngine !== 'espeak') {
+    const compat = validateVoiceModelForEngine(nextMerged.ttsModelId, nextMerged.ttsEngine, 'tts');
+    if (!compat.ok) {
+      res.status(400).json({ error: compat.error });
+      return;
+    }
+  }
+
+  // Persist into configManager with userOverrides so settings survive server restart (syncStoreWithConfig runs on boot).
+  const overrideKeys = Object.keys(validated.value).map((k) => `voice.${k}`);
+  const nextConfig = configManager.updateUserPreferences(
+    { voice: validated.value as JarvisConfig['voice'] },
+    overrideKeys
+  );
+  syncStoreWithConfig(nextConfig);
   syncClients();
   res.json(store.getState().voiceSettings);
+});
+
+// --- Phase 3 / 3.1: Offline STT & TTS Voice Engine + Model Manager API ---
+
+function getVoiceHardwareSnapshot() {
+  const hw = store.getState().routingConfig.hardwareProfile;
+  const sys = getRealSystemMetrics(store.getState());
+  const hasGpu = Boolean(hw.vramGb && hw.vramGb > 0);
+  return {
+    totalRamGb: hw.ramGb || sys.ramTotalGb || 0,
+    availableRamGb: hw.availableRamGb ?? Math.max(0, (sys.ramTotalGb || 0) - (sys.ramUsedGb || 0)),
+    cpuModel: sys.cpuModel || hw.cpu || 'CPU',
+    cpuUsagePct: sys.cpuUsagePct ?? 0,
+    gpuModel: hw.gpu || sys.targetHardware?.gpu || 'Integrated / CPU',
+    vramGb: hw.vramGb || 0,
+    vramUsedGb: sys.targetHardware?.vramAllocatedGb ?? null,
+    hasGpu,
+  };
+}
+
+function buildProbeLookupMap(probes: Awaited<ReturnType<typeof voiceService.probeEngines>>) {
+  const map = new Map<
+    string,
+    {
+      executableFound: boolean;
+      compatible: boolean;
+      available: boolean;
+      version?: string | null;
+      meetsPiper15?: boolean | null;
+    }
+  >();
+  for (const p of probes) {
+    map.set(`${p.kind}:${p.id}`, {
+      executableFound: p.executableFound,
+      compatible: p.compatible,
+      available: p.available,
+      version: p.version ?? null,
+      meetsPiper15: p.meetsPiper15 ?? null,
+    });
+  }
+  return map;
+}
+
+app.get('/api/voice/status', async (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const vs = store.getState().voiceSettings;
+  const hardware = getVoiceHardwareSnapshot();
+  const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+  const probes = await voiceService.probeEngines({
+    chatterboxEndpoint: vs.chatterboxEndpoint,
+    forceRefresh,
+  });
+  const models = voiceModelManager.getAssessedCatalog(
+    {
+      totalRamGb: hardware.totalRamGb,
+      vramGb: hardware.vramGb,
+      hasGpu: hardware.hasGpu,
+    },
+    buildProbeLookupMap(probes)
+  );
+  res.json({
+    ok: true,
+    settings: vs,
+    hardware,
+    storageDir: voiceModelManager.voiceModelsRoot,
+    engines: voiceService.getEngineCatalog(),
+    probes,
+    models,
+    jobs: voiceModelManager.listJobs(),
+    privacy: {
+      offlineFirst: true,
+      autoDownloadDisabled: true,
+      persistTranscripts: Boolean(vs.persistTranscripts),
+      voiceCloningConsent: Boolean(vs.voiceCloningConsent),
+    },
+  });
+});
+
+app.get('/api/voice/models', async (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const vs = store.getState().voiceSettings;
+  const hardware = getVoiceHardwareSnapshot();
+  const probes = await voiceService.probeEngines({
+    chatterboxEndpoint: vs.chatterboxEndpoint,
+  });
+  res.json({
+    ok: true,
+    storageDir: voiceModelManager.voiceModelsRoot,
+    models: voiceModelManager.getAssessedCatalog(
+      {
+        totalRamGb: hardware.totalRamGb,
+        vramGb: hardware.vramGb,
+        hasGpu: hardware.hasGpu,
+      },
+      buildProbeLookupMap(probes)
+    ),
+    jobs: voiceModelManager.listJobs(),
+  });
+});
+
+app.post('/api/voice/models/download', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const modelId = typeof req.body?.modelId === 'string' ? req.body.modelId : '';
+  const result = voiceModelManager.startDownload(modelId);
+  if (!result.ok) {
+    res.status(result.statusCode).json({ ok: false, error: result.error });
+    return;
+  }
+  store.addAudit(
+    'Voice',
+    'voice_model_download',
+    1,
+    'allowed',
+    result.alreadyInstalled
+      ? `Voice model ${result.job.modelId} already available locally.`
+      : result.alreadyRunning
+        ? `Voice model download ${result.job.modelId} already running.`
+        : `Started user-requested voice model download: ${result.job.modelId}.`
+  );
+  res.status(result.alreadyRunning || result.alreadyInstalled ? 200 : 202).json({
+    ok: true,
+    alreadyRunning: Boolean(result.alreadyRunning),
+    alreadyInstalled: Boolean(result.alreadyInstalled),
+    job: result.job,
+    jobs: voiceModelManager.listJobs(),
+  });
+});
+
+app.post('/api/voice/models/download/cancel', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const modelId = typeof req.body?.modelId === 'string' ? req.body.modelId : '';
+  const result = voiceModelManager.cancelDownload(modelId);
+  if (!result.ok) {
+    res.status(400).json({ ok: false, error: result.error || 'Identificador inválido.' });
+    return;
+  }
+  if (result.cancelled) {
+    store.addAudit(
+      'Voice',
+      'voice_model_download_cancel',
+      1,
+      'allowed',
+      `Cancelled voice model download: ${result.job?.modelId ?? modelId}.`
+    );
+  }
+  res.json({
+    ok: true,
+    cancelled: result.cancelled,
+    job: result.job ?? null,
+    jobs: voiceModelManager.listJobs(),
+  });
+});
+
+app.post('/api/voice/models/delete', async (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const modelId = typeof req.body?.modelId === 'string' ? req.body.modelId : '';
+  const confirmed = req.body?.confirmed === true;
+  const check = validateVoiceModelId(modelId);
+  if (!check.ok) {
+    res.status(400).json({ ok: false, error: check.error });
+    return;
+  }
+  const result = voiceModelManager.deleteModel(check.modelId, confirmed);
+  if (!result.ok) {
+    res.status(result.statusCode).json({ ok: false, error: result.error });
+    return;
+  }
+  store.addAudit('Voice', 'voice_model_delete', 2, 'allowed', `Deleted local voice model ${result.modelId}.`);
+  const vs = store.getState().voiceSettings;
+  const hardware = getVoiceHardwareSnapshot();
+  const probes = await voiceService.probeEngines({ chatterboxEndpoint: vs.chatterboxEndpoint });
+  res.json({
+    ok: true,
+    modelId: result.modelId,
+    models: voiceModelManager.getAssessedCatalog(
+      {
+        totalRamGb: hardware.totalRamGb,
+        vramGb: hardware.vramGb,
+        hasGpu: hardware.hasGpu,
+      },
+      buildProbeLookupMap(probes)
+    ),
+    jobs: voiceModelManager.listJobs(),
+  });
+});
+
+app.post('/api/voice/stt/transcribe', async (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const vs = store.getState().voiceSettings;
+  if (vs.micKilled && req.body?.source !== 'file') {
+    res.status(403).json({ ok: false, errorCode: 'mic_killed', error: 'Microfone desativado pelo interruptor de segurança.' });
+    return;
+  }
+  const rawBase64 = typeof req.body?.audioBase64 === 'string' ? req.body.audioBase64 : '';
+  if (!rawBase64) {
+    res.status(400).json({ ok: false, errorCode: 'invalid_audio', error: 'Áudio em base64 obrigatório.' });
+    return;
+  }
+  if (rawBase64.length > 16_500_000) {
+    res.status(413).json({ ok: false, errorCode: 'audio_too_large', error: 'Áudio excede o limite máximo permitido (~12 MB WAV).' });
+    return;
+  }
+  const mimeType = sanitizeAudioMimeType(req.body?.mimeType);
+  if (!mimeType) {
+    res.status(400).json({ ok: false, errorCode: 'unsupported_format', error: 'Formato de áudio inválido.' });
+    return;
+  }
+  const engineId = (['web-speech', 'whisper-cpp', 'sherpa-onnx'].includes(req.body?.engineId)
+    ? req.body.engineId
+    : vs.sttEngine || 'whisper-cpp') as SttEngineId;
+  if (engineId === 'sherpa-onnx') {
+    res.status(422).json({
+      ok: false,
+      errorCode: 'engine_not_implemented',
+      error: 'Sherpa-ONNX ainda não está disponível (em preparação). Selecione Whisper.cpp ou Web Speech.',
+    });
+    return;
+  }
+  const audioBuffer = Buffer.from(rawBase64, 'base64');
+  const modelId = typeof req.body?.modelId === 'string' && req.body.modelId.trim()
+    ? req.body.modelId.trim()
+    : vs.sttModelId || 'whisper-small-q5';
+  const languageMode = (req.body?.languageMode === 'auto' || req.body?.languageMode === 'manual'
+    ? req.body.languageMode
+    : vs.sttLanguageMode || 'manual') as SttLanguageMode;
+  const language = (typeof req.body?.language === 'string' && (STT_REQUEST_LANGUAGES as readonly string[]).includes(req.body.language)
+    ? req.body.language
+    : vs.language || 'pt-PT') as VoiceLanguageCode;
+  const quality = (['fast', 'balanced', 'accurate'].includes(req.body?.quality)
+    ? req.body.quality
+    : vs.sttQuality || 'balanced') as SttQualityProfile;
+  const hasExplicitRequestId =
+    req.body?.requestId !== undefined && req.body?.requestId !== null && req.body?.requestId !== '';
+  let requestId: string;
+  if (hasExplicitRequestId) {
+    const reqIdCheck = validateVoiceRequestId(req.body.requestId);
+    if (!reqIdCheck.ok) {
+      res.status(400).json({ ok: false, errorCode: 'invalid_request_id', error: reqIdCheck.error });
+      return;
+    }
+    requestId = reqIdCheck.requestId;
+  } else {
+    requestId = `stt-${crypto.randomUUID().slice(0, 8)}`;
+  }
+
+  const result = await voiceService.transcribeAudio({
+    requestId,
+    audioBuffer,
+    mimeType,
+    engineId,
+    modelId,
+    languageMode,
+    language,
+    quality,
+    useCpuFallback: Boolean(req.body?.useCpuFallback ?? vs.sttUseCpuFallback),
+  });
+  res.status(result.ok ? 200 : 422).json(result);
+});
+
+app.post('/api/voice/stt/cancel', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const rawReqId = req.body?.requestId;
+  const hasExplicitRequestId = rawReqId !== undefined && rawReqId !== null && rawReqId !== '';
+  let requestId: string | undefined;
+  if (hasExplicitRequestId) {
+    const reqIdCheck = validateVoiceRequestId(rawReqId);
+    if (!reqIdCheck.ok) {
+      res.status(400).json({ ok: false, errorCode: 'invalid_request_id', error: reqIdCheck.error });
+      return;
+    }
+    requestId = reqIdCheck.requestId;
+  }
+  const cancelledCount = voiceService.cancelStt(requestId);
+  res.json({ ok: true, cancelledCount });
+});
+
+app.post('/api/voice/tts/synthesize', async (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const vs = store.getState().voiceSettings;
+  const text = typeof req.body?.text === 'string' ? req.body.text : '';
+  const engineId = (['web-speech', 'piper', 'chatterbox-local', 'espeak'].includes(req.body?.engineId)
+    ? req.body.engineId
+    : vs.ttsEngine || 'web-speech') as TtsEngineId;
+  const language = (typeof req.body?.language === 'string' && (STT_REQUEST_LANGUAGES as readonly string[]).includes(req.body.language)
+    ? req.body.language
+    : vs.language || 'pt-PT') as VoiceLanguageCode;
+  const defaultModelForEngine =
+    engineId === 'piper'
+      ? getDefaultTtsModelForLanguage(language)
+      : engineId === 'chatterbox-local'
+        ? 'chatterbox-multilingual-local'
+        : 'default';
+  const modelId = typeof req.body?.modelId === 'string' && req.body.modelId.trim()
+    ? req.body.modelId.trim()
+    : vs.ttsModelId && validateVoiceModelForEngine(vs.ttsModelId, engineId, 'tts').ok
+      ? vs.ttsModelId
+      : defaultModelForEngine;
+  const endpointRaw = typeof req.body?.chatterboxEndpoint === 'string'
+    ? req.body.chatterboxEndpoint
+    : vs.chatterboxEndpoint || '';
+  if (engineId === 'chatterbox-local') {
+    const check = validateLocalLoopbackUrl(endpointRaw);
+    if (!check.ok) {
+      res.status(400).json({ ok: false, errorCode: 'invalid_endpoint', error: check.error });
+      return;
+    }
+  }
+  const hasExplicitRequestId =
+    req.body?.requestId !== undefined && req.body?.requestId !== null && req.body?.requestId !== '';
+  let requestId: string;
+  if (hasExplicitRequestId) {
+    const reqIdCheck = validateVoiceRequestId(req.body.requestId);
+    if (!reqIdCheck.ok) {
+      res.status(400).json({ ok: false, errorCode: 'invalid_request_id', error: reqIdCheck.error });
+      return;
+    }
+    requestId = reqIdCheck.requestId;
+  } else {
+    requestId = `tts-${crypto.randomUUID().slice(0, 8)}`;
+  }
+
+  const result = await voiceService.synthesizeSpeech({
+    requestId,
+    text,
+    engineId,
+    modelId,
+    language,
+    voiceName: vs.voiceName,
+    rate: typeof req.body?.rate === 'number' ? req.body.rate : vs.rate,
+    pitch: typeof req.body?.pitch === 'number' ? req.body.pitch : vs.pitch,
+    expressiveness: typeof req.body?.expressiveness === 'number' ? req.body.expressiveness : vs.ttsExpressiveness,
+    useCpuFallback: Boolean(req.body?.useCpuFallback ?? vs.ttsUseCpuFallback),
+    chatterboxEndpoint: endpointRaw,
+    voiceCloningConsent: Boolean(vs.voiceCloningConsent),
+    useReferenceAudio: Boolean(req.body?.useReferenceAudio),
+  });
+  if (!result.ok) {
+    res.status(result.errorCode === 'consent_required' ? 403 : 422).json({
+      ok: false,
+      requestId: result.requestId,
+      mode: result.mode,
+      engineId: result.engineId,
+      modelId: result.modelId,
+      errorCode: result.errorCode,
+      error: result.error,
+    });
+    return;
+  }
+  if (result.mode === 'renderer') {
+    res.json({
+      ok: true,
+      requestId: result.requestId,
+      mode: 'renderer',
+      engineId: result.engineId,
+      modelId: result.modelId,
+    });
+    return;
+  }
+  res.json({
+    ok: true,
+    requestId: result.requestId,
+    mode: 'audio',
+    engineId: result.engineId,
+    modelId: result.modelId,
+    mimeType: result.mimeType || 'audio/wav',
+    audioBase64: result.audioBuffer ? result.audioBuffer.toString('base64') : '',
+    durationMs: result.durationMs,
+    ...(result.notice ? { notice: result.notice } : {}),
+  });
+});
+
+app.post('/api/voice/tts/cancel', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const rawReqId = req.body?.requestId;
+  const hasExplicitRequestId = rawReqId !== undefined && rawReqId !== null && rawReqId !== '';
+  let requestId: string | undefined;
+  if (hasExplicitRequestId) {
+    const reqIdCheck = validateVoiceRequestId(rawReqId);
+    if (!reqIdCheck.ok) {
+      res.status(400).json({ ok: false, errorCode: 'invalid_request_id', error: reqIdCheck.error });
+      return;
+    }
+    requestId = reqIdCheck.requestId;
+  }
+  const cancelledCount = voiceService.cancelTts(requestId);
+  res.json({ ok: true, cancelledCount });
 });
 
 app.put('/api/settings/appearance', (req, res) => {
@@ -5773,20 +6298,28 @@ async function start(): Promise<void> {
     mcpManager.shutdown();
     printStudioManager.dispose();
     printerManager.shutdown();
-    memoryDb.close();
+    expansionHandles.shutdown();
+
+    const voiceShutdown = Promise.allSettled([
+      voiceModelManager.shutdown(),
+      voiceService.shutdown(),
+    ]);
 
     const finish = () => {
+      memoryDb.close();
       server.close(() => {
         clearTimeout(forceTimer);
         process.exit(0);
       });
     };
 
-    if (viteServer) {
-      viteServer.close().catch(() => {}).finally(finish);
-    } else {
-      finish();
-    }
+    void voiceShutdown.finally(() => {
+      if (viteServer) {
+        viteServer.close().catch(() => {}).finally(finish);
+      } else {
+        finish();
+      }
+    });
   };
   process.once('SIGINT', handleShutdown);
   process.once('SIGTERM', handleShutdown);

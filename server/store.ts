@@ -235,6 +235,12 @@ export class LocalStore {
               ...(parsed.media?.appVolumes ?? {}),
             },
           },
+          messages: Array.isArray(parsed.messages)
+            ? parsed.messages.filter((m) => !m?.ephemeral)
+            : defaults.messages,
+          approvals: Array.isArray(parsed.approvals)
+            ? parsed.approvals.filter((a) => !a?.ephemeral)
+            : defaults.approvals,
         };
         if (migrateLegacyStoreState(merged)) {
           this.save(merged);
@@ -327,9 +333,14 @@ export class LocalStore {
     } else {
       fs.mkdirSync(path.dirname(this.storePath), { recursive: true });
     }
+    const persistedState: OpenJarvisState = {
+      ...this.state,
+      messages: this.state.messages.filter((m) => !m.ephemeral),
+      approvals: this.state.approvals.filter((a) => !a.ephemeral),
+    };
     const tmp = `${this.storePath}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
     try {
-      fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), { encoding: 'utf-8', mode: 0o600 });
+      fs.writeFileSync(tmp, JSON.stringify(persistedState, null, 2), { encoding: 'utf-8', mode: 0o600 });
       fs.renameSync(tmp, this.storePath);
       try {
         fs.chmodSync(this.storePath, 0o600);
@@ -381,7 +392,12 @@ export class LocalStore {
     if (!target.startsWith(BACKUP_DIR + path.sep)) {
       throw new Error('Invalid backup path.');
     }
-    const serialized = JSON.stringify(this.state, null, 2);
+    const persistedState: OpenJarvisState = {
+      ...this.state,
+      messages: this.state.messages.filter((m) => !m.ephemeral),
+      approvals: this.state.approvals.filter((a) => !a.ephemeral),
+    };
+    const serialized = JSON.stringify(persistedState, null, 2);
     const tmp = `${target}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
     try {
       fs.writeFileSync(tmp, serialized, { encoding: 'utf-8', mode: 0o600 });

@@ -260,6 +260,12 @@ export function useOpenJarvis() {
             setPrinters(msg.payload as PrinterRuntimeSnapshot[]);
           } else if (msg.event === 'ollama:pull' && msg.payload) {
             window.dispatchEvent(new CustomEvent('jarvis:ollama-pull', { detail: msg.payload }));
+          } else if (msg.event === 'browser-agent:bridge-capture' && msg.payload) {
+            window.dispatchEvent(new CustomEvent('jarvis:browser-bridge-capture', { detail: msg.payload }));
+          } else if (msg.event === 'browser-agent:bridge-action' && msg.payload) {
+            window.dispatchEvent(new CustomEvent('jarvis:browser-bridge-action', { detail: msg.payload }));
+          } else if (msg.event === 'productivity:reminder' && msg.payload) {
+            window.dispatchEvent(new CustomEvent('jarvis:productivity-reminder', { detail: msg.payload }));
           } else if (msg.event === 'orchestrator:update' && msg.payload) {
             const updatedTask = msg.payload as OrchestratorTask;
             setState((prev) => {
@@ -620,27 +626,62 @@ export function useOpenJarvis() {
   const toggleEmergencyStop = useCallback(
     async (active?: boolean, confirmedRecovery?: boolean) => {
       const nextActive = typeof active === 'boolean' ? active : undefined;
-      const body: { active?: boolean; confirmedRecovery?: boolean } = {};
+      const body: { active?: boolean; confirmedRecovery?: boolean; reason?: string } = {};
+      const desktop = (window as unknown as {
+        jarvisDesktop?: {
+          browserAutomateEmergencyStop?: (
+            engaged: boolean,
+            reason?: string,
+            recoveryGrant?: Record<string, unknown>
+          ) => Promise<{ ok: boolean; error?: string }>;
+        };
+      }).jarvisDesktop;
+
       if (typeof nextActive === 'boolean') {
         body.active = nextActive;
       }
       if (nextActive === false || confirmedRecovery) {
         body.confirmedRecovery = true;
       }
+      // Engage main-process Electron hard-abort gate immediately when stopping (fail-closed)
+      if (nextActive === true) {
+        body.reason = 'User engaged Emergency Stop';
+        void desktop?.browserAutomateEmergencyStop?.(true, body.reason).catch(() => {});
+      }
+
       const resp = await apiFetch('/api/system/emergency-stop', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
-      const data = (await resp.json()) as OpenJarvisState & { error?: string };
+      const data = (await resp.json()) as OpenJarvisState & {
+        error?: string;
+        recoveryGrant?: Record<string, unknown>;
+      };
       if (resp.ok) {
         setState(data);
+        if (data.emergencyStop) {
+          void desktop?.browserAutomateEmergencyStop?.(true, 'Emergency Stop active in backend').catch(() => {});
+        } else if (data.recoveryGrant) {
+          await desktop?.browserAutomateEmergencyStop?.(false, 'Authorized recovery confirmed', data.recoveryGrant).catch(() => {});
+        }
       } else if (data.error) {
         setError(data.error);
       }
     },
     []
   );
+
+  // Sync Emergency Stop lock to Electron main process even if triggered externally (e.g., Android Companion)
+  useEffect(() => {
+    if (!state?.emergencyStop) return;
+    const desktop = (window as unknown as {
+      jarvisDesktop?: {
+        browserAutomateEmergencyStop?: (engaged: boolean, reason?: string) => Promise<unknown>;
+      };
+    }).jarvisDesktop;
+    void desktop?.browserAutomateEmergencyStop?.(true, 'Emergency Stop synced from backend state').catch(() => {});
+  }, [state?.emergencyStop]);
 
   const runOrchestration = useCallback(
     async (

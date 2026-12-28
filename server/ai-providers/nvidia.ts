@@ -1,5 +1,6 @@
 import type { AiErrorCode, AiProviderSummary, ModelInfo } from '../../src/shared/types';
 import {
+  buildOpenAiCompatibleUserContent,
   classifyOpenAiCompatibleHttpError,
   classifyProviderStatusFromErrorCode,
   createLinkedTimeoutController,
@@ -387,7 +388,7 @@ export class NvidiaProviderAdapter implements AiProviderAdapter {
     }
 
     try {
-      const messages: Array<{ role: string; content: string }> = [];
+      const messages: Array<{ role: string; content: ReturnType<typeof buildOpenAiCompatibleUserContent> }> = [];
       if (request.systemPrompt) {
         messages.push({ role: 'system', content: request.systemPrompt });
       }
@@ -396,7 +397,10 @@ export class NvidiaProviderAdapter implements AiProviderAdapter {
           messages.push({ role: h.role, content: h.content });
         }
       }
-      messages.push({ role: 'user', content: request.userPrompt });
+      messages.push({
+        role: 'user',
+        content: buildOpenAiCompatibleUserContent(request.userPrompt, request.images),
+      });
 
       const resp = await fetch(`${this.getBaseUrl().replace(/\/+$/, '')}/chat/completions`, {
         method: 'POST',

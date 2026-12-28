@@ -325,46 +325,51 @@ export async function probeOllamaServer(
     let psAvailable = false;
 
     if (options.includeRunning !== false) {
-      // Optional best-effort /api/show enrichment for model capabilities and context length (bounded)
-      await Promise.all(
-        detailedModels.slice(0, 6).map(async (dm) => {
-          try {
-            const showController = new AbortController();
-            const showTimer = setTimeout(() => showController.abort(), Math.min(2000, timeoutMs));
-            const showResp = await fetch(`${endpoint}/api/show`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ model: dm.id }),
-              signal: showController.signal,
-            });
-            clearTimeout(showTimer);
-            if (!showResp.ok) return;
-            const showData = (await showResp.json()) as {
-              capabilities?: unknown;
-              model_info?: Record<string, unknown>;
-            };
-            if (Array.isArray(showData.capabilities)) {
-              const caps = showData.capabilities
-                .filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
-                .map((c) => c.trim().toLowerCase());
-              dm.capabilities = caps;
-              dm.supportsVision = caps.includes('vision');
-              dm.supportsTools = caps.includes('tools');
-              dm.supportsThinking = caps.includes('thinking');
-            }
-            if (showData.model_info && typeof showData.model_info === 'object') {
-              for (const [k, v] of Object.entries(showData.model_info)) {
-                if (k.endsWith('.context_length') && typeof v === 'number' && Number.isFinite(v) && v >= 512) {
-                  dm.contextLength = Math.trunc(v);
-                  break;
+      // Best-effort /api/show enrichment for model capabilities and context length (bounded concurrency of 6, up to 50 models)
+      const modelsToEnrich = detailedModels.slice(0, 50);
+      const ENRICH_CONCURRENCY = 6;
+      for (let i = 0; i < modelsToEnrich.length; i += ENRICH_CONCURRENCY) {
+        const batch = modelsToEnrich.slice(i, i + ENRICH_CONCURRENCY);
+        await Promise.all(
+          batch.map(async (dm) => {
+            try {
+              const showController = new AbortController();
+              const showTimer = setTimeout(() => showController.abort(), Math.min(2000, timeoutMs));
+              const showResp = await fetch(`${endpoint}/api/show`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ model: dm.id }),
+                signal: showController.signal,
+              });
+              clearTimeout(showTimer);
+              if (!showResp.ok) return;
+              const showData = (await showResp.json()) as {
+                capabilities?: unknown;
+                model_info?: Record<string, unknown>;
+              };
+              if (Array.isArray(showData.capabilities)) {
+                const caps = showData.capabilities
+                  .filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+                  .map((c) => c.trim().toLowerCase());
+                dm.capabilities = caps;
+                dm.supportsVision = caps.includes('vision');
+                dm.supportsTools = caps.includes('tools');
+                dm.supportsThinking = caps.includes('thinking');
+              }
+              if (showData.model_info && typeof showData.model_info === 'object') {
+                for (const [k, v] of Object.entries(showData.model_info)) {
+                  if (k.endsWith('.context_length') && typeof v === 'number' && Number.isFinite(v) && v >= 512) {
+                    dm.contextLength = Math.trunc(v);
+                    break;
+                  }
                 }
               }
+            } catch {
+              // Older Ollama versions or mock servers may not implement /api/show
             }
-          } catch {
-            // Older Ollama versions or mock servers may not implement /api/show
-          }
-        })
-      );
+          })
+        );
+      }
 
       try {
         const psController = new AbortController();
@@ -969,6 +974,7 @@ export async function generateOllamaCompletion(
     keepAlive?: string;
     contextWindow?: number;
     history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+    images?: string[];
     logger?: (entry: OllamaLogEntry) => void;
   } = {}
 ): Promise<
@@ -1130,7 +1136,7 @@ export async function generateOllamaCompletion(
     thinkFlag: boolean | 'auto',
     retryIndex: number
   ): Promise<OllamaCompletionOutcome & { thinkRejected?: boolean; firstChunkMs?: number; doneReason?: string }> => {
-    const messages: Array<{ role: string; content: string }> = [];
+    const messages: Array<{ role: string; content: string; images?: string[] }> = [];
     if (systemPrompt) {
       messages.push({ role: 'system', content: systemPrompt });
     }
@@ -1139,7 +1145,14 @@ export async function generateOllamaCompletion(
         messages.push({ role: h.role, content: h.content });
       }
     }
-    messages.push({ role: 'user', content: userPrompt });
+    const cleanImages = (options.images ?? [])
+      .map((img) => img.replace(/^data:[^;]+;base64,/i, '').trim())
+      .filter(Boolean);
+    messages.push(
+      cleanImages.length > 0
+        ? { role: 'user', content: userPrompt, images: cleanImages }
+        : { role: 'user', content: userPrompt }
+    );
 
     const payloadOptions: Record<string, unknown> = {
       num_predict: 4096,
@@ -1722,6 +1735,8 @@ export async function generateJarvisReply(params: {
     providerId,
     modelId,
     history,
+    imageBase64,
+    imageMimeType,
     extraContext,
     regionalContext,
     allowCloudFallback = true,
@@ -1736,6 +1751,16 @@ export async function generateJarvisReply(params: {
     signal,
   } = params;
   const routing = state.routingConfig;
+  const cleanImageBase64 =
+    typeof imageBase64 === 'string'
+      ? imageBase64.replace(/^data:[^;]+;base64,/i, '').trim()
+      : '';
+  const hasImage = cleanImageBase64.length > 0;
+  const resolvedImageMimeType =
+    imageMimeType === 'image/png' ? 'image/png' : imageMimeType === 'image/webp' ? 'image/webp' : 'image/jpeg';
+  const imageInputs = hasImage
+    ? [{ base64: cleanImageBase64, mimeType: resolvedImageMimeType }]
+    : undefined;
 
   if (useProvider === 'blocked') {
     const msg = 'Model routing blocked by privacy or consent policy.';
@@ -1834,7 +1859,22 @@ export async function generateJarvisReply(params: {
   } else {
     const selected = selectModelRoute(prompt, state.models, routing, {
       preferredModelId: params.preferredModelId,
+      hasImage,
     });
+    if (selected.provider === 'blocked') {
+      return {
+        ok: false,
+        text: selected.reason,
+        providerId: selected.providerId || 'ollama',
+        requestedModelId: selected.modelId || 'none',
+        actualModelId: selected.modelId || 'none',
+        executedBy: 'blocked',
+        latencyMs: 0,
+        error: selected.reason,
+        errorCode: selected.errorCode || 'policy_blocked',
+        retryable: false,
+      };
+    }
     const selectedModel = state.models.find((m) => m.id === selected.modelId);
     const resolvedProv: AiProviderId =
       providerId ||
@@ -1953,6 +1993,22 @@ export async function generateJarvisReply(params: {
       }
     }
 
+    if (hasImage && targetOllamaModel && targetOllamaModel.supportsVision !== true) {
+      const msg = `Execução bloqueada: o modelo local "${effectiveModelId}" é apenas de texto (supportsVision !== true) e não suporta análise de screenshots.`;
+      return {
+        ok: false,
+        text: msg,
+        providerId: 'ollama',
+        requestedModelId: effectiveModelId,
+        actualModelId: effectiveModelId,
+        executedBy: 'ollama:non_vision_blocked',
+        latencyMs: 0,
+        error: msg,
+        errorCode: 'policy_blocked',
+        retryable: false,
+      };
+    }
+
     const res = await generateOllamaCompletion(
       routing.ollamaUrl,
       effectiveModelId,
@@ -1962,6 +2018,7 @@ export async function generateJarvisReply(params: {
         signal,
         onToken,
         history,
+        images: hasImage ? [cleanImageBase64] : undefined,
         keepAlive: keepAlive ?? routing.ollamaKeepAlive,
         contextWindow: contextWindow ?? routing.defaultContextWindow,
         timeoutMs,
@@ -1984,8 +2041,9 @@ export async function generateJarvisReply(params: {
       };
     }
 
-    // Only fall back to cloud if explicitly allowed and not locked in manual mode
+    // Only fall back to cloud if explicitly allowed, never silently for image/screenshot turns, and not locked in manual mode
     if (allowCloudFallback && routing.cloudEnabled && routing.selectionMode !== 'manual') {
+      if (!hasImage) {
       const cloudFallbackAdapter = getCloudProviderAdapter('openrouter');
       const cloudModels = state.models.filter(
         (m) => m.provider === 'cloud' && m.providerId === 'openrouter'
@@ -2005,16 +2063,17 @@ export async function generateJarvisReply(params: {
         onToken,
       });
 
-      if (cloudRes.ok) {
-        return {
-          ok: true,
-          text: cloudRes.text,
-          providerId: cloudRes.providerId,
-          requestedModelId: effectiveModelId,
-          actualModelId: cloudRes.actualModelId || fallbackModel,
-          executedBy: `cloud-fallback:${cloudRes.providerId}`,
-          latencyMs: cloudRes.latencyMs,
-        };
+        if (cloudRes.ok) {
+          return {
+            ok: true,
+            text: cloudRes.text,
+            providerId: cloudRes.providerId,
+            requestedModelId: effectiveModelId,
+            actualModelId: cloudRes.actualModelId || fallbackModel,
+            executedBy: `cloud-fallback:${cloudRes.providerId}`,
+            latencyMs: cloudRes.latencyMs,
+          };
+        }
       }
     }
 
@@ -2040,6 +2099,7 @@ export async function generateJarvisReply(params: {
       systemPrompt,
       userPrompt: combinedPrompt,
       history,
+      images: imageInputs,
       stream: Boolean(onToken),
       timeoutMs,
       signal,
@@ -2101,7 +2161,12 @@ export async function generateJarvisReply(params: {
     const response = await client.interactions.create({
       model: geminiModel,
       system_instruction: systemPrompt,
-      input: `${historyPrefix}${combinedPrompt}`,
+      input: hasImage
+        ? [
+            { type: 'text', text: `${historyPrefix}${combinedPrompt}` },
+            { type: 'image', data: cleanImageBase64, mime_type: resolvedImageMimeType },
+          ]
+        : `${historyPrefix}${combinedPrompt}`,
     });
     const latencyMs = Date.now() - startedAt;
     const text = response.output_text?.trim() || 'No response generated.';

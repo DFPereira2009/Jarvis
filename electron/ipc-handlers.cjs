@@ -77,6 +77,7 @@ function createIpcHandlers(deps) {
     getAudioMixer,
     getUpdater,
     getBrowserManager,
+    getBrowserAutomation,
     getOllamaRuntime,
     getScreenRecorder,
     onRecorderShutdownAck,
@@ -925,6 +926,66 @@ function createIpcHandlers(deps) {
         return { ok: true };
       }
       return { ok: false };
+    },
+
+    'jarvis:browser-capture': async (event, options) => {
+      assertTrusted(event);
+      const browser = typeof getBrowserManager === 'function' ? getBrowserManager() : null;
+      if (!browser || typeof browser.captureViewport !== 'function') {
+        return { ok: false, error: 'Browser viewport capture is unavailable.' };
+      }
+      return browser.captureViewport(options && typeof options === 'object' ? options : {});
+    },
+
+    'jarvis:browser-automate-action': async (event, action, target, authGrant) => {
+      assertTrusted(event);
+      const controller = typeof getBrowserAutomation === 'function' ? getBrowserAutomation() : null;
+      if (!controller) {
+        return { ok: false, errorCode: 'tab_unavailable', error: 'Browser automation controller is unavailable.' };
+      }
+      return controller.executeAction(
+        action && typeof action === 'object' ? action : {},
+        target && typeof target === 'object' ? target : {},
+        authGrant && typeof authGrant === 'object' ? authGrant : undefined
+      );
+    },
+
+    'jarvis:browser-automate-estop': async (event, engaged, reason, recoveryGrant) => {
+      assertTrusted(event);
+      const controller = typeof getBrowserAutomation === 'function' ? getBrowserAutomation() : null;
+      if (!controller) {
+        return { ok: false, error: 'Browser automation controller is unavailable.' };
+      }
+      if (engaged) {
+        const status = controller.engageEmergencyStop(
+          typeof reason === 'string' ? reason : 'Emergency stop engaged via IPC.'
+        );
+        return { ok: true, status };
+      }
+      // Renderer cannot unlock Emergency Stop without a backend-signed single-use recovery grant (A2)
+      const released = controller.releaseEmergencyStop({
+        recoveryGrant: recoveryGrant && typeof recoveryGrant === 'object' ? recoveryGrant : undefined,
+      });
+      return {
+        ok: Boolean(released.ok),
+        error: released.error,
+        status: released.status,
+      };
+    },
+
+    'jarvis:browser-automate-status': async (event) => {
+      assertTrusted(event);
+      const controller = typeof getBrowserAutomation === 'function' ? getBrowserAutomation() : null;
+      if (!controller) {
+        return { ok: false, error: 'Browser automation controller is unavailable.' };
+      }
+      return { ok: true, status: controller.getSafetyStatus() };
+    },
+
+    'jarvis:desktop-automation-status': async (event) => {
+      assertTrusted(event);
+      const { getDesktopAutomationStatus } = require('./desktop-automation.cjs');
+      return { ok: true, status: getDesktopAutomationStatus() };
     },
   };
 }
