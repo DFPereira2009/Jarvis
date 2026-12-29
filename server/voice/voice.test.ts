@@ -18,6 +18,7 @@ import {
   classifyPiperHelpOutput,
   classifyWhisperHelpOutput,
   detectPiperCapabilities,
+  getKnownPiperInstallDirs,
   inspectPeArchitecture,
   inspectPiperRuntimeDependencies,
   readPiperModelInferenceDefaults,
@@ -3130,6 +3131,172 @@ test('Voice HTTP integration: library auth, 9 presets, custom profile CRUD, shar
   } finally {
     if (srv2) await srv2.stop(true);
     else await srv1.stop(true);
+  }
+});
+
+test('VoiceService: automatic discovery finds piper_exe.exe in USERPROFILE/LOCALAPPDATA/custom bin, skips invalid/symlinks, deduplicates PATH, and keeps legacy fallback priority', async () => {
+  // 1. Exact predictable Windows directories from USERPROFILE and LOCALAPPDATA (non-recursive, no relative paths)
+  const winDirs = getKnownPiperInstallDirs('win32', {
+    USERPROFILE: 'C:\\Users\\david',
+    LOCALAPPDATA: 'C:\\Users\\david\\AppData\\Local',
+  });
+  assert.ok(winDirs.includes('C:\\Users\\david\\piper-1.9.3-install\\bin'));
+  assert.ok(winDirs.includes('C:\\Users\\david\\piper\\bin'));
+  assert.ok(winDirs.includes('C:\\Users\\david\\AppData\\Local\\Programs\\piper-1.9.3-install\\bin'));
+  assert.ok(winDirs.includes('C:\\Users\\david\\AppData\\Local\\Programs\\piper1-gpl\\bin'));
+  assert.ok(winDirs.includes('C:\\Users\\david\\AppData\\Local\\Programs\\libpiper\\bin'));
+  assert.deepEqual(getKnownPiperInstallDirs('linux', { USERPROFILE: '/home/david' }), []);
+  assert.deepEqual(getKnownPiperInstallDirs('win32', { USERPROFILE: 'relative/path', LOCALAPPDATA: './bad' }), []);
+
+  const tmp = makeTempDir('jarvis-piper-discover-');
+  const modelsDir = path.join(tmp, 'models');
+  const cacheDir = path.join(tmp, 'cache');
+  seedTugaoAndAlbaModels(modelsDir);
+
+  const mgr = new VoiceModelManager({ modelsDir, externalSearchDirs: [] });
+
+  try {
+    // 2. Discovers valid piper_exe.exe inside %USERPROFILE%\piper-1.9.3-install\bin automatically (NOT on PATH, empty piperSearchDirs)
+    const fakeUserProfile = path.join(tmp, 'userprofile');
+    const fakeLocalAppData = path.join(tmp, 'localappdata');
+    const userInstallBin = path.join(fakeUserProfile, 'piper-1.9.3-install', 'bin');
+    const userPiperExe = writeCompletePiperDir(userInstallBin, 'piper_exe.exe', 'x64', {
+      piperDll: true,
+      onnxRuntime: true,
+      providersSharedDll: true,
+      espeakDll: false,
+      espeakData: 'full',
+    });
+
+    // Also place a corrupt executable in %USERPROFILE%\piper\bin to ensure invalid binaries are ignored
+    const corruptUserBin = path.join(fakeUserProfile, 'piper', 'bin');
+    const corruptUserExe = writeCompletePiperDir(corruptUserBin, 'piper_exe.exe', 'invalid', {
+      piperDll: true,
+      onnxRuntime: true,
+      espeakDll: false,
+    });
+
+    let helpCallsForUserExe = 0;
+    const spawnedPaths: string[] = [];
+    const envDiscoverSvc = new VoiceService({
+      cacheDir,
+      modelManager: mgr,
+      platform: 'win32',
+      targetArch: 'x64',
+      env: { USERPROFILE: fakeUserProfile, LOCALAPPDATA: fakeLocalAppData },
+      piperSearchDirs: [],
+      execRunner: async (file, args) => {
+        if (file === 'where') throw new Error('not on PATH');
+        spawnedPaths.push(file);
+        if (file === userPiperExe) {
+          if (args.includes('--help')) {
+            helpCallsForUserExe += 1;
+            return { stdout: `OHF-Voice/piper1-gpl libpiper 1.9.3\n${PIPER_GPL_HELP}`, stderr: '' };
+          }
+          if (args.includes('--version')) return { stdout: 'piper_exe 1.9.3', stderr: '' };
+        }
+        throw new Error(`unexpected ${file}`);
+      },
+    });
+    try {
+      const probe = (await envDiscoverSvc.probeEngines({ forceRefresh: true })).find((p) => p.id === 'piper')!;
+      assert.equal(probe.status, 'ready');
+      assert.equal(probe.executablePath, userPiperExe);
+      assert.equal(probe.variant, 'piper1-gpl');
+      assert.equal(probe.version, '1.9.3');
+      assert.equal(probe.dependencies?.ok, true);
+      assert.equal(spawnedPaths.includes(corruptUserExe), false);
+      assert.equal(helpCallsForUserExe, 1);
+    } finally {
+      await envDiscoverSvc.shutdown();
+    }
+
+    // 3. Discovers piper_exe.exe inside %LOCALAPPDATA%\Programs\piper-1.9.3-install\bin
+    const localInstallBin = path.join(fakeLocalAppData, 'Programs', 'piper-1.9.3-install', 'bin');
+    const localPiperExe = writeCompletePiperDir(localInstallBin, 'piper_exe.exe', 'x64', {
+      piperDll: true,
+      onnxRuntime: true,
+      providersSharedDll: true,
+      espeakDll: false,
+    });
+    const localOnlySvc = new VoiceService({
+      cacheDir,
+      modelManager: mgr,
+      platform: 'win32',
+      targetArch: 'x64',
+      env: { USERPROFILE: path.join(tmp, 'empty-profile'), LOCALAPPDATA: fakeLocalAppData },
+      piperSearchDirs: [],
+      execRunner: async (file, args) => {
+        if (file === 'where') throw new Error('not on PATH');
+        if (file === localPiperExe) {
+          if (args.includes('--help')) return { stdout: PIPER_GPL_HELP, stderr: '' };
+          if (args.includes('--version')) return { stdout: 'piper_exe 1.9.3', stderr: '' };
+        }
+        throw new Error(`unexpected ${file}`);
+      },
+    });
+    try {
+      const probe = (await localOnlySvc.probeEngines({ forceRefresh: true })).find((p) => p.id === 'piper')!;
+      assert.equal(probe.status, 'ready');
+      assert.equal(probe.executablePath, localPiperExe);
+      assert.equal(probe.variant, 'piper1-gpl');
+    } finally {
+      await localOnlySvc.shutdown();
+    }
+
+    // 4. Custom install root in piperSearchDirs finds bin/piper_exe.exe and deduplicates against PATH
+    const customRoot = path.join(tmp, 'custom-root-install');
+    const customExe = writeCompletePiperDir(customRoot, 'piper_exe.exe', 'x64', {
+      cmakeLayout: true,
+      piperDll: true,
+      onnxRuntime: true,
+      providersSharedDll: true,
+      espeakDll: false,
+    });
+    // Also place a symlinked bin directory to verify directory symlinks are skipped
+    const symRoot = path.join(tmp, 'sym-root');
+    fs.mkdirSync(symRoot, { recursive: true });
+    fs.symlinkSync(path.join(customRoot, 'bin'), path.join(symRoot, 'bin'));
+
+    let dedupHelpCalls = 0;
+    const customDedupSvc = new VoiceService({
+      cacheDir,
+      modelManager: mgr,
+      platform: 'win32',
+      targetArch: 'x64',
+      env: { USERPROFILE: path.join(tmp, 'none-u'), LOCALAPPDATA: path.join(tmp, 'none-l') },
+      piperSearchDirs: [customRoot, path.join(customRoot, 'bin'), symRoot],
+      execRunner: async (file, args) => {
+        if (file === 'where') {
+          if (args[0] === 'piper_exe') {
+            // Return same executable with mixed slashes / different casing as PATH entry
+            return { stdout: `${customExe.replace(/\\/g, '/')}\r\n`, stderr: '' };
+          }
+          throw new Error('not found');
+        }
+        if (file === customExe || file === customExe.replace(/\\/g, '/')) {
+          if (args.includes('--help')) {
+            dedupHelpCalls += 1;
+            return { stdout: PIPER_GPL_HELP, stderr: '' };
+          }
+          if (args.includes('--version')) return { stdout: 'piper_exe 1.9.3', stderr: '' };
+        }
+        throw new Error(`unexpected ${file}`);
+      },
+    });
+    try {
+      const probe = (await customDedupSvc.probeEngines({ forceRefresh: true })).find((p) => p.id === 'piper')!;
+      assert.equal(probe.status, 'ready');
+      assert.equal(probe.variant, 'piper1-gpl');
+      assert.equal(probe.version, '1.9.3');
+      // Probed strictly ONCE despite appearing in PATH + customRoot + customRoot/bin + symlinked bin
+      assert.equal(dedupHelpCalls, 1);
+    } finally {
+      await customDedupSvc.shutdown();
+    }
+  } finally {
+    await mgr.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 

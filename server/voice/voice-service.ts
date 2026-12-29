@@ -61,8 +61,62 @@ export interface VoiceServiceOptions {
   platform?: NodeJS.Platform;
   targetArch?: string;
   piperSearchDirs?: string[];
+  env?: NodeJS.ProcessEnv;
   execRunner?: ExecFileRunner;
   fetchImpl?: typeof fetch;
+}
+
+/**
+ * Returns predictable, non-recursive external Piper installation directories
+ * for the given platform and environment without scanning the entire disk.
+ */
+export function getKnownPiperInstallDirs(
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv = process.env
+): string[] {
+  if (platform !== 'win32') return [];
+  const dirs: string[] = [];
+  const seen = new Set<string>();
+  const addDir = (candidate: string, isWinStyle: boolean) => {
+    const trimmed = candidate.trim();
+    if (!trimmed) return;
+    const normalized = isWinStyle ? path.win32.normalize(trimmed) : path.normalize(trimmed);
+    const key = normalized.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    dirs.push(normalized);
+  };
+
+  const userProfile = (env.USERPROFILE ?? '').trim();
+  const userIsWinStyle = /^[a-zA-Z]:/.test(userProfile) || userProfile.includes('\\');
+  const userPath = userIsWinStyle ? path.win32 : path;
+  if (userProfile && (path.isAbsolute(userProfile) || path.win32.isAbsolute(userProfile))) {
+    addDir(userPath.join(userProfile, 'piper-1.9.3-install', 'bin'), userIsWinStyle);
+    addDir(userPath.join(userProfile, 'piper-1.9.3-install'), userIsWinStyle);
+    addDir(userPath.join(userProfile, 'piper', 'bin'), userIsWinStyle);
+    addDir(userPath.join(userProfile, 'piper'), userIsWinStyle);
+    addDir(userPath.join(userProfile, 'piper1-gpl', 'bin'), userIsWinStyle);
+    addDir(userPath.join(userProfile, 'piper1-gpl'), userIsWinStyle);
+    addDir(userPath.join(userProfile, 'libpiper', 'bin'), userIsWinStyle);
+    addDir(userPath.join(userProfile, 'libpiper'), userIsWinStyle);
+  }
+
+  const localAppData = (env.LOCALAPPDATA ?? '').trim();
+  const localIsWinStyle = /^[a-zA-Z]:/.test(localAppData) || localAppData.includes('\\');
+  const localPath = localIsWinStyle ? path.win32 : path;
+  if (localAppData && (path.isAbsolute(localAppData) || path.win32.isAbsolute(localAppData))) {
+    addDir(localPath.join(localAppData, 'Programs', 'piper-1.9.3-install', 'bin'), localIsWinStyle);
+    addDir(localPath.join(localAppData, 'Programs', 'piper-1.9.3-install'), localIsWinStyle);
+    addDir(localPath.join(localAppData, 'Programs', 'piper'), localIsWinStyle);
+    addDir(localPath.join(localAppData, 'Programs', 'piper', 'bin'), localIsWinStyle);
+    addDir(localPath.join(localAppData, 'Programs', 'piper1-gpl'), localIsWinStyle);
+    addDir(localPath.join(localAppData, 'Programs', 'piper1-gpl', 'bin'), localIsWinStyle);
+    addDir(localPath.join(localAppData, 'Programs', 'libpiper'), localIsWinStyle);
+    addDir(localPath.join(localAppData, 'Programs', 'libpiper', 'bin'), localIsWinStyle);
+    addDir(localPath.join(localAppData, 'Jarvis', 'bin'), localIsWinStyle);
+  }
+
+  return dirs;
 }
 
 interface ProbeCacheEntry<T> {
@@ -762,6 +816,7 @@ export class VoiceService {
   private readonly platform: NodeJS.Platform;
   private readonly targetArch: string;
   private readonly piperSearchDirs?: string[];
+  private readonly env: NodeJS.ProcessEnv;
   private readonly execRunner: ExecFileRunner;
   private readonly fetchImpl: typeof fetch;
   private readonly activeSttControllers = new Map<string, AbortController>();
@@ -793,6 +848,7 @@ export class VoiceService {
     this.platform = options.platform ?? process.platform;
     this.targetArch = options.targetArch ?? process.arch;
     this.piperSearchDirs = options.piperSearchDirs;
+    this.env = options.env ?? process.env;
     this.execRunner = options.execRunner ?? createDefaultExecRunner(this.platform);
     this.fetchImpl = options.fetchImpl ?? fetch;
     if (!fs.existsSync(this.tempDir)) {
@@ -803,9 +859,10 @@ export class VoiceService {
   private async findExecutableCandidates(
     names: readonly string[],
     extraDirs: string[] = [],
-    forceRefresh = false
+    forceRefresh = false,
+    kind: 'piper' | 'generic' = 'generic'
   ): Promise<string[]> {
-    const cacheKey = `${names.join('|')}::${extraDirs.join('|')}`;
+    const cacheKey = `${kind}::${names.join('|')}::${extraDirs.join('|')}`;
     const cached = this.candidateListCache.get(cacheKey);
     if (!forceRefresh && cached && Date.now() - cached.checkedAt < PROBE_CACHE_TTL_MS) {
       return cached.paths;
@@ -814,10 +871,16 @@ export class VoiceService {
     const finder = this.platform === 'win32' ? 'where' : 'which';
     const seen = new Set<string>();
     const results: string[] = [];
+    const normalizeCandidateKey = (raw: string): string => {
+      const normalized = this.platform === 'win32'
+        ? path.win32.normalize(raw.replace(/\//g, '\\'))
+        : path.normalize(raw);
+      return this.platform === 'win32' ? normalized.toLowerCase() : normalized;
+    };
     const pushCandidate = (rawPath: string) => {
       const cleaned = rawPath.trim();
       if (!cleaned) return;
-      const key = this.platform === 'win32' ? cleaned.toLowerCase() : cleaned;
+      const key = normalizeCandidateKey(cleaned);
       if (seen.has(key)) return;
       seen.add(key);
       results.push(cleaned);
@@ -835,24 +898,51 @@ export class VoiceService {
       }
     }
 
-    const dirsToScan = [...extraDirs];
+    const dirsToScan: string[] = [];
+    const seenDirs = new Set<string>();
+    const pushDir = (rawDir: string) => {
+      const trimmed = rawDir.trim();
+      if (!trimmed) return;
+      const key = normalizeCandidateKey(trimmed);
+      if (seenDirs.has(key)) return;
+      seenDirs.add(key);
+      dirsToScan.push(trimmed);
+    };
+
+    for (const dir of extraDirs) {
+      pushDir(dir);
+      // Allow custom install roots (e.g. C:\Users\david\piper-1.9.3-install) without recursive disk scanning
+      if (kind === 'piper') {
+        const base = path.basename(path.normalize(dir)).toLowerCase();
+        if (base !== 'bin') {
+          pushDir(path.join(dir, 'bin'));
+        }
+      }
+    }
+
     if (this.platform === 'win32') {
-      const localAppData = process.env.LOCALAPPDATA;
-      if (localAppData) {
-        dirsToScan.push(
-          path.join(localAppData, 'Programs', 'piper'),
-          path.join(localAppData, 'Programs', 'piper', 'bin'),
-          path.join(localAppData, 'Programs', 'piper1-gpl'),
-          path.join(localAppData, 'Programs', 'piper1-gpl', 'bin'),
-          path.join(localAppData, 'Programs', 'libpiper'),
-          path.join(localAppData, 'Programs', 'libpiper', 'bin'),
-          path.join(localAppData, 'Jarvis', 'bin'),
-          path.join(localAppData, 'Programs', 'whisper.cpp')
-        );
+      if (kind === 'piper') {
+        for (const knownDir of getKnownPiperInstallDirs(this.platform, this.env)) {
+          pushDir(knownDir);
+        }
+      } else {
+        const localAppData = (this.env.LOCALAPPDATA ?? '').trim();
+        if (localAppData && (path.isAbsolute(localAppData) || path.win32.isAbsolute(localAppData))) {
+          pushDir(path.join(localAppData, 'Jarvis', 'bin'));
+          pushDir(path.join(localAppData, 'Programs', 'whisper.cpp'));
+        }
       }
     }
 
     for (const dir of dirsToScan) {
+      try {
+        const dirStat = fs.lstatSync(dir);
+        if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
+          continue;
+        }
+      } catch {
+        continue;
+      }
       for (const name of names) {
         const fileName = this.platform === 'win32' ? `${name}.exe` : name;
         const candidate = path.join(dir, fileName);
@@ -907,7 +997,8 @@ export class VoiceService {
     const candidates = await this.findExecutableCandidates(
       PIPER_EXECUTABLE_NAMES,
       this.piperSearchDirs ?? [],
-      forceRefresh
+      forceRefresh,
+      'piper'
     );
     if (candidates.length === 0) {
       return {
