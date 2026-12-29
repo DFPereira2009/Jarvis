@@ -97,6 +97,10 @@ export interface JarvisConfig {
     chatterboxEndpoint?: string;
     voiceCloningConsent?: boolean;
     persistTranscripts?: boolean;
+    ttsVolume?: number;
+    piperNoiseScale?: number;
+    piperNoiseWidth?: number;
+    piperSentenceSilence?: number;
   };
   network: {
     bindHost: string;

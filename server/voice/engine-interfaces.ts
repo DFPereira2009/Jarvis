@@ -1,4 +1,5 @@
 import type {
+  PiperCapabilities,
   SttEngineId,
   SttLanguageMode,
   SttQualityProfile,
@@ -34,6 +35,7 @@ export interface VoiceEngineProbeResult {
   variant?: string | null;
   version?: string | null;
   meetsPiper15?: boolean | null;
+  capabilities?: PiperCapabilities | null;
   compatible: boolean;
   modelInstalled?: boolean;
   canRunInference?: boolean;
@@ -79,6 +81,12 @@ export interface TtsSynthesizeRequest {
   rate: number;
   pitch: number;
   expressiveness?: number;
+  noiseScale?: number;
+  noiseWidth?: number;
+  sentenceSilence?: number;
+  volume?: number;
+  applyPiperVolume?: boolean;
+  disableTextNormalization?: boolean;
   useCpuFallback?: boolean;
   chatterboxEndpoint?: string;
   voiceCloningConsent?: boolean;

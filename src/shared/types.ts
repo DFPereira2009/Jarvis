@@ -1166,6 +1166,10 @@ export interface VoiceSettings {
   chatterboxEndpoint?: string;
   voiceCloningConsent?: boolean;
   persistTranscripts?: boolean;
+  ttsVolume?: number;
+  piperNoiseScale?: number;
+  piperNoiseWidth?: number;
+  piperSentenceSilence?: number;
 }
 
 export interface AppearanceSettings {

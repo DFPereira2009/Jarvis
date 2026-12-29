@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
@@ -268,18 +269,24 @@ test('phase8: electron-builder.yml matches Windows x64 policy, safe defaults, an
 
 test('phase8: Ollama runtime recovers when service becomes available later and cloud adapters stay independent', async () => {
   let ollamaOnline = false;
+  let unownedSpawnCalls = 0;
   const manager = new OllamaRuntimeManager({
     endpoint: 'http://127.0.0.1:11434',
     probeImpl: async () =>
       ollamaOnline
         ? { ok: true, responding: true, version: '0.6.0', models: [{ name: 'qwen4:latest' }] }
         : { ok: false, responding: false, error: 'ECONNREFUSED' },
-    findBinaryImpl: () => null,
+    findExecutableImpl: async () => null,
+    spawnImpl: () => {
+      unownedSpawnCalls += 1;
+      throw new Error('Must not spawn when Ollama executable is missing');
+    },
   });
 
-  // Initially absent/offline — fails gracefully without crashing or downloading models
+  // Initially absent/offline — fails gracefully without crashing, spawning, or downloading models
   const first = await manager.ensureRunning();
   assert.equal(first.ok, false);
+  assert.equal(unownedSpawnCalls, 0);
   assert.equal(manager.getState().status, 'not_installed');
 
   // Later Ollama becomes available externally — ensureRunning recovers seamlessly
@@ -292,6 +299,57 @@ test('phase8: Ollama runtime recovers when service becomes available later and c
   assert.equal(manager.getState().models.length, 1);
 
   await manager.dispose();
+
+  // Also verify recovery when binary exists, local startup fails (startup_failed), and external service comes online later
+  let failedOnline = false;
+  const observedStatuses = [];
+  const fakeBinary = '/mock/ollama';
+  const failRecoverManager = new OllamaRuntimeManager({
+    endpoint: 'http://127.0.0.1:11434',
+    pollIntervalMs: 5,
+    startupTimeoutMs: 100,
+    fsImpl: {
+      statSync: (p) => {
+        if (p === fakeBinary) return { isFile: () => true };
+        const err = new Error('ENOENT');
+        err.code = 'ENOENT';
+        throw err;
+      },
+    },
+    findExecutableImpl: async () => fakeBinary,
+    probeImpl: async () =>
+      failedOnline
+        ? { ok: true, responding: true, version: '0.6.0', models: [{ name: 'qwen4:latest' }] }
+        : { ok: false, responding: false, error: 'ECONNREFUSED' },
+    spawnImpl: () => {
+      const child = new EventEmitter();
+      child.pid = 41234;
+      child.exitCode = null;
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = () => true;
+      process.nextTick(() => {
+        child.exitCode = 1;
+        child.emit('exit', 1, null);
+      });
+      return child;
+    },
+  });
+  failRecoverManager.on('state-changed', (s) => observedStatuses.push(s.status));
+
+  const failedStart = await failRecoverManager.ensureRunning();
+  assert.equal(failedStart.ok, false);
+  assert.ok(observedStatuses.includes('starting'));
+  assert.equal(failRecoverManager.getState().status, 'startup_failed');
+
+  failedOnline = true;
+  const recovered = await failRecoverManager.ensureRunning();
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.reused, true);
+  assert.equal(recovered.ownership, 'external');
+  assert.equal(failRecoverManager.getState().status, 'ready');
+
+  await failRecoverManager.dispose();
 
   // Verify OpenRouter, NVIDIA, and Gemini provider modules do not import/depend on Ollama
   const providersDir = path.join(ROOT_DIR, 'server', 'ai-providers');

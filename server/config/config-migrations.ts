@@ -431,6 +431,42 @@ export function migrateConfig(raw: unknown): ConfigMigrationResult {
         }
       }
 
+      let ttsVolume: number | undefined;
+      if (rawVoice.ttsVolume !== undefined) {
+        if (typeof rawVoice.ttsVolume === 'number' && Number.isFinite(rawVoice.ttsVolume)) {
+          ttsVolume = Math.max(0.0, Math.min(1.0, rawVoice.ttsVolume));
+        } else {
+          warnings.push('Ignored invalid voice.ttsVolume during config migration.');
+        }
+      }
+
+      let piperNoiseScale: number | undefined;
+      if (rawVoice.piperNoiseScale !== undefined) {
+        if (typeof rawVoice.piperNoiseScale === 'number' && Number.isFinite(rawVoice.piperNoiseScale)) {
+          piperNoiseScale = Math.max(0.1, Math.min(1.2, rawVoice.piperNoiseScale));
+        } else {
+          warnings.push('Ignored invalid voice.piperNoiseScale during config migration.');
+        }
+      }
+
+      let piperNoiseWidth: number | undefined;
+      if (rawVoice.piperNoiseWidth !== undefined) {
+        if (typeof rawVoice.piperNoiseWidth === 'number' && Number.isFinite(rawVoice.piperNoiseWidth)) {
+          piperNoiseWidth = Math.max(0.1, Math.min(1.5, rawVoice.piperNoiseWidth));
+        } else {
+          warnings.push('Ignored invalid voice.piperNoiseWidth during config migration.');
+        }
+      }
+
+      let piperSentenceSilence: number | undefined;
+      if (rawVoice.piperSentenceSilence !== undefined) {
+        if (typeof rawVoice.piperSentenceSilence === 'number' && Number.isFinite(rawVoice.piperSentenceSilence)) {
+          piperSentenceSilence = Math.max(0.0, Math.min(1.5, rawVoice.piperSentenceSilence));
+        } else {
+          warnings.push('Ignored invalid voice.piperSentenceSilence during config migration.');
+        }
+      }
+
       return {
         language: migratedVoiceLang,
         wakeWord: asString(rawVoice.wakeWord, voiceLang === 'pt-PT' ? 'Olá, Jarvis' : 'Hey Jarvis'),
@@ -455,6 +491,10 @@ export function migrateConfig(raw: unknown): ConfigMigrationResult {
         ...(chatterboxEndpoint !== undefined ? { chatterboxEndpoint } : {}),
         ...(voiceCloningConsent !== undefined ? { voiceCloningConsent } : {}),
         ...(persistTranscripts !== undefined ? { persistTranscripts } : {}),
+        ...(ttsVolume !== undefined ? { ttsVolume } : {}),
+        ...(piperNoiseScale !== undefined ? { piperNoiseScale } : {}),
+        ...(piperNoiseWidth !== undefined ? { piperNoiseWidth } : {}),
+        ...(piperSentenceSilence !== undefined ? { piperSentenceSilence } : {}),
       };
     })(),
     network: {

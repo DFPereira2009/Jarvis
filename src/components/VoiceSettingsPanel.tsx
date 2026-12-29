@@ -15,9 +15,11 @@ import {
 import type { ClientSoftwareReport } from '../shared/configTypes';
 import type { OpenJarvisState } from '../shared/types';
 import {
+  PIPER_TUGAO_RECOMMENDED_PARAMS,
   formatVoiceBytes,
   getDefaultTtsModelForLanguage,
   type AssessedVoiceModelItem,
+  type PiperCapabilities,
   type VoiceDownloadJob,
   type VoiceEngineDescriptor,
   type VoiceModelReadinessState,
@@ -34,12 +36,24 @@ interface VoiceProbeInfo {
   variant?: string | null;
   version?: string | null;
   meetsPiper15?: boolean | null;
+  capabilities?: PiperCapabilities | null;
   compatible: boolean;
   modelInstalled?: boolean;
   canRunInference?: boolean;
   endpoint?: string | null;
   status: 'ready' | 'model_missing' | 'unavailable' | 'incompatible' | 'external_not_configured' | 'planned';
   detail: string;
+}
+
+interface PiperDefaultsInfo {
+  rate: number;
+  ttsVolume: number;
+  noiseScale: number;
+  noiseWidth: number;
+  sentenceSilence: number;
+  sampleRate: number | null;
+  voiceCode: string | null;
+  fromModelConfig: boolean;
 }
 
 interface VoiceStatusResponse {
@@ -57,6 +71,7 @@ interface VoiceStatusResponse {
   };
   engines: VoiceEngineDescriptor[];
   probes: VoiceProbeInfo[];
+  piperDefaults?: PiperDefaultsInfo;
   models: AssessedVoiceModelItem[];
   jobs: VoiceDownloadJob[];
   privacy: {
@@ -129,7 +144,9 @@ export function VoiceSettingsPanel({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [endpointDraft, setEndpointDraft] = useState(state.voiceSettings.chatterboxEndpoint ?? '');
   const [wakeWordDraft, setWakeWordDraft] = useState(state.voiceSettings.wakeWord);
-  const [testPhrase, setTestPhrase] = useState('Olá! O sistema de voz offline do Jarvis está operacional.');
+  const [testPhrase, setTestPhrase] = useState(
+    'Bom dia. O Jarvis está operacional. Hoje são 29 de dezembro de 2026, são 09 horas e 30 minutos, e a temperatura é de 18,5 graus. A ligação à Internet está indisponível, mas continuo a funcionar localmente.'
+  );
   const [fileBusy, setFileBusy] = useState(false);
   const [fileTranscript, setFileTranscript] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -328,6 +345,18 @@ export function VoiceSettingsPanel({
         ? 'chatterbox-multilingual-local'
         : 'default');
   const selectedTtsModelEntry = compatibleTtsModels.find((m) => m.id === selectedTtsModelId) ?? null;
+  const piperProbe = probeMap.get('tts:piper');
+  const piperCaps = piperProbe?.capabilities ?? null;
+  const piperProbeKnown = Boolean(piperProbe?.executableFound && piperProbe?.compatible && piperCaps);
+  const piperDefaults = status?.piperDefaults;
+  const recNoiseScale = piperDefaults?.noiseScale ?? PIPER_TUGAO_RECOMMENDED_PARAMS.noiseScale;
+  const recNoiseWidth = piperDefaults?.noiseWidth ?? PIPER_TUGAO_RECOMMENDED_PARAMS.noiseWidth;
+  const recSentenceSilence = piperDefaults?.sentenceSilence ?? PIPER_TUGAO_RECOMMENDED_PARAMS.sentenceSilence;
+  const currentVolume = state.voiceSettings.ttsVolume ?? PIPER_TUGAO_RECOMMENDED_PARAMS.ttsVolume;
+  const currentNoiseScale = state.voiceSettings.piperNoiseScale ?? recNoiseScale;
+  const currentNoiseWidth = state.voiceSettings.piperNoiseWidth ?? recNoiseWidth;
+  const currentSentenceSilence = state.voiceSettings.piperSentenceSilence ?? recSentenceSilence;
+  const computedLengthScale = Number((1 / Math.min(2.0, Math.max(0.5, state.voiceSettings.rate || 1.15))).toFixed(2));
 
   const commitWakeWord = useCallback(
     (raw: string) => {
@@ -796,11 +825,14 @@ export function VoiceSettingsPanel({
           </label>
 
           <label className="block space-y-1 text-xs text-slate-400">
-            <span>Velocidade ({state.voiceSettings.rate.toFixed(2)}×)</span>
+            <span>
+              Velocidade ({state.voiceSettings.rate.toFixed(2)}×
+              {activeTtsEngine === 'piper' ? ` · length_scale ${computedLengthScale.toFixed(2)}` : ''})
+            </span>
             <input
               type="range"
               min={0.7}
-              max={1.4}
+              max={1.5}
               step={0.05}
               value={state.voiceSettings.rate}
               onChange={(e) => void applyVoicePatch({ rate: Number(e.target.value) })}
@@ -809,7 +841,20 @@ export function VoiceSettingsPanel({
           </label>
 
           <label className="block space-y-1 text-xs text-slate-400">
-            <span>Tom / Pitch ({state.voiceSettings.pitch.toFixed(2)})</span>
+            <span>Volume da voz ({Math.round(currentVolume * 100)}%)</span>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={currentVolume}
+              onChange={(e) => void applyVoicePatch({ ttsVolume: Number(e.target.value) })}
+              className="w-full accent-cyan-400"
+            />
+          </label>
+
+          <label className="block space-y-1 text-xs text-slate-400">
+            <span>Tom / Pitch ({state.voiceSettings.pitch.toFixed(2)} · Web Speech / eSpeak)</span>
             <input
               type="range"
               min={0.7}
@@ -820,6 +865,135 @@ export function VoiceSettingsPanel({
               className="w-full accent-cyan-400"
             />
           </label>
+
+          {activeTtsEngine === 'piper' && (
+            <div className="sm:col-span-2 rounded-lg border border-slate-800 bg-[#06090F] p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-semibold text-slate-100">
+                    Afinamento Piper &amp; Tugão ({selectedTtsModelEntry?.name || selectedTtsModelId})
+                  </div>
+                  <p className="text-[10px] text-slate-400">
+                    Normalização PT-PT ativa (números, datas, horas, percentagens, abreviaturas e URLs) sem reiniciar o Jarvis.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void applyVoicePatch({
+                      rate: piperDefaults?.rate ?? PIPER_TUGAO_RECOMMENDED_PARAMS.rate,
+                      ttsVolume: piperDefaults?.ttsVolume ?? PIPER_TUGAO_RECOMMENDED_PARAMS.ttsVolume,
+                      piperNoiseScale: recNoiseScale,
+                      piperNoiseWidth: recNoiseWidth,
+                      piperSentenceSilence: recSentenceSilence,
+                    }).then((res) => {
+                      if (!res || res.ok !== false) {
+                        setActionMsg({
+                          text: 'Valores recomendados do Piper Tugão restaurados (velocidade 1.15×, volume 100%).',
+                          tone: 'ok',
+                        });
+                      }
+                    });
+                  }}
+                  className="rounded-lg border border-cyan-400/40 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-medium text-cyan-200 hover:bg-cyan-500/25"
+                >
+                  Restaurar recomendados
+                </button>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5 text-[10px]">
+                {piperProbeKnown && piperCaps ? (
+                  <>
+                    <span className="rounded border border-emerald-400/35 bg-emerald-500/10 px-1.5 py-0.5 text-emerald-200">
+                      Velocidade ({piperCaps.lengthScaleFlag || 'length_scale'})
+                    </span>
+                    <span
+                      className={`rounded border px-1.5 py-0.5 ${
+                        piperCaps.noiseScaleFlag
+                          ? 'border-emerald-400/35 bg-emerald-500/10 text-emerald-200'
+                          : 'border-slate-700 bg-slate-800/60 text-slate-400'
+                      }`}
+                    >
+                      Noise scale ({piperCaps.noiseScaleFlag || 'não suportado pela CLI'})
+                    </span>
+                    <span
+                      className={`rounded border px-1.5 py-0.5 ${
+                        piperCaps.noiseWidthFlag
+                          ? 'border-emerald-400/35 bg-emerald-500/10 text-emerald-200'
+                          : 'border-slate-700 bg-slate-800/60 text-slate-400'
+                      }`}
+                    >
+                      Noise width ({piperCaps.noiseWidthFlag || 'não suportado pela CLI'})
+                    </span>
+                    <span
+                      className={`rounded border px-1.5 py-0.5 ${
+                        piperCaps.sentenceSilenceFlag
+                          ? 'border-emerald-400/35 bg-emerald-500/10 text-emerald-200'
+                          : 'border-slate-700 bg-slate-800/60 text-slate-400'
+                      }`}
+                    >
+                      Pausa ({piperCaps.sentenceSilenceFlag || 'não suportado pela CLI'})
+                    </span>
+                    <span className="rounded border border-sky-400/35 bg-sky-500/10 px-1.5 py-0.5 text-sky-200">
+                      Volume: reprodução local{piperCaps.volumeFlag ? ' (+ --volume detetado)' : ''}
+                    </span>
+                  </>
+                ) : (
+                  <span className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-slate-400">
+                    Executável Piper não detetado neste ambiente — os parâmetros ficam guardados para quando o motor estiver ativo.
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <label className="block space-y-1 text-xs text-slate-400">
+                  <span>
+                    Noise scale ({currentNoiseScale.toFixed(3)} · rec. {recNoiseScale})
+                  </span>
+                  <input
+                    type="range"
+                    min={0.1}
+                    max={1.2}
+                    step={0.01}
+                    disabled={piperProbeKnown && !piperCaps?.noiseScaleFlag}
+                    value={currentNoiseScale}
+                    onChange={(e) => void applyVoicePatch({ piperNoiseScale: Number(e.target.value) })}
+                    className="w-full accent-cyan-400 disabled:opacity-45"
+                  />
+                </label>
+
+                <label className="block space-y-1 text-xs text-slate-400">
+                  <span>
+                    Noise width ({currentNoiseWidth.toFixed(2)} · rec. {recNoiseWidth})
+                  </span>
+                  <input
+                    type="range"
+                    min={0.1}
+                    max={1.5}
+                    step={0.01}
+                    disabled={piperProbeKnown && !piperCaps?.noiseWidthFlag}
+                    value={currentNoiseWidth}
+                    onChange={(e) => void applyVoicePatch({ piperNoiseWidth: Number(e.target.value) })}
+                    className="w-full accent-cyan-400 disabled:opacity-45"
+                  />
+                </label>
+
+                <label className="block space-y-1 text-xs text-slate-400">
+                  <span>Pausa entre frases ({currentSentenceSilence.toFixed(2)}s)</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    disabled={piperProbeKnown && !piperCaps?.sentenceSilenceFlag}
+                    value={currentSentenceSilence}
+                    onChange={(e) => void applyVoicePatch({ piperSentenceSilence: Number(e.target.value) })}
+                    className="w-full accent-cyan-400 disabled:opacity-45"
+                  />
+                </label>
+              </div>
+            </div>
+          )}
 
           {activeTtsEngine === 'chatterbox-local' && (
             <>

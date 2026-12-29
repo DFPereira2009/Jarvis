@@ -461,3 +461,59 @@ test('migrateConfig normalizes invalid voice fields, preserves legacy configs wi
   assert.deepEqual(twice.config.voice, normalized.config.voice);
 });
 
+test('ConfigManager persists Piper Tugão prosody tuning fields and uses 1.15 initial speed default without inventing legacy keys', () => {
+  const tmpRoot = createTempDir('jarvis-cfg-piper-');
+  try {
+    const cleanMgr = new ConfigManager({ dataRoot: tmpRoot, platform: 'win32' });
+    assert.equal(cleanMgr.getConfig().voice.rate, 1.15);
+
+    cleanMgr.updateUserPreferences(
+      {
+        voice: {
+          ...cleanMgr.getConfig().voice,
+          ttsEngine: 'piper',
+          ttsModelId: 'piper-pt-pt-tugao-medium',
+          ttsVolume: 0.85,
+          piperNoiseScale: 0.6,
+          piperNoiseWidth: 0.75,
+          piperSentenceSilence: 0.25,
+        },
+      },
+      [
+        'voice.ttsEngine',
+        'voice.ttsModelId',
+        'voice.ttsVolume',
+        'voice.piperNoiseScale',
+        'voice.piperNoiseWidth',
+        'voice.piperSentenceSilence',
+      ]
+    );
+
+    const reloadedMgr = new ConfigManager({ dataRoot: tmpRoot, platform: 'win32' });
+    const v = reloadedMgr.getConfig().voice;
+    assert.equal(v.rate, 1.15);
+    assert.equal(v.ttsVolume, 0.85);
+    assert.equal(v.piperNoiseScale, 0.6);
+    assert.equal(v.piperNoiseWidth, 0.75);
+    assert.equal(v.piperSentenceSilence, 0.25);
+
+    const clamped = migrateConfig({
+      schemaVersion: 2,
+      language: 'pt-PT',
+      voice: {
+        ttsVolume: 5,
+        piperNoiseScale: 0.01,
+        piperNoiseWidth: 9,
+        piperSentenceSilence: -2,
+      },
+    });
+    assert.equal(clamped.config.voice.ttsVolume, 1.0);
+    assert.equal(clamped.config.voice.piperNoiseScale, 0.1);
+    assert.equal(clamped.config.voice.piperNoiseWidth, 1.5);
+    assert.equal(clamped.config.voice.piperSentenceSilence, 0.0);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+

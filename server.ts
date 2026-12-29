@@ -566,6 +566,10 @@ function syncStoreWithConfig(cfg: JarvisConfig): void {
     if (cfg.voice.chatterboxEndpoint !== undefined) draft.voiceSettings.chatterboxEndpoint = cfg.voice.chatterboxEndpoint;
     if (cfg.voice.voiceCloningConsent !== undefined) draft.voiceSettings.voiceCloningConsent = cfg.voice.voiceCloningConsent;
     if (cfg.voice.persistTranscripts !== undefined) draft.voiceSettings.persistTranscripts = cfg.voice.persistTranscripts;
+    if (cfg.voice.ttsVolume !== undefined) draft.voiceSettings.ttsVolume = cfg.voice.ttsVolume;
+    if (cfg.voice.piperNoiseScale !== undefined) draft.voiceSettings.piperNoiseScale = cfg.voice.piperNoiseScale;
+    if (cfg.voice.piperNoiseWidth !== undefined) draft.voiceSettings.piperNoiseWidth = cfg.voice.piperNoiseWidth;
+    if (cfg.voice.piperSentenceSilence !== undefined) draft.voiceSettings.piperSentenceSilence = cfg.voice.piperSentenceSilence;
 
     draft.routingConfig.preferLocal = cfg.ai.preferLocal;
     draft.routingConfig.cloudEnabled = cfg.ai.cloudEnabled;
@@ -2797,6 +2801,10 @@ app.get('/api/voice/status', async (req: AuthenticatedRequest, res) => {
     },
     buildProbeLookupMap(probes)
   );
+  const activePiperModelId =
+    vs.ttsEngine === 'piper' && vs.ttsModelId
+      ? vs.ttsModelId
+      : getDefaultTtsModelForLanguage(vs.language || 'pt-PT');
   res.json({
     ok: true,
     settings: vs,
@@ -2804,6 +2812,7 @@ app.get('/api/voice/status', async (req: AuthenticatedRequest, res) => {
     storageDir: voiceModelManager.voiceModelsRoot,
     engines: voiceService.getEngineCatalog(),
     probes,
+    piperDefaults: voiceService.getPiperRecommendedDefaults(activePiperModelId),
     models,
     jobs: voiceModelManager.listJobs(),
     privacy: {
@@ -3068,6 +3077,10 @@ app.post('/api/voice/tts/synthesize', async (req: AuthenticatedRequest, res) => 
     rate: typeof req.body?.rate === 'number' ? req.body.rate : vs.rate,
     pitch: typeof req.body?.pitch === 'number' ? req.body.pitch : vs.pitch,
     expressiveness: typeof req.body?.expressiveness === 'number' ? req.body.expressiveness : vs.ttsExpressiveness,
+    noiseScale: typeof req.body?.noiseScale === 'number' ? req.body.noiseScale : vs.piperNoiseScale,
+    noiseWidth: typeof req.body?.noiseWidth === 'number' ? req.body.noiseWidth : vs.piperNoiseWidth,
+    sentenceSilence: typeof req.body?.sentenceSilence === 'number' ? req.body.sentenceSilence : vs.piperSentenceSilence,
+    disableTextNormalization: req.body?.disableTextNormalization === true,
     useCpuFallback: Boolean(req.body?.useCpuFallback ?? vs.ttsUseCpuFallback),
     chatterboxEndpoint: endpointRaw,
     voiceCloningConsent: Boolean(vs.voiceCloningConsent),

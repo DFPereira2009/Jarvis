@@ -12,7 +12,14 @@ import { validateConfigPatch, validateVoiceSettingsPatch } from '../security/val
 import { detectVoiceCapabilities } from '../system/software-detection';
 import type { ExecFileRunner } from './engine-interfaces';
 import { VoiceModelManager, resolveSafeVoiceSubpath } from './voice-model-manager';
-import { VoiceService, buildPiperArgs, classifyPiperHelpOutput, classifyWhisperHelpOutput } from './voice-service';
+import {
+  VoiceService,
+  buildPiperArgs,
+  classifyPiperHelpOutput,
+  classifyWhisperHelpOutput,
+  detectPiperCapabilities,
+  readPiperModelInferenceDefaults,
+} from './voice-service';
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -1287,6 +1294,10 @@ test('Voice HTTP integration: 13-field settings persistence across restart, requ
       chatterboxEndpoint: 'http://127.0.0.1:8123',
       voiceCloningConsent: true,
       persistTranscripts: false,
+      ttsVolume: 0.85,
+      piperNoiseScale: 0.64,
+      piperNoiseWidth: 0.77,
+      piperSentenceSilence: 0.25,
     };
 
     const putResp = await fetch(`${srv1.baseUrl}/api/settings/voice`, {
@@ -1382,13 +1393,25 @@ test('Voice HTTP integration: 13-field settings persistence across restart, requ
     assert.equal(v.chatterboxEndpoint, 'http://127.0.0.1:8123');
     assert.equal(v.voiceCloningConsent, true);
     assert.equal(v.persistTranscripts, false);
+    assert.equal(v.ttsVolume, 0.85);
+    assert.equal(v.piperNoiseScale, 0.64);
+    assert.equal(v.piperNoiseWidth, 0.77);
+    assert.equal(v.piperSentenceSilence, 0.25);
 
     const statusResp = await fetch(`${srv2.baseUrl}/api/voice/status`, { headers: authHeaders2 });
     assert.equal(statusResp.status, 200);
-    const statusJson = (await statusResp.json()) as { settings: Record<string, unknown> };
+    const statusJson = (await statusResp.json()) as {
+      settings: Record<string, unknown>;
+      piperDefaults?: { rate: number; ttsVolume: number; noiseScale: number; noiseWidth: number; sentenceSilence: number };
+    };
     assert.equal(statusJson.settings.sttEngine, 'whisper-cpp');
     assert.equal(statusJson.settings.ttsModelId, 'piper-en-gb-alba-medium');
     assert.equal(statusJson.settings.persistTranscripts, false);
+    assert.equal(statusJson.settings.ttsVolume, 0.85);
+    assert.equal(statusJson.settings.piperNoiseScale, 0.64);
+    assert.equal(statusJson.settings.piperNoiseWidth, 0.77);
+    assert.equal(statusJson.settings.piperSentenceSilence, 0.25);
+    assert.equal(statusJson.piperDefaults?.rate, 1.15);
 
     // Confirm ephemeral voice turn did NOT survive restart, while pre-existing desktop turn DID
     const stateAfterRestartResp = await fetch(`${srv2.baseUrl}/api/state`, { headers: authHeaders2 });
@@ -1808,4 +1831,197 @@ test('Voice HTTP integration (M1, M2, B2): ephemeral approvals, cloud consent vo
     await new Promise<void>((resolve) => mockNvidia.close(() => resolve()));
   }
 });
+
+test('VoiceService: Piper Tugão .onnx.json defaults, safe CLI capability flags, PT-PT text normalization, and non-PT isolation', async () => {
+  const tmp = makeTempDir('jarvis-voice-tugao-');
+  const modelsDir = path.join(tmp, 'models');
+  const cacheDir = path.join(tmp, 'cache');
+  const tugaoDir = path.join(modelsDir, 'voice', 'tts', 'piper-pt-pt-tugao-medium');
+  const albaDir = path.join(modelsDir, 'voice', 'tts', 'piper-en-gb-alba-medium');
+  fs.mkdirSync(tugaoDir, { recursive: true });
+  fs.mkdirSync(albaDir, { recursive: true });
+
+  const tugaoOnnx = path.join(tugaoDir, 'pt_PT-tugao-medium.onnx');
+  fs.writeFileSync(tugaoOnnx, Buffer.from('onnx'));
+  fs.writeFileSync(
+    `${tugaoOnnx}.json`,
+    JSON.stringify({
+      audio: { sample_rate: 22050 },
+      espeak: { voice: 'pt-pt' },
+      inference: { noise_scale: 0.62, length_scale: 1.0, noise_w: 0.78 },
+    })
+  );
+
+  const albaOnnx = path.join(albaDir, 'en_GB-alba-medium.onnx');
+  fs.writeFileSync(albaOnnx, Buffer.from('onnx'));
+  fs.writeFileSync(`${albaOnnx}.json`, JSON.stringify({ inference: { noise_scale: 0.667, noise_w: 0.8 } }));
+
+  const modelDefaults = readPiperModelInferenceDefaults(tugaoOnnx);
+  assert.equal(modelDefaults.fromJson, true);
+  assert.equal(modelDefaults.noiseScale, 0.62);
+  assert.equal(modelDefaults.noiseWidth, 0.78);
+  assert.equal(modelDefaults.sampleRate, 22050);
+  assert.equal(modelDefaults.voiceCode, 'pt-pt');
+
+  // buildPiperArgs emits ONLY capabilities actually present in --help
+  const gplFullHelp = `
+usage: piper [options]
+  --model FILE
+  --output-file FILE
+  --length-scale VALUE
+  --noise-scale VALUE
+  --noise-w-scale VALUE
+  --sentence-silence SECONDS
+  --volume VALUE
+`;
+  const gplCaps = detectPiperCapabilities(gplFullHelp);
+  const gplArgsNoVol = buildPiperArgs('piper1-gpl', tugaoOnnx, '/out.wav', 1 / 1.15, {
+    capabilities: gplCaps,
+    noiseScale: 0.62,
+    noiseWidth: 0.78,
+    sentenceSilence: 0.25,
+    volume: 0.5,
+    applyVolumeFlag: false,
+  });
+  assert.deepEqual(gplArgsNoVol, [
+    '--model',
+    tugaoOnnx,
+    '--output-file',
+    '/out.wav',
+    '--length-scale',
+    '0.87',
+    '--noise-scale',
+    '0.62',
+    '--noise-w-scale',
+    '0.78',
+    '--sentence-silence',
+    '0.25',
+  ]);
+  assert.equal(gplArgsNoVol.includes('--volume'), false);
+
+  const minimalArgs = buildPiperArgs('rhasspy-cpp', tugaoOnnx, '/out.wav', 1 / 1.15, {
+    capabilities: detectPiperCapabilities('piper --model M --output_file O --length_scale 1'),
+    noiseScale: 0.5,
+    noiseWidth: 0.5,
+    sentenceSilence: 0.4,
+  });
+  assert.equal(minimalArgs.includes('--noise_scale'), false);
+  assert.equal(minimalArgs.includes('--noise_w'), false);
+  assert.equal(minimalArgs.includes('--sentence_silence'), false);
+
+  const validWav = makeValidWhisperWav(0.2);
+  let capturedArgs: string[] = [];
+  let capturedStdin = '';
+  let currentHelp = gplFullHelp;
+
+  const execRunner: ExecFileRunner = async (file, args, options) => {
+    if (file === 'which' || file === 'where') {
+      if (args[0] === 'piper') return { stdout: '/usr/local/bin/piper\n', stderr: '' };
+      throw new Error('not found');
+    }
+    if (file.endsWith('piper')) {
+      if (args.includes('--help')) return { stdout: currentHelp, stderr: '' };
+      if (args.includes('--version')) return { stdout: 'piper 1.5.2', stderr: '' };
+      capturedArgs = args;
+      capturedStdin = typeof options.stdin === 'string' ? options.stdin : options.stdin?.toString('utf8') ?? '';
+      const outFlag = args.includes('--output-file') ? '--output-file' : '--output_file';
+      const outIdx = args.indexOf(outFlag);
+      if (outIdx !== -1) fs.writeFileSync(args[outIdx + 1], validWav);
+      return { stdout: '', stderr: '' };
+    }
+    throw new Error(`unexpected ${file}`);
+  };
+
+  const mgr = new VoiceModelManager({ modelsDir, externalSearchDirs: [] });
+  const service = new VoiceService({ cacheDir, modelManager: mgr, execRunner });
+
+  try {
+    const probes = await service.probeEngines({ forceRefresh: true });
+    const piperProbe = probes.find((p) => p.id === 'piper')!;
+    assert.equal(piperProbe.capabilities?.noiseWidthFlag, '--noise-w-scale');
+    assert.equal(piperProbe.capabilities?.sentenceSilenceFlag, '--sentence-silence');
+    assert.equal(service.getPiperRecommendedDefaults('piper-pt-pt-tugao-medium').noiseScale, 0.62);
+
+    // 1. PT-PT synthesis normalizes benchmark text and uses .onnx.json defaults + rate 1.15 -> length-scale 0.87
+    const ptRes = await service.synthesizeSpeech({
+      requestId: 'tts-tugao-norm',
+      text: 'Hoje são 29 de dezembro de 2026, são 09:30, temperatura 18,5 °C.',
+      engineId: 'piper',
+      modelId: 'piper-pt-pt-tugao-medium',
+      language: 'pt-PT',
+      rate: 1.15,
+      pitch: 1.0,
+    });
+    assert.equal(ptRes.ok, true);
+    assert.match(capturedStdin, /vinte e nove de dezembro de dois mil e vinte e seis/);
+    assert.match(capturedStdin, /nove horas e trinta minutos/);
+    assert.match(capturedStdin, /dezoito vírgula cinco graus Celsius/);
+    assert.ok(capturedArgs.includes('--length-scale') && capturedArgs.includes('0.87'));
+    assert.ok(capturedArgs.includes('--noise-scale') && capturedArgs.includes('0.62'));
+    assert.ok(capturedArgs.includes('--noise-w-scale') && capturedArgs.includes('0.78'));
+    assert.ok(capturedArgs.includes('--sentence-silence') && capturedArgs.includes('0.2'));
+
+    // 2. en-GB synthesis must NOT apply PT-PT text normalization
+    const enRes = await service.synthesizeSpeech({
+      requestId: 'tts-alba-en',
+      text: 'Temperature is 18.5 degrees at 09:30.',
+      engineId: 'piper',
+      modelId: 'piper-en-gb-alba-medium',
+      language: 'en-GB',
+      rate: 1.15,
+      pitch: 1.0,
+    });
+    assert.equal(enRes.ok, true);
+    assert.equal(capturedStdin, 'Temperature is 18.5 degrees at 09:30.\n');
+
+    // 3. rhasspy/piper variant without --volume or --sentence_silence sends ONLY supported flags
+    currentHelp = `
+usage: piper [options]
+  --model FILE
+  --output_file FILE
+  --length_scale VALUE
+  --noise_scale VALUE
+  --noise_w VALUE
+`;
+    await service.probeEngines({ forceRefresh: true });
+    const cppRes = await service.synthesizeSpeech({
+      requestId: 'tts-tugao-cpp',
+      text: 'Teste 50%.',
+      engineId: 'piper',
+      modelId: 'piper-pt-pt-tugao-medium',
+      language: 'pt-PT',
+      rate: 1.15,
+      pitch: 1.0,
+      noiseScale: 0.55,
+      noiseWidth: 0.9,
+      sentenceSilence: 0.35,
+    });
+    assert.equal(cppRes.ok, true);
+    assert.equal(capturedStdin, 'Teste cinquenta por cento.\n');
+    assert.ok(capturedArgs.includes('--noise_scale') && capturedArgs.includes('0.55'));
+    assert.ok(capturedArgs.includes('--noise_w') && capturedArgs.includes('0.9'));
+    assert.equal(capturedArgs.includes('--sentence_silence'), false);
+    assert.equal(capturedArgs.includes('--volume'), false);
+
+    // 4. Validation accepts/rejects new Piper tuning & volume fields cleanly
+    assert.equal(
+      validateVoiceSettingsPatch({
+        rate: 1.15,
+        ttsVolume: 0.9,
+        piperNoiseScale: 0.667,
+        piperNoiseWidth: 0.8,
+        piperSentenceSilence: 0.2,
+      }).ok,
+      true
+    );
+    assert.equal(validateVoiceSettingsPatch({ ttsVolume: 1.5 }).ok, false);
+    assert.equal(validateVoiceSettingsPatch({ piperNoiseScale: 0.02 }).ok, false);
+    assert.equal(validateVoiceSettingsPatch({ piperSentenceSilence: 4 }).ok, false);
+  } finally {
+    await service.shutdown();
+    await mgr.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 

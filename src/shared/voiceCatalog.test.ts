@@ -9,6 +9,7 @@ import {
   classifyEspeakHelpOutput,
   classifyVoiceRuntimeError,
   deriveModelReadiness,
+  detectPiperCapabilities,
   formatVoiceBytes,
   getCuratedVoiceModel,
   getDefaultSttModelForEngine,
@@ -23,6 +24,7 @@ import {
   validateVoiceModelId,
   validateVoiceRequestId,
 } from './voiceCatalog';
+import { normalizePtPtForSpeech } from './ptPtVoiceNormalizer';
 import {
   buildPendingConsentChallenge,
   resolveConsentResendArgs,
@@ -473,4 +475,111 @@ test('chatConsentHelper (M2): preserves source="voice" and attachment metadata a
   assert.equal(desktopResend.options.source, 'desktop');
   assert.equal(desktopResend.options.consentToken, 'consent-tok-desk-1');
 });
+
+test('voiceCatalog: detectPiperCapabilities distinguishes piper1-gpl, rhasspy-cpp, and minimal binaries without inventing flags', () => {
+  const gplHelp = `
+usage: piper [options]
+  --model FILE
+  --output-file FILE
+  --length-scale VALUE
+  --noise-scale VALUE
+  --noise-w-scale VALUE
+  --sentence-silence SECONDS
+  --volume FLOAT
+`;
+  const gplCaps = detectPiperCapabilities(gplHelp);
+  assert.equal(gplCaps.outputFileFlag, '--output-file');
+  assert.equal(gplCaps.lengthScaleFlag, '--length-scale');
+  assert.equal(gplCaps.noiseScaleFlag, '--noise-scale');
+  assert.equal(gplCaps.noiseWidthFlag, '--noise-w-scale');
+  assert.equal(gplCaps.sentenceSilenceFlag, '--sentence-silence');
+  assert.equal(gplCaps.volumeFlag, '--volume');
+
+  const cppHelp = `
+usage: piper [options]
+  --model FILE
+  --output_file FILE
+  --length_scale VALUE
+  --noise_scale VALUE
+  --noise_w VALUE
+  --sentence_silence SECONDS
+`;
+  const cppCaps = detectPiperCapabilities(cppHelp);
+  assert.equal(cppCaps.outputFileFlag, '--output_file');
+  assert.equal(cppCaps.lengthScaleFlag, '--length_scale');
+  assert.equal(cppCaps.noiseScaleFlag, '--noise_scale');
+  assert.equal(cppCaps.noiseWidthFlag, '--noise_w');
+  assert.equal(cppCaps.sentenceSilenceFlag, '--sentence_silence');
+  assert.equal(cppCaps.volumeFlag, null);
+
+  const minimalCaps = detectPiperCapabilities('piper --model M --output_file O --length_scale 1');
+  assert.equal(minimalCaps.noiseScaleFlag, null);
+  assert.equal(minimalCaps.noiseWidthFlag, null);
+  assert.equal(minimalCaps.sentenceSilenceFlag, null);
+  assert.equal(minimalCaps.volumeFlag, null);
+});
+
+test('ptPtVoiceNormalizer: covers benchmark phrase, pt-PT numbers/dates, times/percentages, abbreviations, punctuation, tech terms, URLs, and length limits', () => {
+  // 1. Main benchmark phrase
+  const benchmark =
+    'Bom dia. O Jarvis está operacional. Hoje são 29 de dezembro de 2026, são 09 horas e 30 minutos, e a temperatura é de 18,5 graus. A ligação à Internet está indisponível, mas continuo a funcionar localmente.';
+  const normBenchmark = normalizePtPtForSpeech(benchmark);
+  assert.equal(
+    normBenchmark,
+    'Bom dia. O Jarvis está operacional. Hoje são vinte e nove de dezembro de dois mil e vinte e seis, são nove horas e trinta minutos, e a temperatura é de dezoito vírgula cinco graus. A ligação à Internet está indisponível, mas continuo a funcionar localmente.'
+  );
+
+  // 2. European Portuguese numbers & dates (14/16/17/19 spelling, decimals, currency, temperatures)
+  assert.match(normalizePtPtForSpeech('Tenho 14, 16, 17 e 19 itens.'), /catorze, dezasseis, dezassete e dezanove/);
+  assert.equal(
+    normalizePtPtForSpeech('Data 29/12/2026 e ISO 2026-12-29.'),
+    'Data vinte e nove de dezembro de dois mil e vinte e seis e ISO vinte e nove de dezembro de dois mil e vinte e seis.'
+  );
+  assert.equal(normalizePtPtForSpeech('Está -5 °C lá fora e custa 12,50 €.'), 'Está menos cinco graus Celsius lá fora e custa doze euros e cinquenta cêntimos.');
+  assert.equal(normalizePtPtForSpeech('Taxa: 18,05% em 12 GB.'), 'Taxa: dezoito vírgula zero cinco por cento em doze gigabytes.');
+
+  // 3. Times & percentages
+  assert.equal(
+    normalizePtPtForSpeech('Reunião às 09:30, pausa às 12:00 e saída às 14h00 ou 00:00.'),
+    'Reunião às nove horas e trinta minutos, pausa às meio-dia e saída às catorze horas ou meia-noite.'
+  );
+  assert.equal(normalizePtPtForSpeech('Bateria a 100%.'), 'Bateria a cem por cento.');
+
+  // 4. Abbreviations
+  const abbrevOut = normalizePtPtForSpeech('O Sr. Dr. Silva e a Eng.ª Costa, p.ex. no art.º 3 n.º 10, máx. 120 km/h, etc.');
+  assert.match(abbrevOut, /Senhor Doutor Silva e a Engenheira Costa, por exemplo no artigo três número dez, máximo cento e vinte quilómetros por hora, et cetera\./);
+
+  // 5. Punctuation, markdown & preservation of existing voice test phrase
+  assert.equal(
+    normalizePtPtForSpeech('Olá em Português de Portugal: ação, coração!'),
+    'Olá em Português de Portugal: ação, coração!'
+  );
+  const listNorm = normalizePtPtForSpeech('## Estado\n- CPU normal\n- GPU pronta — ok... próximo');
+  assert.equal(listNorm, 'Estado. CPU normal. GPU pronta, ok, próximo');
+
+  // 6. Technical English terms, proper nouns & version/identifier preservation
+  const techOut = normalizePtPtForSpeech('Jarvis 1.4.0 usa Ollama GPU VRAM API no i5-13400F com piper1-gpl em 127.0.0.1.');
+  assert.match(techOut, /Jarvis 1\.4\.0/);
+  assert.match(techOut, /Ollama GPU VRAM API/);
+  assert.match(techOut, /i5-13400F/);
+  assert.match(techOut, /piper1-gpl/);
+  assert.match(techOut, /127\.0\.0\.1/);
+
+  // 7. URLs, markdown links, email, and fenced code blocks
+  const urlOut = normalizePtPtForSpeech('Veja https://docs.python.org/3/library?q=123 ou [guia](https://example.com/a) e contacto@jarvis.pt.');
+  assert.match(urlOut, /ligação para docs\.python\.org/);
+  assert.doesNotMatch(urlOut, /library\?q=123/);
+  assert.match(urlOut, /ou guia e contacto arroba jarvis\.pt/);
+  assert.equal(normalizePtPtForSpeech('Aqui:\n```ts\nconst x = 1;\n```\nFim.'), 'Aqui: Bloco de código omitido. Fim.');
+
+  // 8. Short and longer realistic texts execute cleanly and stay non-empty
+  assert.equal(normalizePtPtForSpeech('Sim.'), 'Sim.');
+  const longText = Array.from({ length: 12 }, (_, idx) => `Passo ${idx + 1}: verificar 18,5% às 09:30.`).join(' ');
+  const t0 = performance.now();
+  const longNorm = normalizePtPtForSpeech(longText);
+  const elapsedMs = performance.now() - t0;
+  assert.ok(longNorm.length > longText.length);
+  assert.ok(elapsedMs < 100, `Expected fast normalization, took ${elapsedMs}ms`);
+});
+
 

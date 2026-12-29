@@ -321,6 +321,10 @@ export function validateVoiceSettingsPatch(raw: unknown): ValidationResult<Parti
     'chatterboxEndpoint',
     'voiceCloningConsent',
     'persistTranscripts',
+    'ttsVolume',
+    'piperNoiseScale',
+    'piperNoiseWidth',
+    'piperSentenceSilence',
   ]);
   const err = hasForbiddenKeys(res.value, allowed);
   if (err) return { ok: false, error: err };
@@ -424,6 +428,26 @@ export function validateVoiceSettingsPatch(raw: unknown): ValidationResult<Parti
     const r = asNumberInRange(obj.ttsExpressiveness, 'ttsExpressiveness', 0.0, 1.0);
     if (!r.ok) return r;
     out.ttsExpressiveness = r.value;
+  }
+  if ('ttsVolume' in obj) {
+    const r = asNumberInRange(obj.ttsVolume, 'ttsVolume', 0.0, 1.0);
+    if (!r.ok) return r;
+    out.ttsVolume = r.value;
+  }
+  if ('piperNoiseScale' in obj) {
+    const r = asNumberInRange(obj.piperNoiseScale, 'piperNoiseScale', 0.1, 1.2);
+    if (!r.ok) return r;
+    out.piperNoiseScale = r.value;
+  }
+  if ('piperNoiseWidth' in obj) {
+    const r = asNumberInRange(obj.piperNoiseWidth, 'piperNoiseWidth', 0.1, 1.5);
+    if (!r.ok) return r;
+    out.piperNoiseWidth = r.value;
+  }
+  if ('piperSentenceSilence' in obj) {
+    const r = asNumberInRange(obj.piperSentenceSilence, 'piperSentenceSilence', 0.0, 1.5);
+    if (!r.ok) return r;
+    out.piperSentenceSilence = r.value;
   }
   if ('chatterboxEndpoint' in obj) {
     const cb = validateLocalLoopbackUrl(obj.chatterboxEndpoint, { allowEmpty: true });

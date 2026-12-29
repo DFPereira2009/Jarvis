@@ -680,6 +680,63 @@ export function classifyWhisperHelpOutput(helpText: string): {
   };
 }
 
+export interface PiperCapabilities {
+  outputFileFlag: '--output-file' | '--output_file' | null;
+  lengthScaleFlag: '--length-scale' | '--length_scale' | null;
+  noiseScaleFlag: '--noise-scale' | '--noise_scale' | null;
+  noiseWidthFlag: '--noise-w-scale' | '--noise-w' | '--noise_w' | null;
+  sentenceSilenceFlag: '--sentence-silence' | '--sentence_silence' | null;
+  volumeFlag: '--volume' | null;
+}
+
+export const PIPER_TUGAO_RECOMMENDED_PARAMS = {
+  rate: 1.15,
+  ttsVolume: 1.0,
+  noiseScale: 0.667,
+  noiseWidth: 0.8,
+  sentenceSilence: 0.2,
+} as const;
+
+function hasCliFlag(helpText: string, flag: string): boolean {
+  const escaped = flag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`(?:^|[\\s,|\\[\\]()=])${escaped}(?=$|[\\s,=\\]\\)<])`, 'im');
+  return re.test(helpText);
+}
+
+export function detectPiperCapabilities(helpText: string): PiperCapabilities {
+  const text = helpText || '';
+  return {
+    outputFileFlag: hasCliFlag(text, '--output-file')
+      ? '--output-file'
+      : hasCliFlag(text, '--output_file')
+        ? '--output_file'
+        : null,
+    lengthScaleFlag: hasCliFlag(text, '--length-scale')
+      ? '--length-scale'
+      : hasCliFlag(text, '--length_scale')
+        ? '--length_scale'
+        : null,
+    noiseScaleFlag: hasCliFlag(text, '--noise-scale')
+      ? '--noise-scale'
+      : hasCliFlag(text, '--noise_scale')
+        ? '--noise_scale'
+        : null,
+    noiseWidthFlag: hasCliFlag(text, '--noise-w-scale')
+      ? '--noise-w-scale'
+      : hasCliFlag(text, '--noise-w')
+        ? '--noise-w'
+        : hasCliFlag(text, '--noise_w')
+          ? '--noise_w'
+          : null,
+    sentenceSilenceFlag: hasCliFlag(text, '--sentence-silence')
+      ? '--sentence-silence'
+      : hasCliFlag(text, '--sentence_silence')
+        ? '--sentence_silence'
+        : null,
+    volumeFlag: hasCliFlag(text, '--volume') ? '--volume' : null,
+  };
+}
+
 export function classifyPiperHelpOutput(helpText: string): {
   variant: PiperVariant;
   compatible: boolean;

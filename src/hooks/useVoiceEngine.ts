@@ -107,6 +107,9 @@ export function useVoiceEngine(
 
   useEffect(() => {
     settingsRef.current = settings;
+    if (activeAudioElRef.current) {
+      activeAudioElRef.current.volume = Math.max(0, Math.min(1, settings?.ttsVolume ?? 1.0));
+    }
   }, [settings]);
 
   const supportedWebSpeechStt =
@@ -300,8 +303,9 @@ export function useVoiceEngine(
       window.speechSynthesis.cancel();
       const utterance = new SpeechSynthesisUtterance(text);
       utterance.lang = targetLang;
-      utterance.rate = cfg?.rate ?? 1.02;
+      utterance.rate = cfg?.rate ?? 1.15;
       utterance.pitch = cfg?.pitch ?? 0.96;
+      utterance.volume = Math.max(0, Math.min(1, cfg?.ttsVolume ?? 1.0));
 
       const voices = window.speechSynthesis.getVoices();
       if (cfg?.voiceName && cfg.voiceName !== 'default') {
@@ -376,9 +380,12 @@ export function useVoiceEngine(
               engineId: engine,
               modelId: chosenModel,
               language,
-              rate: cfg?.rate ?? 1.0,
+              rate: cfg?.rate ?? 1.15,
               pitch: cfg?.pitch ?? 1.0,
               expressiveness: cfg?.ttsExpressiveness ?? 0.5,
+              noiseScale: cfg?.piperNoiseScale,
+              noiseWidth: cfg?.piperNoiseWidth,
+              sentenceSilence: cfg?.piperSentenceSilence,
               useCpuFallback: cfg?.ttsUseCpuFallback,
             }),
             signal: controller.signal,
@@ -414,6 +421,7 @@ export function useVoiceEngine(
           const blob = base64ToBlob(data.audioBase64, data.mimeType || 'audio/wav');
           const url = URL.createObjectURL(blob);
           const audio = new Audio(url);
+          audio.volume = Math.max(0, Math.min(1, settingsRef.current?.ttsVolume ?? 1.0));
           activeAudioElRef.current = audio;
           activeAudioUrlRef.current = url;
           audio.onended = () => {

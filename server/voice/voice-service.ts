@@ -3,22 +3,26 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  PIPER_TUGAO_RECOMMENDED_PARAMS,
   VOICE_ENGINE_CATALOG,
   classifyEspeakHelpOutput,
   classifyPiperHelpOutput,
   classifyVoiceRuntimeError,
   classifyWhisperHelpOutput,
+  detectPiperCapabilities,
   getCuratedVoiceModel,
   isVoiceCloningAllowed,
   parsePiperVersionOutput,
   validateLocalLoopbackUrl,
   validateVoiceModelForEngine,
   validateVoiceRequestId,
+  type PiperCapabilities,
   type PiperVariant,
   type SttEngineId,
   type TtsEngineId,
   type WhisperVariant,
 } from '../../src/shared/voiceCatalog';
+import { normalizePtPtForSpeech } from '../../src/shared/ptPtVoiceNormalizer';
 import {
   MAX_VOICE_TTS_AUDIO_BYTES,
   parsePcmWavHeader,
@@ -34,8 +38,8 @@ import type {
 } from './engine-interfaces';
 import type { VoiceModelManager } from './voice-model-manager';
 
-export { classifyPiperHelpOutput, classifyWhisperHelpOutput };
-export type { PiperVariant, WhisperVariant };
+export { classifyPiperHelpOutput, classifyWhisperHelpOutput, detectPiperCapabilities };
+export type { PiperCapabilities, PiperVariant, WhisperVariant };
 
 const MAX_TTS_TEXT_CHARS = 4_000;
 const CHATTERBOX_SYNTH_TIMEOUT_MS = 30_000;
@@ -165,17 +169,116 @@ function createDefaultExecRunner(platform: NodeJS.Platform): ExecFileRunner {
 
 // CLI help classifiers imported from ../../src/shared/voiceCatalog and re-exported above.
 
+export interface PiperModelInferenceDefaults {
+  noiseScale: number;
+  noiseWidth: number;
+  lengthScale: number;
+  sampleRate: number | null;
+  voiceCode: string | null;
+  fromJson: boolean;
+}
+
+export function readPiperModelInferenceDefaults(onnxPath: string | null): PiperModelInferenceDefaults {
+  const fallback: PiperModelInferenceDefaults = {
+    noiseScale: PIPER_TUGAO_RECOMMENDED_PARAMS.noiseScale,
+    noiseWidth: PIPER_TUGAO_RECOMMENDED_PARAMS.noiseWidth,
+    lengthScale: 1.0,
+    sampleRate: null,
+    voiceCode: null,
+    fromJson: false,
+  };
+  if (!onnxPath) return fallback;
+  const jsonPath = onnxPath.endsWith('.json') ? onnxPath : `${onnxPath}.json`;
+  try {
+    const stat = fs.lstatSync(jsonPath);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size === 0 || stat.size > 1_048_576) {
+      return fallback;
+    }
+    const parsed = JSON.parse(fs.readFileSync(jsonPath, 'utf8')) as {
+      audio?: { sample_rate?: unknown };
+      espeak?: { voice?: unknown };
+      inference?: { noise_scale?: unknown; noise_w?: unknown; length_scale?: unknown };
+    };
+    const inf = parsed.inference ?? {};
+    const noiseScale =
+      typeof inf.noise_scale === 'number' && Number.isFinite(inf.noise_scale)
+        ? Math.min(1.2, Math.max(0.1, inf.noise_scale))
+        : fallback.noiseScale;
+    const noiseWidth =
+      typeof inf.noise_w === 'number' && Number.isFinite(inf.noise_w)
+        ? Math.min(1.5, Math.max(0.1, inf.noise_w))
+        : fallback.noiseWidth;
+    const lengthScale =
+      typeof inf.length_scale === 'number' && Number.isFinite(inf.length_scale)
+        ? Math.min(2.0, Math.max(0.5, inf.length_scale))
+        : fallback.lengthScale;
+    const sampleRate =
+      typeof parsed.audio?.sample_rate === 'number' && Number.isFinite(parsed.audio.sample_rate)
+        ? parsed.audio.sample_rate
+        : null;
+    const voiceCode =
+      typeof parsed.espeak?.voice === 'string' && parsed.espeak.voice.trim()
+        ? parsed.espeak.voice.trim()
+        : null;
+    const fromJson =
+      typeof inf.noise_scale === 'number' || typeof inf.noise_w === 'number' || typeof inf.length_scale === 'number';
+    return {
+      noiseScale: Number(noiseScale.toFixed(3)),
+      noiseWidth: Number(noiseWidth.toFixed(3)),
+      lengthScale: Number(lengthScale.toFixed(3)),
+      sampleRate,
+      voiceCode,
+      fromJson,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export interface BuildPiperArgsOptions {
+  capabilities?: PiperCapabilities | null;
+  noiseScale?: number;
+  noiseWidth?: number;
+  sentenceSilence?: number;
+  volume?: number;
+  applyVolumeFlag?: boolean;
+}
+
 export function buildPiperArgs(
   variant: PiperVariant,
   modelPath: string,
   outputWavPath: string,
-  lengthScale: number
+  lengthScale: number,
+  options?: BuildPiperArgsOptions
 ): string[] {
-  const scale = String(Number(lengthScale.toFixed(2)));
-  if (variant === 'piper1-gpl') {
-    return ['--model', modelPath, '--output-file', outputWavPath, '--length-scale', scale];
+  const caps = options?.capabilities;
+  const outputFlag = caps?.outputFileFlag ?? (variant === 'piper1-gpl' ? '--output-file' : '--output_file');
+  const lengthFlag = caps?.lengthScaleFlag ?? (variant === 'piper1-gpl' ? '--length-scale' : '--length_scale');
+  const clampedLength = Math.min(2.0, Math.max(0.5, Number.isFinite(lengthScale) ? lengthScale : 1.0));
+  const args = ['--model', modelPath, outputFlag, outputWavPath, lengthFlag, String(Number(clampedLength.toFixed(2)))];
+
+  if (caps?.noiseScaleFlag && typeof options?.noiseScale === 'number' && Number.isFinite(options.noiseScale)) {
+    const val = Math.min(1.2, Math.max(0.1, options.noiseScale));
+    args.push(caps.noiseScaleFlag, String(Number(val.toFixed(3))));
   }
-  return ['--model', modelPath, '--output_file', outputWavPath, '--length_scale', scale];
+  if (caps?.noiseWidthFlag && typeof options?.noiseWidth === 'number' && Number.isFinite(options.noiseWidth)) {
+    const val = Math.min(1.5, Math.max(0.1, options.noiseWidth));
+    args.push(caps.noiseWidthFlag, String(Number(val.toFixed(3))));
+  }
+  if (caps?.sentenceSilenceFlag && typeof options?.sentenceSilence === 'number' && Number.isFinite(options.sentenceSilence)) {
+    const val = Math.min(1.5, Math.max(0.0, options.sentenceSilence));
+    args.push(caps.sentenceSilenceFlag, String(Number(val.toFixed(2))));
+  }
+  if (
+    options?.applyVolumeFlag &&
+    caps?.volumeFlag &&
+    typeof options.volume === 'number' &&
+    Number.isFinite(options.volume)
+  ) {
+    const val = Math.min(1.0, Math.max(0.0, options.volume));
+    args.push(caps.volumeFlag, String(Number(val.toFixed(2))));
+  }
+  return args;
 }
 
 function mapWhisperLang(language: string, mode: 'manual' | 'auto'): string {
@@ -263,6 +366,7 @@ export class VoiceService {
       detail: string;
       version: string | null;
       meetsPiper15: boolean | null;
+      capabilities: PiperCapabilities | null;
     }>
   >();
   private readonly espeakProbeCache = new Map<
@@ -365,18 +469,22 @@ export class VoiceService {
     detail: string;
     version: string | null;
     meetsPiper15: boolean | null;
+    capabilities: PiperCapabilities | null;
   }> {
     const mtimeMs = getSafeMtimeMs(execPath);
     const cached = this.piperProbeCache.get(execPath);
     if (!forceRefresh && cached && cached.mtimeMs === mtimeMs && Date.now() - cached.checkedAt < PROBE_CACHE_TTL_MS) {
       return cached.value;
     }
+    let helpRaw = '';
     let helpResult: { variant: PiperVariant; compatible: boolean; detail: string };
     try {
       const { stdout, stderr } = await this.execRunner(execPath, ['--help'], { timeoutMs: 2500 });
-      helpResult = classifyPiperHelpOutput(`${stdout}\n${stderr}`);
+      helpRaw = `${stdout}\n${stderr}`;
+      helpResult = classifyPiperHelpOutput(helpRaw);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      helpRaw = msg;
       const classified = classifyPiperHelpOutput(msg);
       helpResult = classified.compatible
         ? classified
@@ -386,6 +494,8 @@ export class VoiceService {
             detail: 'Não foi possível confirmar a variante CLI do executável Piper (--help falhou).',
           };
     }
+
+    const capabilities = helpResult.compatible ? detectPiperCapabilities(helpRaw) : null;
 
     let versionInfo: { version: string | null; meetsPiper15: boolean | null } = {
       version: null,
@@ -405,6 +515,7 @@ export class VoiceService {
       ...helpResult,
       version: versionInfo.version,
       meetsPiper15: versionInfo.meetsPiper15,
+      capabilities,
     };
     this.piperProbeCache.set(execPath, { checkedAt: Date.now(), mtimeMs, value: result });
     return result;
@@ -471,6 +582,7 @@ export class VoiceService {
           detail: 'Binário Piper não encontrado no PATH. Use Windows SAPI/Web Speech ou instale rhasspy/piper ou piper1-gpl.',
           version: null as string | null,
           meetsPiper15: null as boolean | null,
+          capabilities: null as PiperCapabilities | null,
         };
     const piperHasModel = this.hasAnyInstalledModelForEngine('piper', 'tts');
 
@@ -623,6 +735,7 @@ export class VoiceService {
         variant: piperInfo.variant,
         version: piperInfo.version,
         meetsPiper15: piperInfo.meetsPiper15,
+        capabilities: piperInfo.capabilities,
         compatible: piperInfo.compatible,
         modelInstalled: piperHasModel,
         canRunInference: Boolean(piperBin && piperInfo.compatible && piperHasModel),
@@ -677,6 +790,30 @@ export class VoiceService {
 
   public getEngineCatalog() {
     return VOICE_ENGINE_CATALOG;
+  }
+
+  public getPiperRecommendedDefaults(modelId = 'piper-pt-pt-tugao-medium'): {
+    rate: number;
+    ttsVolume: number;
+    noiseScale: number;
+    noiseWidth: number;
+    sentenceSilence: number;
+    sampleRate: number | null;
+    voiceCode: string | null;
+    fromModelConfig: boolean;
+  } {
+    const resolved = this.modelManager.resolveInstalledModel(modelId);
+    const cfg = readPiperModelInferenceDefaults(resolved.installed ? resolved.primaryFile : null);
+    return {
+      rate: PIPER_TUGAO_RECOMMENDED_PARAMS.rate,
+      ttsVolume: PIPER_TUGAO_RECOMMENDED_PARAMS.ttsVolume,
+      noiseScale: cfg.noiseScale,
+      noiseWidth: cfg.noiseWidth,
+      sentenceSilence: PIPER_TUGAO_RECOMMENDED_PARAMS.sentenceSilence,
+      sampleRate: cfg.sampleRate,
+      voiceCode: cfg.voiceCode,
+      fromModelConfig: cfg.fromJson,
+    };
   }
 
   public cancelStt(requestId?: string): number {
@@ -1048,6 +1185,11 @@ export class VoiceService {
     let releaseModel: (() => void) | null = null;
     let synthTimeout: NodeJS.Timeout | null = null;
 
+    const spokenText =
+      req.language.toLowerCase().startsWith('pt') && !req.disableTextNormalization
+        ? normalizePtPtForSpeech(text)
+        : text;
+
     try {
       if (req.engineId === 'chatterbox-local') {
         const check = validateLocalLoopbackUrl(req.chatterboxEndpoint);
@@ -1069,7 +1211,7 @@ export class VoiceService {
           headers: { 'Content-Type': 'application/json' },
           redirect: 'error',
           body: JSON.stringify({
-            text,
+            text: spokenText,
             language: req.language,
             speed: Math.min(2.0, Math.max(0.5, req.rate || 1.0)),
             exaggeration: Math.min(1.0, Math.max(0.0, req.expressiveness ?? 0.5)),
@@ -1186,7 +1328,7 @@ export class VoiceService {
             error: espeakProbe.detail,
           };
         }
-        fs.writeFileSync(tempTextPath, text, 'utf8');
+        fs.writeFileSync(tempTextPath, spokenText, 'utf8');
         const voiceCode = req.language.toLowerCase().startsWith('pt') ? 'pt-pt' : 'en-gb';
         const speedWpm = Math.round(160 * Math.min(2.0, Math.max(0.5, req.rate || 1.0)));
         const pitchVal = Math.round(50 * Math.min(2.0, Math.max(0.5, req.pitch || 1.0)));
@@ -1294,14 +1436,39 @@ export class VoiceService {
       }
 
       releaseModel = this.modelManager.acquireModelUse(req.modelId);
-      const lengthScale = 1 / Math.min(2.0, Math.max(0.5, req.rate || 1.0));
-      const piperArgs = buildPiperArgs(piperProbe.variant, modelState.primaryFile, tempWavPath, lengthScale);
+      const modelDefaults = readPiperModelInferenceDefaults(modelState.primaryFile);
+      const lengthScale = 1 / Math.min(2.0, Math.max(0.5, req.rate || PIPER_TUGAO_RECOMMENDED_PARAMS.rate));
+      const noiseScale = Math.min(
+        1.2,
+        Math.max(0.1, typeof req.noiseScale === 'number' && Number.isFinite(req.noiseScale) ? req.noiseScale : modelDefaults.noiseScale)
+      );
+      const noiseWidth = Math.min(
+        1.5,
+        Math.max(0.1, typeof req.noiseWidth === 'number' && Number.isFinite(req.noiseWidth) ? req.noiseWidth : modelDefaults.noiseWidth)
+      );
+      const sentenceSilence = Math.min(
+        1.5,
+        Math.max(
+          0.0,
+          typeof req.sentenceSilence === 'number' && Number.isFinite(req.sentenceSilence)
+            ? req.sentenceSilence
+            : PIPER_TUGAO_RECOMMENDED_PARAMS.sentenceSilence
+        )
+      );
+      const piperArgs = buildPiperArgs(piperProbe.variant, modelState.primaryFile, tempWavPath, lengthScale, {
+        capabilities: piperProbe.capabilities,
+        noiseScale,
+        noiseWidth,
+        sentenceSilence,
+        volume: req.volume,
+        applyVolumeFlag: req.applyPiperVolume,
+      });
 
-      // Pass UTF-8 text over stdin (closed with EOF by runner) for compatibility with both rhasspy/piper & piper1-gpl.
+      // Pass normalized UTF-8 text over stdin (closed with EOF by runner) for compatibility with both rhasspy/piper & piper1-gpl.
       await this.execRunner(piperBin, piperArgs, {
         timeoutMs: 45_000,
         signal: controller.signal,
-        stdin: `${text}\n`,
+        stdin: `${spokenText}\n`,
       });
 
       if (!fs.existsSync(tempWavPath)) {
