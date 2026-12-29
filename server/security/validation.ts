@@ -21,6 +21,11 @@ import {
   validateVoiceModelForEngine,
   validateVoiceModelId,
 } from '../../src/shared/voiceCatalog';
+import {
+  sanitizeAudioProcessingConfig,
+  type VoiceAudioProcessingConfig,
+} from '../../src/shared/voiceAudioDsp';
+import { validateVoiceProfileId } from '../../src/shared/voiceProfiles';
 
 export type ValidationResult<T> = { ok: true; value: T } | { ok: false; error: string };
 
@@ -325,6 +330,9 @@ export function validateVoiceSettingsPatch(raw: unknown): ValidationResult<Parti
     'piperNoiseScale',
     'piperNoiseWidth',
     'piperSentenceSilence',
+    'piperSpeakerId',
+    'activeVoiceProfileId',
+    'voiceStudio',
   ]);
   const err = hasForbiddenKeys(res.value, allowed);
   if (err) return { ok: false, error: err };
@@ -448,6 +456,36 @@ export function validateVoiceSettingsPatch(raw: unknown): ValidationResult<Parti
     const r = asNumberInRange(obj.piperSentenceSilence, 'piperSentenceSilence', 0.0, 1.5);
     if (!r.ok) return r;
     out.piperSentenceSilence = r.value;
+  }
+  if ('piperSpeakerId' in obj) {
+    if (obj.piperSpeakerId === null || obj.piperSpeakerId === '') {
+      out.piperSpeakerId = null;
+    } else if (
+      typeof obj.piperSpeakerId === 'number' &&
+      Number.isInteger(obj.piperSpeakerId) &&
+      obj.piperSpeakerId >= 0 &&
+      obj.piperSpeakerId < 10_000
+    ) {
+      out.piperSpeakerId = obj.piperSpeakerId;
+    } else {
+      return { ok: false, error: 'piperSpeakerId must be an integer between 0 and 9999, or null.' };
+    }
+  }
+  if ('activeVoiceProfileId' in obj) {
+    if (obj.activeVoiceProfileId === null || obj.activeVoiceProfileId === '') {
+      out.activeVoiceProfileId = null;
+    } else {
+      const pidCheck = validateVoiceProfileId(obj.activeVoiceProfileId);
+      if (!pidCheck.ok) return { ok: false, error: pidCheck.error };
+      out.activeVoiceProfileId = pidCheck.id;
+    }
+  }
+  if ('voiceStudio' in obj) {
+    const studioRes = assertPlainObject(obj.voiceStudio);
+    if (!studioRes.ok) return { ok: false, error: 'voiceStudio must be an object.' };
+    out.voiceStudio = sanitizeAudioProcessingConfig(
+      studioRes.value as Partial<VoiceAudioProcessingConfig>
+    );
   }
   if ('chatterboxEndpoint' in obj) {
     const cb = validateLocalLoopbackUrl(obj.chatterboxEndpoint, { allowEmpty: true });

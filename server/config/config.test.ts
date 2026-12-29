@@ -97,7 +97,7 @@ test('ConfigManager recovers corrupted jarvis.config.json cleanly and writes bac
     assert.ok(snap.recoveryEvent !== null);
     assert.ok(snap.recoveryEvent?.backupPath);
     assert.ok(fs.existsSync(snap.recoveryEvent!.backupPath!));
-    assert.equal(snap.config.schemaVersion, 2);
+    assert.equal(snap.config.schemaVersion, 3);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
@@ -511,6 +511,113 @@ test('ConfigManager persists Piper Tugão prosody tuning fields and uses 1.15 in
     assert.equal(clamped.config.voice.piperNoiseScale, 0.1);
     assert.equal(clamped.config.voice.piperNoiseWidth, 1.5);
     assert.equal(clamped.config.voice.piperSentenceSilence, 0.0);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('ConfigManager v3 persists Voice Studio settings cleanly without inventing keys on legacy v2 configs', () => {
+  const tmpRoot = createTempDir('jarvis-cfg-studio-');
+  try {
+    // Legacy v2 config without Voice Studio keys must migrate cleanly without inventing keys
+    const legacyV2 = migrateConfig({
+      schemaVersion: 2,
+      language: 'pt-PT',
+      voice: {
+        wakeWord: 'Jarvis',
+        ttsEngine: 'piper',
+        ttsModelId: 'piper-pt-pt-tugao-medium',
+      },
+    });
+    assert.equal(legacyV2.config.schemaVersion, 3);
+    assert.equal(Object.prototype.hasOwnProperty.call(legacyV2.config.voice, 'voiceStudio'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(legacyV2.config.voice, 'activeVoiceProfileId'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(legacyV2.config.voice, 'piperSpeakerId'), false);
+
+    const mgr = new ConfigManager({ dataRoot: tmpRoot, platform: 'win32' });
+    mgr.updateUserPreferences(
+      {
+        voice: {
+          ...mgr.getConfig().voice,
+          ttsEngine: 'piper',
+          ttsModelId: 'piper-pt-pt-tugao-medium',
+          piperSpeakerId: 2,
+          activeVoiceProfileId: 'preset-radio',
+          voiceStudio: {
+            enabled: true,
+            effectPreset: 'radio',
+            normalizePeak: true,
+            vocalIdentityEnabled: true,
+            pitchSemitones: -1.5,
+            formantShiftSemitones: -1,
+            voiceDepth: 0.4,
+            vocalBrightness: 2,
+            vocalWarmth: 0.3,
+            vocalPresence: 0.5,
+            vocalClarity: 0.4,
+            eqEnabled: true,
+            lowGainDb: 0,
+            highGainDb: 0,
+            bassGainDb: 2,
+            lowMidGainDb: -2,
+            midGainDb: 1,
+            highMidGainDb: 4,
+            trebleGainDb: 2,
+            presenceDb: 3.5,
+            brightnessDb: 2,
+            warmthDb: 1.5,
+            highPassEnabled: true,
+            highPassHz: 180,
+            lowPassEnabled: true,
+            lowPassHz: 5200,
+            noiseEnabled: false,
+            noiseType: 'pink',
+            noiseMix: 0.04,
+            reverbEnabled: false,
+            reverbMix: 0.2,
+            roomSize: 0.4,
+            echoEnabled: false,
+            echoMix: 0.2,
+            echoDelayMs: 180,
+            echoFeedback: 0.25,
+            distortionEnabled: false,
+            distortionAmount: 0,
+            saturationEnabled: true,
+            saturationAmount: 0.35,
+            compressionEnabled: true,
+            compressionAmount: 0.7,
+            limiterEnabled: true,
+            roboticEnabled: false,
+            roboticAmount: 0,
+            stereoWidthEnabled: false,
+            stereoWidth: 1,
+            dryWet: 1,
+            volume: 1.1,
+            dynamicRange: 0.45,
+            attackMs: 8,
+            releaseMs: 100,
+            loudnessDb: 2,
+            pauseBeforeMs: 50,
+            pauseAfterMs: 100,
+            interSentencePauseMs: 0,
+          },
+        },
+      },
+      ['voice.piperSpeakerId', 'voice.activeVoiceProfileId', 'voice.voiceStudio']
+    );
+
+    const reloaded = new ConfigManager({ dataRoot: tmpRoot, platform: 'win32' });
+    const v = reloaded.getConfig().voice;
+    assert.equal(v.piperSpeakerId, 2);
+    assert.equal(v.activeVoiceProfileId, 'preset-radio');
+    assert.equal(v.voiceStudio?.enabled, true);
+    assert.equal(v.voiceStudio?.highPassHz, 180);
+    assert.equal(v.voiceStudio?.formantShiftSemitones, -1);
+    assert.equal(v.voiceStudio?.volume, 1.1);
+
+    // Double-migration idempotence
+    const twice = migrateConfig(JSON.parse(JSON.stringify(reloaded.getConfig())));
+    assert.deepEqual(twice.config.voice, v);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

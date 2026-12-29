@@ -1,4 +1,8 @@
 import {
+  sanitizeAudioProcessingConfig,
+  type VoiceAudioProcessingConfig,
+} from '../../src/shared/voiceAudioDsp';
+import {
   getCuratedVoiceModel,
   getDefaultSttModelForEngine,
   getDefaultTtsModelForLanguage,
@@ -6,6 +10,7 @@ import {
   validateVoiceModelForEngine,
   validateVoiceModelId,
 } from '../../src/shared/voiceCatalog';
+import { validateVoiceProfileId } from '../../src/shared/voiceProfiles';
 import {
   ALLOWED_LANGUAGES,
   CONFIG_SCHEMA_VERSION,
@@ -467,6 +472,47 @@ export function migrateConfig(raw: unknown): ConfigMigrationResult {
         }
       }
 
+      let piperSpeakerId: number | null | undefined;
+      if (rawVoice.piperSpeakerId !== undefined) {
+        if (rawVoice.piperSpeakerId === null || rawVoice.piperSpeakerId === '') {
+          piperSpeakerId = null;
+        } else if (
+          typeof rawVoice.piperSpeakerId === 'number' &&
+          Number.isInteger(rawVoice.piperSpeakerId) &&
+          rawVoice.piperSpeakerId >= 0 &&
+          rawVoice.piperSpeakerId < 10_000
+        ) {
+          piperSpeakerId = rawVoice.piperSpeakerId;
+        } else {
+          warnings.push('Ignored invalid voice.piperSpeakerId during config migration.');
+        }
+      }
+
+      let activeVoiceProfileId: string | null | undefined;
+      if (rawVoice.activeVoiceProfileId !== undefined) {
+        if (rawVoice.activeVoiceProfileId === null || rawVoice.activeVoiceProfileId === '') {
+          activeVoiceProfileId = null;
+        } else {
+          const pidCheck = validateVoiceProfileId(rawVoice.activeVoiceProfileId);
+          if (pidCheck.ok) {
+            activeVoiceProfileId = pidCheck.id;
+          } else {
+            warnings.push('Ignored invalid voice.activeVoiceProfileId during config migration.');
+          }
+        }
+      }
+
+      let voiceStudio: VoiceAudioProcessingConfig | undefined;
+      if (rawVoice.voiceStudio !== undefined) {
+        if (isPlainObject(rawVoice.voiceStudio)) {
+          voiceStudio = sanitizeAudioProcessingConfig(
+            rawVoice.voiceStudio as Partial<VoiceAudioProcessingConfig>
+          );
+        } else {
+          warnings.push('Ignored invalid voice.voiceStudio during config migration.');
+        }
+      }
+
       return {
         language: migratedVoiceLang,
         wakeWord: asString(rawVoice.wakeWord, voiceLang === 'pt-PT' ? 'Olá, Jarvis' : 'Hey Jarvis'),
@@ -495,6 +541,9 @@ export function migrateConfig(raw: unknown): ConfigMigrationResult {
         ...(piperNoiseScale !== undefined ? { piperNoiseScale } : {}),
         ...(piperNoiseWidth !== undefined ? { piperNoiseWidth } : {}),
         ...(piperSentenceSilence !== undefined ? { piperSentenceSilence } : {}),
+        ...(piperSpeakerId !== undefined ? { piperSpeakerId } : {}),
+        ...(activeVoiceProfileId !== undefined ? { activeVoiceProfileId } : {}),
+        ...(voiceStudio !== undefined ? { voiceStudio } : {}),
       };
     })(),
     network: {

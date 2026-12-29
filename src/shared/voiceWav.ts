@@ -122,6 +122,83 @@ export function encodePcm16Wav(
   return new Uint8Array(buffer);
 }
 
+/**
+ * Encodes planar multi-channel Float32 PCM samples into a strict RIFF/WAVE signed 16-bit LE buffer.
+ */
+export function encodePcm16WavChannels(
+  channels: Float32Array[],
+  sampleRate: number = WHISPER_REQUIRED_SAMPLE_RATE
+): Uint8Array {
+  if (channels.length === 0) {
+    return encodePcm16Wav(new Float32Array(0), sampleRate);
+  }
+  if (channels.length === 1) {
+    return encodePcm16Wav(channels[0], sampleRate);
+  }
+  const safeRate = Math.max(8_000, Math.round(sampleRate));
+  const safeCh = Math.min(8, Math.max(1, channels.length));
+  const frameCount = channels[0].length;
+  const blockAlign = safeCh * 2;
+  const dataBytes = frameCount * blockAlign;
+  const buffer = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(buffer);
+
+  writeAscii(view, 0, 'RIFF');
+  view.setUint32(4, 36 + dataBytes, true);
+  writeAscii(view, 8, 'WAVE');
+
+  writeAscii(view, 12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, safeCh, true);
+  view.setUint32(24, safeRate, true);
+  view.setUint32(28, safeRate * blockAlign, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, WHISPER_REQUIRED_BITS_PER_SAMPLE, true);
+
+  writeAscii(view, 36, 'data');
+  view.setUint32(40, dataBytes, true);
+
+  let offset = 44;
+  for (let i = 0; i < frameCount; i += 1) {
+    for (let ch = 0; ch < safeCh; ch += 1) {
+      const raw = channels[ch]?.[i] ?? 0;
+      const clamped = Number.isFinite(raw) ? Math.max(-1, Math.min(1, raw)) : 0;
+      const pcm = clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
+      view.setInt16(offset, Math.max(-32768, Math.min(32767, pcm)), true);
+      offset += 2;
+    }
+  }
+
+  return new Uint8Array(buffer);
+}
+
+/**
+ * Decodes PCM16 little-endian audio bytes from a parsed WAV buffer into planar Float32 [-1, 1] arrays.
+ */
+export function decodePcm16Channels(
+  wav: Uint8Array,
+  dataOffset: number,
+  dataBytes: number,
+  channels: number
+): Float32Array[] {
+  const safeCh = Math.max(1, Math.min(8, channels));
+  const view = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+  const maxAvailableBytes = Math.max(0, wav.byteLength - dataOffset);
+  const usableBytes = Math.min(dataBytes, maxAvailableBytes);
+  const totalSamples = Math.floor(usableBytes / 2);
+  const frameCount = Math.floor(totalSamples / safeCh);
+  const out = Array.from({ length: safeCh }, () => new Float32Array(frameCount));
+
+  for (let i = 0; i < frameCount; i += 1) {
+    for (let ch = 0; ch < safeCh; ch += 1) {
+      const bytePos = dataOffset + (i * safeCh + ch) * 2;
+      out[ch][i] = view.getInt16(bytePos, true) / 32768;
+    }
+  }
+  return out;
+}
+
 export const WAV_FORMAT_PCM = 1;
 export const WAV_FORMAT_IEEE_FLOAT = 3;
 

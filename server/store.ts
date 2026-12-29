@@ -4,6 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { createInitialState } from '../src/shared/seed';
 import type { AuditEntry, OpenJarvisState, PermissionLevel, SystemMetrics } from '../src/shared/types';
+import { sanitizeAudioProcessingConfig } from '../src/shared/voiceAudioDsp';
 import {
   ensureStorageDirectories,
   resolveStorageLayout,
@@ -222,8 +223,16 @@ export class LocalStore {
           voiceSettings: {
             ...defaults.voiceSettings,
             ...(parsed.voiceSettings ?? {}),
+            ...(parsed.voiceSettings?.voiceStudio
+              ? { voiceStudio: sanitizeAudioProcessingConfig(parsed.voiceSettings.voiceStudio) }
+              : {}),
           },
-          voiceProfiles: Array.isArray(parsed.voiceProfiles) ? parsed.voiceProfiles : [],
+          voiceProfiles: Array.isArray(parsed.voiceProfiles)
+            ? parsed.voiceProfiles.map((p) => ({
+                ...p,
+                audioProcessing: sanitizeAudioProcessingConfig(p?.audioProcessing),
+              }))
+            : [],
           agentVoiceConfigs:
             parsed.agentVoiceConfigs &&
             typeof parsed.agentVoiceConfigs === 'object' &&

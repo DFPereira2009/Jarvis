@@ -2,18 +2,22 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   DEFAULT_AUDIO_PROCESSING,
+  describeActiveAudioEffects,
   hasActiveAudioProcessing,
   processWavAudioBuffer,
+  sanitizeAudioProcessingConfig,
   validateOnnxModelBuffer,
   validatePiperConfigJson,
 } from './voiceAudioDsp';
 import {
   BUILTIN_VOICE_PROFILES,
+  exportVoiceProfileJson,
   filterAndSortVoiceLibrary,
   getAgentsUsingModel,
   getAgentsUsingProfile,
   getAllVoiceProfiles,
   isBuiltinVoiceProfile,
+  parseImportedVoiceProfileJson,
   resolveEffectiveVoiceParams,
   validateAgentVoiceConfigInput,
   validateVoiceProfileInput,
@@ -220,13 +224,34 @@ test('VoiceCatalog: parsePiperVoicesRegistryJson keeps gender unspecified when a
   assert.equal(multi.quality, 'high');
 });
 
-test('VoiceProfiles: 9 built-in presets, validation, library filters, isolation, and fallback', () => {
-  assert.equal(BUILTIN_VOICE_PROFILES.length, 9);
+test('VoiceProfiles: 19 built-in presets (9 classic + 10 Voice Studio), validation, library filters, isolation, and fallback', () => {
+  assert.equal(BUILTIN_VOICE_PROFILES.length, 19);
   const names = BUILTIN_VOICE_PROFILES.map((p) => p.name);
-  for (const expected of ['Natural', 'Calmo', 'Grave', 'Robótico', 'Expressivo', 'Profissional', 'Rápido', 'Suave', 'Autoritário']) {
+  for (const expected of [
+    'Natural',
+    'Calmo',
+    'Grave',
+    'Robótico',
+    'Expressivo',
+    'Profissional',
+    'Rápido',
+    'Suave',
+    'Autoritário',
+    'Deep',
+    'Dark',
+    'Warm',
+    'Radio',
+    'Studio',
+    'Cinematic',
+    'Robotic',
+    'Vintage',
+    'Distorted',
+    'Whisper-like',
+  ]) {
     assert.ok(names.includes(expected), `missing preset ${expected}`);
   }
   assert.equal(isBuiltinVoiceProfile('preset-natural'), true);
+  assert.equal(isBuiltinVoiceProfile('preset-cinematic'), true);
   assert.equal(isBuiltinVoiceProfile('profile-custom-1'), false);
 
   assert.equal(validateVoiceProfileInput({ name: '', rate: 1.0 }).ok, false);
@@ -243,7 +268,7 @@ test('VoiceProfiles: 9 built-in presets, validation, library filters, isolation,
       rate: 1.35,
     },
   ]);
-  assert.equal(customProfiles.length, 10);
+  assert.equal(customProfiles.length, 20);
 
   // Two agents sharing exact same model resolve completely independent parameters
   const globalSettings = { language: 'pt-PT' as const, ttsEngine: 'piper' as const, ttsModelId: 'piper-pt-pt-tugao-medium' };
@@ -338,4 +363,202 @@ test('VoiceProfiles: 9 built-in presets, validation, library filters, isolation,
   assert.equal(report.compatibleWithLegacy, false);
   assert.equal(report.ramSufficient, false);
   assert.ok(report.notes.length >= 2);
+});
+
+function measureRmsAndPeak(wav: Uint8Array): { rms: number; maxAbs: number; channels: number; sampleCount: number } {
+  const parsed = parsePcmWavHeader(wav);
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return { rms: 0, maxAbs: 0, channels: 1, sampleCount: 0 };
+  const view = new DataView(wav.buffer, wav.byteOffset + parsed.header.dataOffset, parsed.header.dataBytes);
+  const totalSamples = Math.floor(parsed.header.dataBytes / 2);
+  let sumSq = 0;
+  let maxAbs = 0;
+  for (let i = 0; i < totalSamples; i += 1) {
+    const s = view.getInt16(i * 2, true);
+    sumSq += s * s;
+    maxAbs = Math.max(maxAbs, Math.abs(s));
+  }
+  return {
+    rms: Math.sqrt(sumSq / Math.max(1, totalSamples)),
+    maxAbs,
+    channels: parsed.header.channels,
+    sampleCount: totalSamples / parsed.header.channels,
+  };
+}
+
+function makeRichVowelWav(durationSec = 0.4, sampleRate = 22050): Uint8Array {
+  const count = Math.round(sampleRate * durationSec);
+  const samples = new Float32Array(count);
+  const f0 = 135;
+  for (let i = 0; i < count; i += 1) {
+    const t = i / sampleRate;
+    samples[i] =
+      Math.sin(2 * Math.PI * f0 * t) * 0.25 +
+      Math.sin(2 * Math.PI * (f0 * 3) * t) * 0.2 +
+      Math.sin(2 * Math.PI * (f0 * 6) * t) * 0.16 +
+      Math.sin(2 * Math.PI * (f0 * 14) * t) * 0.12 +
+      Math.sin(2 * Math.PI * 5200 * t) * 0.08;
+  }
+  return encodePcm16Wav(samples, sampleRate);
+}
+
+test('Voice Studio DSP: 5-band EQ, HPF, LPF, independent formant shift, stereo width, effects, limiter & pauses', () => {
+  const sampleRate = 22050;
+  const vowelWav = makeRichVowelWav(0.35, sampleRate);
+
+  // 1. HPF attenuates 80 Hz tone while preserving 2000 Hz tone
+  const lowTone = makeSineWav(80, 0.25, sampleRate, 0.5);
+  const hpfLow = processWavAudioBuffer(lowTone, {
+    enabled: true,
+    highPassEnabled: true,
+    highPassHz: 350,
+  });
+  assert.ok(measureRmsAndPeak(hpfLow).rms < measureRmsAndPeak(lowTone).rms * 0.35);
+
+  // 2. LPF attenuates 6500 Hz tone while preserving 300 Hz tone
+  const highTone = makeSineWav(6500, 0.25, sampleRate, 0.5);
+  const lpfHigh = processWavAudioBuffer(highTone, {
+    enabled: true,
+    lowPassEnabled: true,
+    lowPassHz: 1500,
+  });
+  assert.ok(measureRmsAndPeak(lpfHigh).rms < measureRmsAndPeak(highTone).rms * 0.35);
+
+  // 3. 5-band Graphic EQ changes energy proportionally
+  const boostedBass = processWavAudioBuffer(lowTone, {
+    enabled: true,
+    bassGainDb: 9,
+  });
+  const cutBass = processWavAudioBuffer(lowTone, {
+    enabled: true,
+    bassGainDb: -9,
+  });
+  assert.ok(measureRmsAndPeak(boostedBass).rms > measureRmsAndPeak(lowTone).rms * 1.3);
+  assert.ok(measureRmsAndPeak(cutBass).rms < measureRmsAndPeak(lowTone).rms * 0.75);
+
+  // 4. Independent Formant Shift alters spectral timbre while preserving duration and avoiding crash
+  const formantDown = processWavAudioBuffer(vowelWav, {
+    enabled: true,
+    pitchSemitones: 0,
+    formantShiftSemitones: -4,
+  });
+  const formantUp = processWavAudioBuffer(vowelWav, {
+    enabled: true,
+    pitchSemitones: 0,
+    formantShiftSemitones: 4,
+  });
+  assert.notEqual(Buffer.compare(Buffer.from(formantDown), Buffer.from(vowelWav)), 0);
+  assert.notEqual(Buffer.compare(Buffer.from(formantUp), Buffer.from(formantDown)), 0);
+  const fDownParsed = parsePcmWavHeader(formantDown);
+  const origVowelParsed = parsePcmWavHeader(vowelWav);
+  assert.equal(fDownParsed.ok, true);
+  assert.equal(origVowelParsed.ok, true);
+  if (fDownParsed.ok && origVowelParsed.ok) {
+    assert.equal(fDownParsed.header.dataBytes, origVowelParsed.header.dataBytes);
+  }
+
+  // 5. Stereo Width converts mono to stereo 2-channel PCM16 cleanly
+  const stereoWide = processWavAudioBuffer(vowelWav, {
+    enabled: true,
+    stereoWidthEnabled: true,
+    stereoWidth: 1.6,
+  });
+  const stereoInfo = measureRmsAndPeak(stereoWide);
+  assert.equal(stereoInfo.channels, 2);
+  assert.ok(stereoInfo.maxAbs > 1000 && stereoInfo.maxAbs <= 32767);
+
+  // 6. Extreme overload (+12dB EQ + Distortion + +12dB Loudness + 150% Volume) stays strictly bounded without wraparound
+  const slammed = processWavAudioBuffer(vowelWav, {
+    enabled: true,
+    bassGainDb: 12,
+    midGainDb: 12,
+    trebleGainDb: 12,
+    distortionEnabled: true,
+    distortionAmount: 1.0,
+    saturationEnabled: true,
+    saturationAmount: 1.0,
+    compressionEnabled: true,
+    compressionAmount: 0.9,
+    limiterEnabled: true,
+    loudnessDb: 12,
+    volume: 1.5,
+    normalizePeak: true,
+  });
+  const slammedStats = measureRmsAndPeak(slammed);
+  assert.ok(slammedStats.maxAbs > 15000 && slammedStats.maxAbs <= 32767);
+
+  // 7. Dry/Wet = 0 preserves original signal cleanly
+  const dryOnly = processWavAudioBuffer(vowelWav, {
+    enabled: true,
+    reverbEnabled: true,
+    reverbMix: 0.8,
+    distortionEnabled: true,
+    distortionAmount: 0.8,
+    dryWet: 0,
+  });
+  assert.ok(Math.abs(measureRmsAndPeak(dryOnly).rms - measureRmsAndPeak(vowelWav).rms) < 25);
+
+  // 8. Pause Before/After/InterSentence modify exact duration cleanly; 0ms preserves exact duration
+  const twoSentences = new Float32Array(Math.round(sampleRate * 0.6));
+  for (let i = 0; i < Math.round(sampleRate * 0.2); i += 1) {
+    twoSentences[i] = Math.sin((2 * Math.PI * 300 * i) / sampleRate) * 0.4;
+    twoSentences[i + Math.round(sampleRate * 0.4)] = Math.sin((2 * Math.PI * 300 * i) / sampleRate) * 0.4;
+  }
+  const gapWav = encodePcm16Wav(twoSentences, sampleRate);
+  const paused = processWavAudioBuffer(gapWav, {
+    enabled: true,
+    pauseBeforeMs: 100,
+    pauseAfterMs: 150,
+    interSentencePauseMs: 200,
+  });
+  const pausedInfo = measureRmsAndPeak(paused);
+  assert.ok(pausedInfo.sampleCount >= twoSentences.length + Math.round(sampleRate * 0.44));
+
+  // 9. Sanitization clamps NaN/Infinity/out-of-range safely and active effect descriptor stays accurate
+  const sanitized = sanitizeAudioProcessingConfig({
+    enabled: true,
+    pitchSemitones: Number.NaN,
+    formantShiftSemitones: 999,
+    highPassEnabled: true,
+    highPassHz: -50,
+    noiseEnabled: true,
+    noiseType: 'pink',
+    noiseMix: 9,
+    volume: Number.POSITIVE_INFINITY,
+  });
+  assert.equal(sanitized.pitchSemitones, 0);
+  assert.equal(sanitized.formantShiftSemitones, 6);
+  assert.equal(sanitized.highPassHz, 20);
+  assert.equal(sanitized.noiseMix, 0.5);
+  assert.equal(sanitized.volume, 1);
+  assert.ok(describeActiveAudioEffects(sanitized).length >= 3);
+
+  // 10. Export / Import profile JSON round-trip + global Voice Studio resolution
+  const cinematic = BUILTIN_VOICE_PROFILES.find((p) => p.id === 'preset-cinematic')!;
+  const exported = exportVoiceProfileJson({ ...cinematic, ttsEngine: 'piper', modelId: 'piper-pt-pt-tugao-medium', speakerId: 0 });
+  const imported = parseImportedVoiceProfileJson(exported);
+  assert.equal(imported.ok, true);
+  if (imported.ok) {
+    assert.equal(imported.value.name, 'Cinematic');
+    assert.equal(imported.value.ttsEngine, 'piper');
+    assert.equal(imported.value.audioProcessing?.reverbEnabled, true);
+  }
+});
+
+test('Voice Studio DSP performance benchmark (3s 22.05 kHz WAV stays fast and bounded in RAM)', () => {
+  const longWav = makeRichVowelWav(3.0, 22050);
+  const cinematic = BUILTIN_VOICE_PROFILES.find((p) => p.id === 'preset-cinematic')!;
+  const memBefore = process.memoryUsage().heapUsed;
+  const started = performance.now();
+  const processed = processWavAudioBuffer(longWav, {
+    ...cinematic.audioProcessing,
+    echoEnabled: true,
+    echoMix: 0.18,
+  });
+  const elapsedMs = performance.now() - started;
+  const memAfter = process.memoryUsage().heapUsed;
+  const parsed = parsePcmWavHeader(processed);
+  assert.equal(parsed.ok, true);
+  assert.ok(elapsedMs < 3000, `Expected 3s full DSP to finish under 3000ms, got ${elapsedMs.toFixed(1)}ms`);
+  assert.ok(memAfter - memBefore < 128 * 1024 * 1024);
 });

@@ -15,9 +15,16 @@ export interface VoiceProfile {
   description?: string;
   isBuiltin: boolean;
   presetKey?: string;
+  studioCategory?: 'studio' | 'classic';
+  /** Optional TTS engine association when saving a Voice Studio profile. */
+  ttsEngine?: TtsEngineId;
+  /** Optional TTS model association when saving a Voice Studio profile. */
+  modelId?: string;
+  /** Optional multi-speaker Piper speaker ID association. */
+  speakerId?: number | null;
   /** Playback speaking rate (0.5..2.0). Mapped to Piper `length_scale = 1 / rate`. */
   rate: number;
-  /** Gain multiplier (0..1). Applied in DSP and/or renderer playback. */
+  /** Gain multiplier (0..1.5). Applied in DSP and/or renderer playback. */
   volume: number;
   /** High-level expressiveness control (0..1) mapped cleanly with noiseScale/noiseWidth. */
   expressiveness: number;
@@ -29,7 +36,7 @@ export interface VoiceProfile {
   noiseWidth: number;
   /** Native Piper `sentence_silence` seconds (0.0..1.5). */
   sentenceSilence: number;
-  /** Offline PCM WAV post-processing (pitch, EQ, robotic modulation, peak limiter). */
+  /** Offline PCM WAV post-processing (pitch, formant, EQ, effects, dynamics, peak limiter). */
   audioProcessing: VoiceAudioProcessingConfig;
   createdAt?: string;
   updatedAt?: string;
@@ -74,6 +81,7 @@ export const BUILTIN_VOICE_PROFILES: VoiceProfile[] = [
     description: 'Equilíbrio natural para conversas diárias com velocidade ligeiramente ágil.',
     isBuiltin: true,
     presetKey: 'natural',
+    studioCategory: 'studio',
     rate: 1.1,
     volume: 1.0,
     expressiveness: 0.55,
@@ -246,6 +254,309 @@ export const BUILTIN_VOICE_PROFILES: VoiceProfile[] = [
       effectPreset: 'authoritative',
     },
   },
+  // --- Voice Studio Presets ---
+  {
+    id: 'preset-deep',
+    name: 'Deep',
+    description: 'Voz profunda com formantes descidos, ressonância de peito e graves reforçados.',
+    isBuiltin: true,
+    presetKey: 'deep',
+    studioCategory: 'studio',
+    rate: 0.96,
+    volume: 1.0,
+    expressiveness: 0.42,
+    stability: 0.72,
+    noiseScale: 0.56,
+    noiseWidth: 0.72,
+    sentenceSilence: 0.25,
+    audioProcessing: {
+      ...DEFAULT_AUDIO_PROCESSING,
+      enabled: true,
+      effectPreset: 'deep',
+      pitchSemitones: -3.5,
+      formantShiftSemitones: -1.8,
+      voiceDepth: 0.7,
+      bassGainDb: 3.5,
+      warmthDb: 2.0,
+      compressionEnabled: true,
+      compressionAmount: 0.35,
+    },
+  },
+  {
+    id: 'preset-dark',
+    name: 'Dark',
+    description: 'Timbre sombrio com agudos suavizados, filtro passa-baixo e ligeira ambiência.',
+    isBuiltin: true,
+    presetKey: 'dark',
+    studioCategory: 'studio',
+    rate: 0.94,
+    volume: 1.0,
+    expressiveness: 0.38,
+    stability: 0.74,
+    noiseScale: 0.52,
+    noiseWidth: 0.68,
+    sentenceSilence: 0.3,
+    audioProcessing: {
+      ...DEFAULT_AUDIO_PROCESSING,
+      enabled: true,
+      effectPreset: 'dark',
+      pitchSemitones: -2.2,
+      formantShiftSemitones: -2.5,
+      voiceDepth: 0.55,
+      bassGainDb: 3.0,
+      trebleGainDb: -4.0,
+      brightnessDb: -3.0,
+      lowPassEnabled: true,
+      lowPassHz: 4800,
+      reverbEnabled: true,
+      reverbMix: 0.24,
+      roomSize: 0.6,
+    },
+  },
+  {
+    id: 'preset-warm',
+    name: 'Warm',
+    description: 'Calor analógico suave com saturação harmónica subtil e médios equilibrados.',
+    isBuiltin: true,
+    presetKey: 'warm',
+    studioCategory: 'studio',
+    rate: 1.04,
+    volume: 1.0,
+    expressiveness: 0.56,
+    stability: 0.6,
+    noiseScale: 0.64,
+    noiseWidth: 0.78,
+    sentenceSilence: 0.24,
+    audioProcessing: {
+      ...DEFAULT_AUDIO_PROCESSING,
+      enabled: true,
+      effectPreset: 'warm',
+      vocalWarmth: 0.65,
+      warmthDb: 3.5,
+      bassGainDb: 1.5,
+      highMidGainDb: -1.2,
+      saturationEnabled: true,
+      saturationAmount: 0.28,
+      compressionEnabled: true,
+      compressionAmount: 0.3,
+    },
+  },
+  {
+    id: 'preset-radio',
+    name: 'Radio',
+    description: 'Presença de emissão FM com filtro vocal passa-banda, compressão firme e brilho.',
+    isBuiltin: true,
+    presetKey: 'radio',
+    studioCategory: 'studio',
+    rate: 1.12,
+    volume: 1.0,
+    expressiveness: 0.52,
+    stability: 0.68,
+    noiseScale: 0.62,
+    noiseWidth: 0.74,
+    sentenceSilence: 0.18,
+    audioProcessing: {
+      ...DEFAULT_AUDIO_PROCESSING,
+      enabled: true,
+      effectPreset: 'radio',
+      highPassEnabled: true,
+      highPassHz: 180,
+      lowPassEnabled: true,
+      lowPassHz: 5200,
+      lowMidGainDb: -2.5,
+      highMidGainDb: 4.5,
+      presenceDb: 4.0,
+      saturationEnabled: true,
+      saturationAmount: 0.35,
+      compressionEnabled: true,
+      compressionAmount: 0.78,
+      attackMs: 5,
+      releaseMs: 90,
+      loudnessDb: 2.5,
+    },
+  },
+  {
+    id: 'preset-studio',
+    name: 'Studio',
+    description: 'Clareza de estúdio para locução precisa com de-mud e controlo dinâmico limpo.',
+    isBuiltin: true,
+    presetKey: 'studio',
+    studioCategory: 'studio',
+    rate: 1.08,
+    volume: 1.0,
+    expressiveness: 0.5,
+    stability: 0.66,
+    noiseScale: 0.6,
+    noiseWidth: 0.75,
+    sentenceSilence: 0.22,
+    audioProcessing: {
+      ...DEFAULT_AUDIO_PROCESSING,
+      enabled: true,
+      effectPreset: 'studio',
+      highPassEnabled: true,
+      highPassHz: 75,
+      vocalClarity: 0.55,
+      vocalPresence: 0.45,
+      presenceDb: 2.0,
+      brightnessDb: 1.5,
+      compressionEnabled: true,
+      compressionAmount: 0.45,
+      loudnessDb: 1.5,
+    },
+  },
+  {
+    id: 'preset-cinematic',
+    name: 'Cinematic',
+    description: 'Locução épica ampla com graves cinematográficos, reverberação de sala e largura stereo.',
+    isBuiltin: true,
+    presetKey: 'cinematic',
+    studioCategory: 'studio',
+    rate: 0.94,
+    volume: 1.0,
+    expressiveness: 0.48,
+    stability: 0.68,
+    noiseScale: 0.58,
+    noiseWidth: 0.76,
+    sentenceSilence: 0.32,
+    audioProcessing: {
+      ...DEFAULT_AUDIO_PROCESSING,
+      enabled: true,
+      effectPreset: 'cinematic',
+      pitchSemitones: -2.0,
+      formantShiftSemitones: -1.2,
+      voiceDepth: 0.6,
+      bassGainDb: 3.0,
+      presenceDb: 2.5,
+      reverbEnabled: true,
+      reverbMix: 0.32,
+      roomSize: 0.75,
+      stereoWidthEnabled: true,
+      stereoWidth: 1.35,
+      compressionEnabled: true,
+      compressionAmount: 0.5,
+    },
+  },
+  {
+    id: 'preset-robotic',
+    name: 'Robotic',
+    description: 'Síntese robótica de estúdio com ressonância metálica e eco curto sincronizado.',
+    isBuiltin: true,
+    presetKey: 'robotic',
+    studioCategory: 'studio',
+    rate: 1.18,
+    volume: 0.98,
+    expressiveness: 0.22,
+    stability: 0.88,
+    noiseScale: 0.35,
+    noiseWidth: 0.42,
+    sentenceSilence: 0.15,
+    audioProcessing: {
+      ...DEFAULT_AUDIO_PROCESSING,
+      enabled: true,
+      effectPreset: 'robotic',
+      roboticEnabled: true,
+      roboticAmount: 0.58,
+      highPassEnabled: true,
+      highPassHz: 160,
+      highMidGainDb: 2.5,
+      echoEnabled: true,
+      echoMix: 0.14,
+      echoDelayMs: 42,
+      echoFeedback: 0.18,
+    },
+  },
+  {
+    id: 'preset-vintage',
+    name: 'Vintage',
+    description: 'Textura retro passa-banda com saturação de válvula e ruído rosa subtil.',
+    isBuiltin: true,
+    presetKey: 'vintage',
+    studioCategory: 'studio',
+    rate: 1.0,
+    volume: 0.96,
+    expressiveness: 0.5,
+    stability: 0.62,
+    noiseScale: 0.62,
+    noiseWidth: 0.76,
+    sentenceSilence: 0.24,
+    audioProcessing: {
+      ...DEFAULT_AUDIO_PROCESSING,
+      enabled: true,
+      effectPreset: 'vintage',
+      highPassEnabled: true,
+      highPassHz: 260,
+      lowPassEnabled: true,
+      lowPassHz: 3400,
+      midGainDb: 4.0,
+      saturationEnabled: true,
+      saturationAmount: 0.45,
+      noiseEnabled: true,
+      noiseType: 'pink',
+      noiseMix: 0.045,
+      compressionEnabled: true,
+      compressionAmount: 0.55,
+    },
+  },
+  {
+    id: 'preset-distorted',
+    name: 'Distorted',
+    description: 'Overdrive agressivo com corte nos graves extremos e proteção de pico no limitador.',
+    isBuiltin: true,
+    presetKey: 'distorted',
+    studioCategory: 'studio',
+    rate: 1.08,
+    volume: 0.95,
+    expressiveness: 0.6,
+    stability: 0.5,
+    noiseScale: 0.68,
+    noiseWidth: 0.8,
+    sentenceSilence: 0.18,
+    audioProcessing: {
+      ...DEFAULT_AUDIO_PROCESSING,
+      enabled: true,
+      effectPreset: 'distorted',
+      distortionEnabled: true,
+      distortionAmount: 0.62,
+      highPassEnabled: true,
+      highPassHz: 140,
+      midGainDb: 3.0,
+      compressionEnabled: true,
+      compressionAmount: 0.6,
+    },
+  },
+  {
+    id: 'preset-whisper-like',
+    name: 'Whisper-like',
+    description: 'Aproximação DSP suave e arejada (atenuação de graves, ar nos agudos e volume reduzido; não é síntese neural de sussurro real).',
+    isBuiltin: true,
+    presetKey: 'whisper-like',
+    studioCategory: 'studio',
+    rate: 0.92,
+    volume: 0.78,
+    expressiveness: 0.35,
+    stability: 0.75,
+    noiseScale: 0.55,
+    noiseWidth: 0.68,
+    sentenceSilence: 0.34,
+    audioProcessing: {
+      ...DEFAULT_AUDIO_PROCESSING,
+      enabled: true,
+      effectPreset: 'whisper_like',
+      highPassEnabled: true,
+      highPassHz: 240,
+      bassGainDb: -5.0,
+      lowMidGainDb: -3.5,
+      highMidGainDb: 3.5,
+      trebleGainDb: 4.5,
+      brightnessDb: 4.0,
+      noiseEnabled: true,
+      noiseType: 'pink',
+      noiseMix: 0.06,
+      compressionEnabled: true,
+      compressionAmount: 0.5,
+      volume: 0.78,
+    },
+  },
 ];
 
 const VOICE_PROFILE_ID_RE = /^[a-z0-9][a-z0-9._-]{1,63}$/i;
@@ -306,10 +617,34 @@ export function validateVoiceProfileInput(
     out.rate = Number(obj.rate.toFixed(2));
   }
   if (obj.volume !== undefined) {
-    if (typeof obj.volume !== 'number' || !Number.isFinite(obj.volume) || obj.volume < 0 || obj.volume > 1) {
-      return { ok: false, error: 'Volume deve estar entre 0 e 1.' };
+    if (typeof obj.volume !== 'number' || !Number.isFinite(obj.volume) || obj.volume < 0 || obj.volume > 1.5) {
+      return { ok: false, error: 'Volume deve estar entre 0 e 1.5.' };
     }
     out.volume = Number(obj.volume.toFixed(2));
+  }
+  if (obj.ttsEngine !== undefined && obj.ttsEngine !== null && obj.ttsEngine !== '') {
+    if (!VALID_TTS_ENGINES.has(obj.ttsEngine as TtsEngineId)) {
+      return { ok: false, error: 'Motor TTS associado ao perfil é inválido.' };
+    }
+    out.ttsEngine = obj.ttsEngine as TtsEngineId;
+  }
+  if (obj.modelId !== undefined) {
+    if (obj.modelId === null || obj.modelId === '') {
+      out.modelId = undefined;
+    } else if (typeof obj.modelId === 'string' && /^[a-z0-9][a-z0-9._-]{1,63}$/i.test(obj.modelId.trim()) && !obj.modelId.includes('..')) {
+      out.modelId = obj.modelId.trim();
+    } else {
+      return { ok: false, error: 'Identificador do modelo associado ao perfil é inválido.' };
+    }
+  }
+  if (obj.speakerId !== undefined) {
+    if (obj.speakerId === null || obj.speakerId === '') {
+      out.speakerId = null;
+    } else if (typeof obj.speakerId === 'number' && Number.isInteger(obj.speakerId) && obj.speakerId >= 0 && obj.speakerId < 10_000) {
+      out.speakerId = obj.speakerId;
+    } else {
+      return { ok: false, error: 'Speaker ID associado deve ser um inteiro >= 0.' };
+    }
   }
   if (obj.expressiveness !== undefined) {
     out.expressiveness = Number(clampNumber(obj.expressiveness, 0, 1, 0.55).toFixed(2));
@@ -462,6 +797,38 @@ export interface EffectiveVoiceParams {
  * Pure, stateless resolver producing an isolated synthesis parameter snapshot for one request.
  * Never reads or writes global mutable agent state.
  */
+export interface ExportedVoiceProfilePayload {
+  format: 'jarvis-voice-profile-v1';
+  exportedAt: string;
+  profile: Omit<VoiceProfile, 'id' | 'isBuiltin'>;
+}
+
+export function exportVoiceProfileJson(profile: VoiceProfile): ExportedVoiceProfilePayload {
+  const { id: _omitId, isBuiltin: _omitBuiltin, ...rest } = profile;
+  return {
+    format: 'jarvis-voice-profile-v1',
+    exportedAt: new Date().toISOString(),
+    profile: {
+      ...rest,
+      audioProcessing: sanitizeAudioProcessingConfig(profile.audioProcessing),
+    },
+  };
+}
+
+export function parseImportedVoiceProfileJson(
+  raw: unknown
+): { ok: true; value: Partial<VoiceProfile> } | { ok: false; error: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'Ficheiro JSON de perfil vocal inválido.' };
+  }
+  const obj = raw as Record<string, unknown>;
+  const candidate =
+    obj.format === 'jarvis-voice-profile-v1' && obj.profile && typeof obj.profile === 'object'
+      ? obj.profile
+      : obj;
+  return validateVoiceProfileInput(candidate, { requireName: true });
+}
+
 export function resolveEffectiveVoiceParams(input: {
   agentId?: string | null;
   globalSettings: {
@@ -474,6 +841,9 @@ export function resolveEffectiveVoiceParams(input: {
     piperNoiseScale?: number;
     piperNoiseWidth?: number;
     piperSentenceSilence?: number;
+    speakerId?: number | null;
+    activeVoiceProfileId?: string | null;
+    voiceStudio?: Partial<VoiceAudioProcessingConfig> | null;
   };
   agentConfig?: AgentVoiceConfig | null;
   profiles?: VoiceProfile[] | null;
@@ -492,7 +862,7 @@ export function resolveEffectiveVoiceParams(input: {
   const { globalSettings, agentConfig, overrideProfileId, requestOverrides, modelInstalled } = input;
   const allProfiles = getAllVoiceProfiles(input.profiles);
 
-  const selectedProfileId = overrideProfileId || agentConfig?.profileId || null;
+  const selectedProfileId = overrideProfileId || agentConfig?.profileId || globalSettings.activeVoiceProfileId || null;
   const profile = selectedProfileId ? allProfiles.find((p) => p.id === selectedProfileId) ?? null : null;
 
   let engineId: TtsEngineId = agentConfig?.ttsEngine ?? globalSettings.ttsEngine ?? 'web-speech';
@@ -520,7 +890,12 @@ export function resolveEffectiveVoiceParams(input: {
   }
 
   const ov = agentConfig?.overrides;
-  const baseAudioProc = profile ? profile.audioProcessing : DEFAULT_AUDIO_PROCESSING;
+  const useGlobalStudio = !overrideProfileId && !agentConfig?.profileId && Boolean(globalSettings.voiceStudio);
+  const baseAudioProc = useGlobalStudio
+    ? sanitizeAudioProcessingConfig(globalSettings.voiceStudio)
+    : profile
+      ? profile.audioProcessing
+      : DEFAULT_AUDIO_PROCESSING;
   const mergedAudioProc = sanitizeAudioProcessingConfig({
     ...baseAudioProc,
     ...(ov?.audioProcessing ?? {}),
@@ -539,7 +914,7 @@ export function resolveEffectiveVoiceParams(input: {
     clampNumber(
       requestOverrides?.volume ?? ov?.volume ?? profile?.volume ?? globalSettings.ttsVolume ?? 1.0,
       0,
-      1,
+      1.5,
       1.0
     ).toFixed(2)
   );
@@ -592,7 +967,7 @@ export function resolveEffectiveVoiceParams(input: {
     agentId: input.agentId ?? agentConfig?.agentId ?? null,
     engineId,
     modelId,
-    speakerId: requestOverrides?.speakerId ?? agentConfig?.speakerId ?? null,
+    speakerId: requestOverrides?.speakerId ?? agentConfig?.speakerId ?? profile?.speakerId ?? globalSettings.speakerId ?? null,
     language,
     languageVariant: agentConfig?.languageVariant ?? language,
     profileId: profile?.id ?? null,

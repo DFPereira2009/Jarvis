@@ -6,6 +6,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { DEFAULT_AUDIO_PROCESSING } from '../../src/shared/voiceAudioDsp';
 import { getCuratedVoiceModel } from '../../src/shared/voiceCatalog';
 import {
   convertFloat32ToInt16,
@@ -3027,11 +3028,11 @@ test('Voice HTTP integration: library auth, 9 presets, custom profile CRUD, shar
     assert.equal(lib.ok, true);
     assert.ok(lib.models.some((m) => m.id === 'piper-pt-pt-tugao-medium'));
 
-    // 3. Profiles list returns 9 built-in presets; built-ins cannot be modified or deleted
+    // 3. Profiles list returns 19 built-in presets; built-ins cannot be modified or deleted
     const profResp = await fetch(`${srv1.baseUrl}/api/voice/profiles`, { headers: authHeaders });
     assert.equal(profResp.status, 200);
     const profData = (await profResp.json()) as { profiles: Array<{ id: string; isBuiltin: boolean }> };
-    assert.equal(profData.profiles.filter((p) => p.isBuiltin).length, 9);
+    assert.equal(profData.profiles.filter((p) => p.isBuiltin).length, 19);
 
     const editBuiltin = await fetch(`${srv1.baseUrl}/api/voice/profiles/preset-grave`, {
       method: 'PUT',
@@ -3733,6 +3734,303 @@ test('VoiceService: Piper C++ 1.9.3 (Float32 WAV) and legacy Piper (PCM16 WAV) b
         assert.equal(parsed.header.channels, 1);
         assert.ok(Math.abs(parsed.header.durationSeconds - 0.1) < 1e-6);
       }
+    }
+  } finally {
+    await service.shutdown();
+    await mgr.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Voice Studio API: global voiceStudio persistence, profile rename/export/import, and legacy profile preservation across restarts', async () => {
+  const dataDir = makeTempDir('jarvis-voice-studio-http-');
+  const passphrase = 'JarvisVoiceStudioPass!2026';
+  let srv1 = await startVoiceHttpTestServer(dataDir);
+  let srv2: Awaited<ReturnType<typeof startVoiceHttpTestServer>> | null = null;
+  try {
+    const setupResp = await fetch(`${srv1.baseUrl}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-jarvis-token-response': 'bearer' },
+      body: JSON.stringify({ passphrase }),
+    });
+    assert.equal(setupResp.status, 201);
+    const { sessionToken } = (await setupResp.json()) as { sessionToken: string };
+    const authHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${sessionToken}` };
+
+    // 1. Create custom Voice Studio profile with engine/model/speaker binding
+    const createResp = await fetch(`${srv1.baseUrl}/api/voice/profiles`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        name: 'Locução Estúdio',
+        description: 'Perfil de teste com EQ e formantes',
+        ttsEngine: 'piper',
+        modelId: 'piper-pt-pt-tugao-medium',
+        speakerId: 0,
+        rate: 1.05,
+        volume: 1.15,
+        noiseScale: 0.62,
+        noiseWidth: 0.78,
+        sentenceSilence: 0.2,
+        audioProcessing: {
+          enabled: true,
+          effectPreset: 'studio',
+          formantShiftSemitones: -1.5,
+          bassGainDb: 3,
+          highMidGainDb: 2.5,
+          compressionEnabled: true,
+          compressionAmount: 0.5,
+          volume: 1.15,
+        },
+      }),
+    });
+    assert.equal(createResp.status, 201);
+    const { profile: created } = (await createResp.json()) as {
+      profile: { id: string; name: string; ttsEngine?: string; modelId?: string; speakerId?: number | null };
+    };
+    assert.equal(created.ttsEngine, 'piper');
+    assert.equal(created.modelId, 'piper-pt-pt-tugao-medium');
+    assert.equal(created.speakerId, 0);
+
+    // 2. Rename & update custom profile
+    const renameResp = await fetch(`${srv1.baseUrl}/api/voice/profiles/${created.id}`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ name: 'Locução Estúdio Pro' }),
+    });
+    assert.equal(renameResp.status, 200);
+
+    // 3. Export & re-import profile JSON
+    const exportResp = await fetch(`${srv1.baseUrl}/api/voice/profiles/${created.id}/export`, { headers: authHeaders });
+    assert.equal(exportResp.status, 200);
+    const exportedJson = (await exportResp.json()) as { ok: boolean; payload: unknown };
+    assert.equal(exportedJson.ok, true);
+
+    const importResp = await fetch(`${srv1.baseUrl}/api/voice/profiles/import`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify(exportedJson.payload),
+    });
+    assert.equal(importResp.status, 201);
+    const importedData = (await importResp.json()) as { profile: { id: string; name: string; ttsEngine?: string } };
+    assert.notEqual(importedData.profile.id, created.id);
+    assert.equal(importedData.profile.name, 'Locução Estúdio Pro');
+    assert.equal(importedData.profile.ttsEngine, 'piper');
+
+    // 4. Persist global Voice Studio settings via PUT /api/settings/voice
+    const patchResp = await fetch(`${srv1.baseUrl}/api/settings/voice`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        ttsEngine: 'piper',
+        ttsModelId: 'piper-pt-pt-tugao-medium',
+        piperSpeakerId: 1,
+        activeVoiceProfileId: created.id,
+        voiceStudio: {
+          enabled: true,
+          effectPreset: 'studio',
+          pitchSemitones: -1,
+          formantShiftSemitones: -2,
+          bassGainDb: 4,
+          highPassEnabled: true,
+          highPassHz: 90,
+          reverbEnabled: true,
+          reverbMix: 0.2,
+          roomSize: 0.5,
+          volume: 1.2,
+        },
+      }),
+    });
+    assert.equal(patchResp.status, 200);
+
+    // 5. Restart server and verify config + old/custom profiles survive cleanly
+    await srv1.stop(false);
+    srv2 = await startVoiceHttpTestServer(dataDir);
+    const login2 = await fetch(`${srv2.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-jarvis-token-response': 'bearer' },
+      body: JSON.stringify({ passphrase }),
+    });
+    assert.equal(login2.status, 200);
+    const { sessionToken: tok2 } = (await login2.json()) as { sessionToken: string };
+    const authHeaders2 = { 'Content-Type': 'application/json', Authorization: `Bearer ${tok2}` };
+
+    const status2 = await fetch(`${srv2.baseUrl}/api/voice/status`, { headers: authHeaders2 });
+    assert.equal(status2.status, 200);
+    const statusJson = (await status2.json()) as {
+      settings: {
+        piperSpeakerId?: number | null;
+        activeVoiceProfileId?: string | null;
+        voiceStudio?: { enabled: boolean; formantShiftSemitones: number; reverbEnabled: boolean; volume: number };
+      };
+    };
+    assert.equal(statusJson.settings.piperSpeakerId, 1);
+    assert.equal(statusJson.settings.activeVoiceProfileId, created.id);
+    assert.equal(statusJson.settings.voiceStudio?.enabled, true);
+    assert.equal(statusJson.settings.voiceStudio?.formantShiftSemitones, -2);
+    assert.equal(statusJson.settings.voiceStudio?.reverbEnabled, true);
+    assert.equal(statusJson.settings.voiceStudio?.volume, 1.2);
+
+    const profs2 = (await (await fetch(`${srv2.baseUrl}/api/voice/profiles`, { headers: authHeaders2 })).json()) as {
+      profiles: Array<{ id: string; name: string }>;
+    };
+    assert.ok(profs2.profiles.some((p) => p.id === created.id && p.name === 'Locução Estúdio Pro'));
+    assert.ok(profs2.profiles.some((p) => p.id === importedData.profile.id));
+
+    // 6. Clearing activeVoiceProfileId & piperSpeakerId to null works cleanly
+    const clearResp = await fetch(`${srv2.baseUrl}/api/settings/voice`, {
+      method: 'PUT',
+      headers: authHeaders2,
+      body: JSON.stringify({
+        piperSpeakerId: null,
+        activeVoiceProfileId: null,
+      }),
+    });
+    assert.equal(clearResp.status, 200);
+    const cleared = (await clearResp.json()) as { piperSpeakerId?: number | null; activeVoiceProfileId?: string | null };
+    assert.equal(cleared.piperSpeakerId, null);
+    assert.equal(cleared.activeVoiceProfileId, null);
+  } finally {
+    if (srv2) await srv2.stop(true);
+    else await srv1.stop(true);
+  }
+});
+
+test('Voice Studio synthesis pipeline works with Piper 1.9.3 C++ (Original bypass vs Modified DSP) and cancellation', async () => {
+  const tmp = makeTempDir('jarvis-voice-studio-synth-');
+  const modelsDir = path.join(tmp, 'models');
+  const cacheDir = path.join(tmp, 'cache');
+  const tugaoDir = path.join(modelsDir, 'voice', 'tts', 'piper-pt-pt-tugao-medium');
+  fs.mkdirSync(tugaoDir, { recursive: true });
+  fs.writeFileSync(path.join(tugaoDir, 'pt_PT-tugao-medium.onnx'), Buffer.from('onnx-studio-mock'));
+  fs.writeFileSync(
+    path.join(tugaoDir, 'pt_PT-tugao-medium.onnx.json'),
+    JSON.stringify({
+      audio: { sample_rate: 22050, quality: 'medium' },
+      phoneme_type: 'espeak',
+      espeak: { voice: 'pt-pt' },
+      num_speakers: 1,
+      phoneme_id_map: { a: [1] },
+      inference: { noise_scale: 0.667, length_scale: 1.0, noise_w: 0.8 },
+    })
+  );
+
+  const mgr = new VoiceModelManager({ modelsDir, diskSpaceCheck: () => 5 * 1024 ** 3 });
+  const env = makeIsolatedVoiceEnv(tmp);
+  let slowDelayMode = false;
+
+  const service = new VoiceService({
+    cacheDir,
+    modelManager: mgr,
+    env,
+    execRunner: async (file, args, options) => {
+      if (file === 'which' || file === 'where') {
+        if (args[0] === 'piper') return { stdout: '/usr/local/bin/piper\n', stderr: '' };
+        throw new Error('not found');
+      }
+      if (file === '/usr/local/bin/piper') {
+        if (args.includes('--help')) return { stdout: `OHF-Voice/piper1-gpl libpiper 1.9.3\n${PIPER_GPL_HELP}`, stderr: '' };
+        if (args.includes('--version')) return { stdout: 'piper_exe 1.9.3\n', stderr: '' };
+        const outIdx = args.indexOf('--output_file');
+        const outPath = outIdx !== -1 ? args[outIdx + 1] : '';
+        if (slowDelayMode) {
+          await new Promise<void>((resolve, reject) => {
+            const t = setTimeout(resolve, 1500);
+            options.signal?.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(t);
+                reject(new Error('AbortError: cancelled'));
+              },
+              { once: true }
+            );
+          });
+        }
+        if (outPath) {
+          const sampleCount = 4410;
+          const samples = new Float32Array(sampleCount);
+          for (let i = 0; i < sampleCount; i += 1) {
+            samples[i] = Math.sin((2 * Math.PI * 190 * i) / 22050) * 0.45;
+          }
+          fs.writeFileSync(outPath, makeFloat32Wav(samples, 22_050, 1, { includeFactChunk: true }));
+        }
+        return { stdout: '', stderr: '' };
+      }
+      throw new Error(`unexpected command: ${file}`);
+    },
+  });
+
+  try {
+    // 1. Original bypass (dspApplied is absent/false)
+    const origRes = await service.synthesizeSpeech({
+      requestId: 'studio-orig-1',
+      text: 'Teste original.',
+      language: 'pt-PT',
+      engineId: 'piper',
+      modelId: 'piper-pt-pt-tugao-medium',
+      rate: 1.1,
+      pitch: 1.0,
+      audioProcessing: { ...DEFAULT_AUDIO_PROCESSING, enabled: false },
+    });
+    assert.equal(origRes.ok, true);
+    assert.equal(origRes.ok && origRes.mode === 'audio' ? Boolean(origRes.dspApplied) : false, false);
+
+    // 2. Modified with full Voice Studio chain (formants, 5-band EQ, stereo width, reverb, pauses)
+    const modRes = await service.synthesizeSpeech({
+      requestId: 'studio-mod-1',
+      text: 'Teste modificado.',
+      language: 'pt-PT',
+      engineId: 'piper',
+      modelId: 'piper-pt-pt-tugao-medium',
+      rate: 1.1,
+      pitch: 1.0,
+      audioProcessing: {
+        enabled: true,
+        pitchSemitones: -2,
+        formantShiftSemitones: -1.5,
+        bassGainDb: 3,
+        highMidGainDb: 2,
+        reverbEnabled: true,
+        reverbMix: 0.25,
+        roomSize: 0.6,
+        stereoWidthEnabled: true,
+        stereoWidth: 1.4,
+        pauseBeforeMs: 100,
+        pauseAfterMs: 100,
+      },
+    });
+    assert.equal(modRes.ok, true);
+    if (origRes.ok && origRes.mode === 'audio' && modRes.ok && modRes.mode === 'audio') {
+      assert.equal(modRes.dspApplied, true);
+      assert.ok(modRes.audioBuffer && origRes.audioBuffer);
+      assert.notEqual(Buffer.compare(modRes.audioBuffer, origRes.audioBuffer), 0);
+      const parsedMod = parsePcmWavHeader(modRes.audioBuffer);
+      assert.equal(parsedMod.ok, true);
+      if (parsedMod.ok) {
+        assert.equal(parsedMod.header.audioFormat, 1);
+        assert.equal(parsedMod.header.bitsPerSample, 16);
+        assert.equal(parsedMod.header.channels, 2);
+      }
+    }
+
+    // 3. Cancellation aborts active Voice Studio preview cleanly
+    slowDelayMode = true;
+    const pending = service.synthesizeSpeech({
+      requestId: 'studio-cancel-1',
+      text: 'Teste cancelado.',
+      language: 'pt-PT',
+      engineId: 'piper',
+      modelId: 'piper-pt-pt-tugao-medium',
+      rate: 1.1,
+      pitch: 1.0,
+    });
+    setTimeout(() => {
+      service.cancelTts('studio-cancel-1');
+    }, 30);
+    const cancelledRes = await pending;
+    assert.equal(cancelledRes.ok, false);
+    if (!cancelledRes.ok) {
+      assert.equal(cancelledRes.errorCode, 'cancelled');
     }
   } finally {
     await service.shutdown();

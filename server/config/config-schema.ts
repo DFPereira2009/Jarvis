@@ -1,4 +1,6 @@
-export const CONFIG_SCHEMA_VERSION = 2;
+import type { VoiceAudioProcessingConfig } from '../../src/shared/voiceAudioDsp';
+
+export const CONFIG_SCHEMA_VERSION = 3;
 
 export type SettingSourceStatus = 'detected' | 'user' | 'default' | 'unavailable';
 
@@ -101,6 +103,9 @@ export interface JarvisConfig {
     piperNoiseScale?: number;
     piperNoiseWidth?: number;
     piperSentenceSilence?: number;
+    piperSpeakerId?: number | null;
+    activeVoiceProfileId?: string | null;
+    voiceStudio?: VoiceAudioProcessingConfig;
   };
   network: {
     bindHost: string;

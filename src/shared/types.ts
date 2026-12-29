@@ -1,3 +1,5 @@
+import type { VoiceAudioProcessingConfig } from './voiceAudioDsp';
+
 export type JarvisState =
   | 'IDLE'
   | 'LISTENING'
@@ -1170,6 +1172,9 @@ export interface VoiceSettings {
   piperNoiseScale?: number;
   piperNoiseWidth?: number;
   piperSentenceSilence?: number;
+  piperSpeakerId?: number | null;
+  activeVoiceProfileId?: string | null;
+  voiceStudio?: VoiceAudioProcessingConfig;
 }
 
 export interface AppearanceSettings {

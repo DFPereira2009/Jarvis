@@ -44,11 +44,13 @@ import {
   type VoiceAudioProcessingConfig,
 } from './src/shared/voiceAudioDsp';
 import {
+  exportVoiceProfileJson,
   filterAndSortVoiceLibrary,
   getAgentsUsingModel,
   getAgentsUsingProfile,
   getAllVoiceProfiles,
   isBuiltinVoiceProfile,
+  parseImportedVoiceProfileJson,
   resolveEffectiveVoiceParams,
   validateAgentVoiceConfigInput,
   validateVoiceProfileId,
@@ -592,6 +594,9 @@ function syncStoreWithConfig(cfg: JarvisConfig): void {
     if (cfg.voice.piperNoiseScale !== undefined) draft.voiceSettings.piperNoiseScale = cfg.voice.piperNoiseScale;
     if (cfg.voice.piperNoiseWidth !== undefined) draft.voiceSettings.piperNoiseWidth = cfg.voice.piperNoiseWidth;
     if (cfg.voice.piperSentenceSilence !== undefined) draft.voiceSettings.piperSentenceSilence = cfg.voice.piperSentenceSilence;
+    if ('piperSpeakerId' in cfg.voice) draft.voiceSettings.piperSpeakerId = cfg.voice.piperSpeakerId ?? null;
+    if ('activeVoiceProfileId' in cfg.voice) draft.voiceSettings.activeVoiceProfileId = cfg.voice.activeVoiceProfileId ?? null;
+    if (cfg.voice.voiceStudio !== undefined) draft.voiceSettings.voiceStudio = cfg.voice.voiceStudio;
 
     draft.routingConfig.preferLocal = cfg.ai.preferLocal;
     draft.routingConfig.cloudEnabled = cfg.ai.cloudEnabled;
@@ -3017,6 +3022,9 @@ app.post('/api/voice/profiles', (req: AuthenticatedRequest, res) => {
     name: validated.value.name!,
     description: validated.value.description ?? 'Perfil vocal personalizado.',
     isBuiltin: false,
+    ...(validated.value.ttsEngine ? { ttsEngine: validated.value.ttsEngine } : {}),
+    ...(validated.value.modelId ? { modelId: validated.value.modelId } : {}),
+    ...(validated.value.speakerId !== undefined ? { speakerId: validated.value.speakerId } : {}),
     rate: validated.value.rate ?? 1.15,
     volume: validated.value.volume ?? 1.0,
     expressiveness: validated.value.expressiveness ?? 0.55,
@@ -3033,6 +3041,58 @@ app.post('/api/voice/profiles', (req: AuthenticatedRequest, res) => {
     draft.voiceProfiles.push(profile);
   });
   store.addAudit('Voice', 'voice_profile_create', 1, 'allowed', `Created voice profile "${profile.name}".`);
+  syncClients();
+  res.status(201).json({ ok: true, profile, profiles: getAllVoiceProfiles(store.getState().voiceProfiles) });
+});
+
+app.get('/api/voice/profiles/:id/export', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const idCheck = validateVoiceProfileId(req.params.id);
+  if (!idCheck.ok) {
+    res.status(400).json({ ok: false, error: idCheck.error });
+    return;
+  }
+  const all = getAllVoiceProfiles(store.getState().voiceProfiles);
+  const found = all.find((p) => p.id === idCheck.id);
+  if (!found) {
+    res.status(404).json({ ok: false, error: 'Perfil vocal não encontrado.' });
+    return;
+  }
+  res.json({ ok: true, payload: exportVoiceProfileJson(found) });
+});
+
+app.post('/api/voice/profiles/import', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const parsed = parseImportedVoiceProfileJson(req.body);
+  if (!parsed.ok) {
+    res.status(400).json({ ok: false, error: parsed.error });
+    return;
+  }
+  const now = new Date().toISOString();
+  const profile: VoiceProfile = {
+    id: `profile-${crypto.randomUUID().slice(0, 8)}`,
+    name: parsed.value.name!,
+    description: parsed.value.description ?? 'Perfil vocal importado.',
+    isBuiltin: false,
+    ...(parsed.value.ttsEngine ? { ttsEngine: parsed.value.ttsEngine } : {}),
+    ...(parsed.value.modelId ? { modelId: parsed.value.modelId } : {}),
+    ...(parsed.value.speakerId !== undefined ? { speakerId: parsed.value.speakerId } : {}),
+    rate: parsed.value.rate ?? 1.15,
+    volume: parsed.value.volume ?? 1.0,
+    expressiveness: parsed.value.expressiveness ?? 0.55,
+    stability: parsed.value.stability ?? 0.55,
+    noiseScale: parsed.value.noiseScale ?? 0.667,
+    noiseWidth: parsed.value.noiseWidth ?? 0.8,
+    sentenceSilence: parsed.value.sentenceSilence ?? 0.2,
+    audioProcessing: parsed.value.audioProcessing ?? { ...DEFAULT_AUDIO_PROCESSING },
+    createdAt: now,
+    updatedAt: now,
+  };
+  store.update((draft) => {
+    if (!Array.isArray(draft.voiceProfiles)) draft.voiceProfiles = [];
+    draft.voiceProfiles.push(profile);
+  });
+  store.addAudit('Voice', 'voice_profile_import', 1, 'allowed', `Imported voice profile "${profile.name}".`);
   syncClients();
   res.status(201).json({ ok: true, profile, profiles: getAllVoiceProfiles(store.getState().voiceProfiles) });
 });
@@ -3452,11 +3512,22 @@ app.post('/api/voice/tts/synthesize', async (req: AuthenticatedRequest, res) => 
     effectiveProfileId = pCheck.id;
   }
 
-  const useAgentResolver = Boolean(rawAgentId || effectiveProfileId);
-  const resolvedParams = useAgentResolver
+  const useVoiceResolver = Boolean(
+    rawAgentId ||
+      effectiveProfileId ||
+      vs.activeVoiceProfileId ||
+      vs.voiceStudio ||
+      vs.piperSpeakerId !== undefined ||
+      rawAudioProcessing ||
+      rawSpeakerId !== undefined
+  );
+  const resolvedParams = useVoiceResolver
     ? resolveEffectiveVoiceParams({
         agentId: rawAgentId,
-        globalSettings: vs,
+        globalSettings: {
+          ...vs,
+          speakerId: vs.piperSpeakerId ?? null,
+        },
         agentConfig,
         profiles: getAllVoiceProfiles(state.voiceProfiles),
         overrideProfileId: effectiveProfileId,
@@ -3469,7 +3540,9 @@ app.post('/api/voice/tts/synthesize', async (req: AuthenticatedRequest, res) => 
           ...(rawSpeakerId !== undefined ? { speakerId: rawSpeakerId } : {}),
           ...(rawAudioProcessing ? { audioProcessing: rawAudioProcessing } : {}),
         },
-        modelInstalled: (mId) => voiceModelManager.resolveInstalledModel(mId).installed,
+        modelInstalled: rawAgentId
+          ? (mId) => voiceModelManager.resolveInstalledModel(mId).installed
+          : undefined,
       })
     : null;
 

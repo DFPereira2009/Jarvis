@@ -30,6 +30,7 @@ import { apiFetch } from '../utils/apiClient';
 import { VoiceLibraryTab } from './voice/VoiceLibraryTab';
 import { VoiceProfilesTab } from './voice/VoiceProfilesTab';
 import { AgentVoiceEditor } from './voice/AgentVoiceEditor';
+import { VoiceStudioTab } from './voice/VoiceStudioTab';
 
 interface VoiceProbeInfo {
   id: string;
@@ -156,7 +157,7 @@ export function VoiceSettingsPanel({
   );
   const [fileBusy, setFileBusy] = useState(false);
   const [fileTranscript, setFileTranscript] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<'general' | 'library' | 'profiles' | 'agents'>('general');
+  const [activeTab, setActiveTab] = useState<'general' | 'studio' | 'library' | 'profiles' | 'agents'>('general');
   const [selectedAgentVoiceId, setSelectedAgentVoiceId] = useState<string>(state.agents[0]?.id ?? 'agent-main');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const wakeWordTimerRef = useRef<number | null>(null);
@@ -619,6 +620,7 @@ export function VoiceSettingsPanel({
         {(
           [
             { id: 'general', label: 'Motor & Geral' },
+            { id: 'studio', label: 'Voice Studio' },
             { id: 'library', label: 'Biblioteca de Vozes' },
             { id: 'profiles', label: 'Perfis Vocais' },
             { id: 'agents', label: 'Voz dos Agentes' },
@@ -638,6 +640,20 @@ export function VoiceSettingsPanel({
           </button>
         ))}
       </nav>
+
+      {activeTab === 'studio' && (
+        <VoiceStudioTab
+          state={state}
+          ttsModels={ttsModels}
+          piperCapabilities={piperCaps}
+          piperProbeKnown={piperProbeKnown}
+          piperDefaults={piperDefaults}
+          onApplyVoicePatch={applyVoicePatch}
+          onRefreshState={async () => {
+            await loadVoiceStatus(false);
+          }}
+        />
+      )}
 
       {activeTab === 'library' && (
         <VoiceLibraryTab onModelsChanged={() => void loadVoiceStatus(false)} />

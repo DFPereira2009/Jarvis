@@ -613,8 +613,8 @@ export function VoiceProfilesTab({ state, onRefreshState }: VoiceProfilesTabProp
               <p className="flex items-start gap-1.5 text-[10px] text-slate-500">
                 <Info className="h-3.5 w-3.5 shrink-0 mt-0.5 text-slate-400" />
                 <span>
-                  O Piper não altera nativamente timbre nem género vocal. O pitch shift WSOLA preserva a duração da frase,
-                  combinado com EQ e modulação robótica opcional. <strong>Deslocação de formantes não está implementada</strong> nesta versão.
+                  O Piper não altera nativamente timbre nem género vocal. O pitch shift WSOLA preserva a duração da frase;
+                  para formantes cepstrais, EQ de 5 bandas, reverb, eco e dinâmica avançada utilize o separador <strong>Voice Studio</strong>.
                 </span>
               </p>
             </div>
