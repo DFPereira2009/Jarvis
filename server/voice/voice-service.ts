@@ -35,6 +35,7 @@ import {
 import { normalizePtPtForSpeech } from '../../src/shared/ptPtVoiceNormalizer';
 import {
   MAX_VOICE_TTS_AUDIO_BYTES,
+  normalizeWavToPcm16,
   parsePcmWavHeader,
   validateWhisperWavBuffer,
 } from '../../src/shared/voiceWav';
@@ -2267,7 +2268,9 @@ export class VoiceService {
           error: 'O áudio WAV gerado pelo Piper excede o limite de segurança.',
         };
       }
-      const wavCheck = parsePcmWavHeader(wav);
+      // Shared output contract for both Piper C++ 1.9.3 (which may emit IEEE Float32, audioFormat=3)
+      // and legacy rhasspy/piper (PCM16, audioFormat=1): normalize to PCM 16-bit without copying valid PCM16.
+      const wavCheck = normalizeWavToPcm16(wav, { maxOutputBytes: MAX_VOICE_TTS_AUDIO_BYTES });
       if (!wavCheck.ok) {
         return {
           ok: false,
@@ -2282,12 +2285,12 @@ export class VoiceService {
       }
 
       // Apply stateless offline PCM16 WAV DSP strictly to this request's local buffer.
-      let outputWav: Buffer = wav;
+      let outputWav: Buffer = wavCheck.converted ? Buffer.from(wavCheck.wavBytes) : wav;
       let dspApplied = false;
       if (req.audioProcessing) {
         const dspCfg = sanitizeAudioProcessingConfig(req.audioProcessing);
         if (hasActiveAudioProcessing(dspCfg)) {
-          outputWav = Buffer.from(processWavAudioBuffer(wav, dspCfg));
+          outputWav = Buffer.from(processWavAudioBuffer(outputWav, dspCfg));
           dspApplied = true;
         }
       }

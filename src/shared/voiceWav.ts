@@ -122,10 +122,37 @@ export function encodePcm16Wav(
   return new Uint8Array(buffer);
 }
 
+export const WAV_FORMAT_PCM = 1;
+export const WAV_FORMAT_IEEE_FLOAT = 3;
+
+export type NormalizeWavToPcm16Result =
+  | {
+      ok: true;
+      wavBytes: Uint8Array;
+      converted: boolean;
+      sourceFormat: number;
+      sourceBitsPerSample: number;
+      header: ParsedPcmWavHeader;
+      sanitizedNonFiniteSamples: number;
+      clippedSamples: number;
+    }
+  | { ok: false; errorCode: 'invalid_audio' | 'unsupported_format' | 'audio_too_large'; error: string };
+
 /**
- * Parses and validates a standard RIFF/WAVE PCM header (handles extra metadata chunks before `data`).
+ * Converts a single IEEE Float32 sample into signed 16-bit PCM.
+ * Finite values outside [-1, 1] are clipped; NaN and ±Infinity are sanitized to 0.
  */
-export function parsePcmWavHeader(bytes: Uint8Array): WavValidationResult {
+export function convertFloat32ToInt16(sample: number): number {
+  if (!Number.isFinite(sample)) return 0;
+  const clamped = Math.max(-1, Math.min(1, sample));
+  const pcm = clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
+  return Math.max(-32768, Math.min(32767, pcm));
+}
+
+function inspectWavHeader(
+  bytes: Uint8Array,
+  options: { strictChunkBounds?: boolean } = {}
+): WavValidationResult {
   if (!bytes || bytes.byteLength < 44) {
     return {
       ok: false,
@@ -173,8 +200,15 @@ export function parsePcmWavHeader(bytes: Uint8Array): WavValidationResult {
       };
     } else if (chunkId === 'data') {
       dataOffset = payloadOffset;
-      // Some streaming WAV encoders emit 0xFFFFFFFF or larger-than-file chunkSize; clamp to actual bytes remaining.
       const remaining = Math.max(0, bytes.byteLength - payloadOffset);
+      if (options.strictChunkBounds && chunkSize !== 0xffffffff && chunkSize > remaining) {
+        return {
+          ok: false,
+          errorCode: 'invalid_audio',
+          error: `Ficheiro WAV truncado: bloco "data" declara ${chunkSize} bytes, mas apenas ${remaining} estão disponíveis.`,
+        };
+      }
+      // Some streaming WAV encoders emit 0xFFFFFFFF; clamp to actual bytes remaining.
       dataBytes = chunkSize === 0xffffffff || chunkSize > remaining ? remaining : chunkSize;
       break;
     }
@@ -190,14 +224,7 @@ export function parsePcmWavHeader(bytes: Uint8Array): WavValidationResult {
   if (!fmt) {
     return { ok: false, errorCode: 'invalid_audio', error: 'Cabeçalho WAV sem secção "fmt ".' };
   }
-  if (fmt.audioFormat !== 1) {
-    return {
-      ok: false,
-      errorCode: 'unsupported_format',
-      error: `Codificação WAV não suportada (audioFormat=${fmt.audioFormat}). Utilize PCM 16-bit.`,
-    };
-  }
-  if (fmt.channels <= 0 || fmt.sampleRate <= 0 || fmt.bitsPerSample <= 0) {
+  if (fmt.channels <= 0 || fmt.channels > 32 || fmt.sampleRate <= 0 || fmt.sampleRate > 384_000 || fmt.bitsPerSample <= 0) {
     return { ok: false, errorCode: 'invalid_audio', error: 'Parâmetros de áudio WAV inválidos.' };
   }
   if (dataOffset === -1 || dataBytes <= 0) {
@@ -215,6 +242,172 @@ export function parsePcmWavHeader(bytes: Uint8Array): WavValidationResult {
       dataBytes,
       durationSeconds,
     },
+  };
+}
+
+/**
+ * Parses and validates a standard RIFF/WAVE PCM header (handles extra metadata chunks before `data`).
+ */
+export function parsePcmWavHeader(bytes: Uint8Array): WavValidationResult {
+  const inspected = inspectWavHeader(bytes);
+  if (!inspected.ok) return inspected;
+  if (inspected.header.audioFormat !== WAV_FORMAT_PCM) {
+    return {
+      ok: false,
+      errorCode: 'unsupported_format',
+      error: `Codificação WAV não suportada (audioFormat=${inspected.header.audioFormat}). Utilize PCM 16-bit.`,
+    };
+  }
+  return inspected;
+}
+
+/**
+ * Validates and normalizes a WAV buffer to strict RIFF/WAVE signed 16-bit PCM (`audioFormat=1`).
+ * - Valid PCM 16-bit inputs are returned as-is (zero copy, zero conversion).
+ * - Valid IEEE Float32 (`audioFormat=3`, 32-bit) inputs are safely converted to PCM 16-bit,
+ *   preserving sample rate, channel count, interleaved order, and exact duration.
+ * - Malformed, truncated, misaligned, or unsupported WAV encodings are rejected with clear errors.
+ */
+export function normalizeWavToPcm16(
+  bytes: Uint8Array,
+  options: { maxOutputBytes?: number } = {}
+): NormalizeWavToPcm16Result {
+  const inspected = inspectWavHeader(bytes, { strictChunkBounds: true });
+  if (!inspected.ok) return inspected;
+
+  const { header } = inspected;
+  const bytesPerSample = header.bitsPerSample / 8;
+  if (!Number.isInteger(bytesPerSample) || bytesPerSample <= 0) {
+    return {
+      ok: false,
+      errorCode: 'invalid_audio',
+      error: `Profundidade de bits WAV inválida (${header.bitsPerSample}-bit).`,
+    };
+  }
+
+  const frameBytes = header.channels * bytesPerSample;
+  if (header.blockAlign !== 0 && header.blockAlign !== frameBytes) {
+    return {
+      ok: false,
+      errorCode: 'invalid_audio',
+      error: `Cabeçalho WAV inconsistente (blockAlign=${header.blockAlign}, esperado=${frameBytes}).`,
+    };
+  }
+  if (header.dataBytes < frameBytes || header.dataBytes % frameBytes !== 0) {
+    return {
+      ok: false,
+      errorCode: 'invalid_audio',
+      error: 'Dados de áudio WAV truncados ou desalinhados (frame incompleto).',
+    };
+  }
+
+  if (header.audioFormat === WAV_FORMAT_PCM) {
+    if (header.bitsPerSample !== 16) {
+      return {
+        ok: false,
+        errorCode: 'unsupported_format',
+        error: `Codificação PCM WAV não suportada (${header.bitsPerSample}-bit). Utilize PCM 16-bit ou IEEE Float32.`,
+      };
+    }
+    return {
+      ok: true,
+      wavBytes: bytes,
+      converted: false,
+      sourceFormat: header.audioFormat,
+      sourceBitsPerSample: header.bitsPerSample,
+      header,
+      sanitizedNonFiniteSamples: 0,
+      clippedSamples: 0,
+    };
+  }
+
+  if (header.audioFormat !== WAV_FORMAT_IEEE_FLOAT) {
+    return {
+      ok: false,
+      errorCode: 'unsupported_format',
+      error: `Codificação WAV não suportada (audioFormat=${header.audioFormat}). Utilize PCM 16-bit ou IEEE Float32.`,
+    };
+  }
+
+  if (header.bitsPerSample !== 32) {
+    return {
+      ok: false,
+      errorCode: 'unsupported_format',
+      error: `Codificação WAV IEEE Float não suportada (${header.bitsPerSample}-bit). Apenas IEEE Float 32-bit é suportado.`,
+    };
+  }
+
+  const frameCount = header.dataBytes / frameBytes;
+  const totalSamples = frameCount * header.channels;
+  const outDataBytes = totalSamples * 2;
+  const outTotalBytes = 44 + outDataBytes;
+  const maxOutputBytes = options.maxOutputBytes ?? MAX_VOICE_TTS_AUDIO_BYTES;
+  if (outTotalBytes > maxOutputBytes) {
+    return {
+      ok: false,
+      errorCode: 'audio_too_large',
+      error: `Áudio WAV convertido excede o limite de ${(maxOutputBytes / (1024 * 1024)).toFixed(0)} MB.`,
+    };
+  }
+
+  const outBlockAlign = header.channels * 2;
+  const outByteRate = header.sampleRate * outBlockAlign;
+  const outBuffer = new ArrayBuffer(outTotalBytes);
+  const outView = new DataView(outBuffer);
+
+  writeAscii(outView, 0, 'RIFF');
+  outView.setUint32(4, 36 + outDataBytes, true);
+  writeAscii(outView, 8, 'WAVE');
+
+  writeAscii(outView, 12, 'fmt ');
+  outView.setUint32(16, 16, true);
+  outView.setUint16(20, WAV_FORMAT_PCM, true);
+  outView.setUint16(22, header.channels, true);
+  outView.setUint32(24, header.sampleRate, true);
+  outView.setUint32(28, outByteRate, true);
+  outView.setUint16(32, outBlockAlign, true);
+  outView.setUint16(34, 16, true);
+
+  writeAscii(outView, 36, 'data');
+  outView.setUint32(40, outDataBytes, true);
+
+  const inView = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let inOffset = header.dataOffset;
+  let outOffset = 44;
+  let sanitizedNonFiniteSamples = 0;
+  let clippedSamples = 0;
+
+  for (let i = 0; i < totalSamples; i += 1) {
+    const raw = inView.getFloat32(inOffset, true);
+    if (!Number.isFinite(raw)) {
+      sanitizedNonFiniteSamples += 1;
+    } else if (raw > 1 || raw < -1) {
+      clippedSamples += 1;
+    }
+    outView.setInt16(outOffset, convertFloat32ToInt16(raw), true);
+    inOffset += 4;
+    outOffset += 2;
+  }
+
+  return {
+    ok: true,
+    wavBytes: new Uint8Array(outBuffer),
+    converted: true,
+    sourceFormat: header.audioFormat,
+    sourceBitsPerSample: header.bitsPerSample,
+    header: {
+      audioFormat: WAV_FORMAT_PCM,
+      channels: header.channels,
+      sampleRate: header.sampleRate,
+      byteRate: outByteRate,
+      blockAlign: outBlockAlign,
+      bitsPerSample: 16,
+      dataOffset: 44,
+      dataBytes: outDataBytes,
+      durationSeconds: frameCount / header.sampleRate,
+    },
+    sanitizedNonFiniteSamples,
+    clippedSamples,
   };
 }
 

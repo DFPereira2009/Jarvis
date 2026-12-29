@@ -7,7 +7,13 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { getCuratedVoiceModel } from '../../src/shared/voiceCatalog';
-import { encodePcm16Wav } from '../../src/shared/voiceWav';
+import {
+  convertFloat32ToInt16,
+  encodePcm16Wav,
+  normalizeWavToPcm16,
+  parsePcmWavHeader,
+  validateWhisperWavBuffer,
+} from '../../src/shared/voiceWav';
 import { validateConfigPatch, validateVoiceSettingsPatch } from '../security/validation';
 import { detectVoiceCapabilities } from '../system/software-detection';
 import type { ExecFileRunner } from './engine-interfaces';
@@ -3330,4 +3336,407 @@ test('VoiceService: automatic discovery finds piper_exe.exe in USERPROFILE/LOCAL
   }
 });
 
+function makeFloat32Wav(
+  interleavedSamples: Float32Array,
+  sampleRate = 22_050,
+  channels = 1,
+  options: { includeFactChunk?: boolean; extendedFmtSize?: boolean } = {}
+): Buffer {
+  const dataBytes = interleavedSamples.length * 4;
+  const fmtSize = options.extendedFmtSize ? 18 : 16;
+  const factSize = options.includeFactChunk ? 12 : 0; // 'fact' (4) + size (4) + dwSampleLength (4)
+  const totalBytes = 12 + (8 + fmtSize) + factSize + (8 + dataBytes);
+  const buf = Buffer.alloc(totalBytes);
+  let pos = 0;
 
+  buf.write('RIFF', pos, 'ascii'); pos += 4;
+  buf.writeUInt32LE(totalBytes - 8, pos); pos += 4;
+  buf.write('WAVE', pos, 'ascii'); pos += 4;
+
+  buf.write('fmt ', pos, 'ascii'); pos += 4;
+  buf.writeUInt32LE(fmtSize, pos); pos += 4;
+  buf.writeUInt16LE(3, pos); pos += 2; // WAVE_FORMAT_IEEE_FLOAT
+  buf.writeUInt16LE(channels, pos); pos += 2;
+  buf.writeUInt32LE(sampleRate, pos); pos += 4;
+  buf.writeUInt32LE(sampleRate * channels * 4, pos); pos += 4; // byteRate
+  buf.writeUInt16LE(channels * 4, pos); pos += 2; // blockAlign
+  buf.writeUInt16LE(32, pos); pos += 2; // bitsPerSample
+  if (options.extendedFmtSize) {
+    buf.writeUInt16LE(0, pos); pos += 2; // cbSize = 0
+  }
+
+  if (options.includeFactChunk) {
+    buf.write('fact', pos, 'ascii'); pos += 4;
+    buf.writeUInt32LE(4, pos); pos += 4;
+    buf.writeUInt32LE(Math.floor(interleavedSamples.length / channels), pos); pos += 4;
+  }
+
+  buf.write('data', pos, 'ascii'); pos += 4;
+  buf.writeUInt32LE(dataBytes, pos); pos += 4;
+
+  for (let i = 0; i < interleavedSamples.length; i += 1) {
+    buf.writeFloatLE(interleavedSamples[i], pos);
+    pos += 4;
+  }
+  return buf;
+}
+
+test('WAV normalization: PCM16 passthrough, IEEE Float32 conversion (with fact/ext fmt), clipping, NaN/Inf, multi-channel, sample rates, and malformed rejection', () => {
+  // 1. Valid PCM 16-bit WAV -> zero-copy passthrough (converted: false, identical reference)
+  const pcm16Samples = new Float32Array(2205);
+  for (let i = 0; i < pcm16Samples.length; i += 1) {
+    pcm16Samples[i] = 0.4 * Math.sin((2 * Math.PI * 440 * i) / 22_050);
+  }
+  const pcm16Wav = encodePcm16Wav(pcm16Samples, 22_050);
+  const pcm16Res = normalizeWavToPcm16(pcm16Wav);
+  assert.equal(pcm16Res.ok, true);
+  if (pcm16Res.ok) {
+    assert.equal(pcm16Res.converted, false);
+    assert.equal(pcm16Res.wavBytes, pcm16Wav);
+    assert.equal(pcm16Res.sourceFormat, 1);
+    assert.equal(pcm16Res.sourceBitsPerSample, 16);
+    assert.equal(pcm16Res.header.audioFormat, 1);
+    assert.equal(pcm16Res.header.sampleRate, 22_050);
+    assert.equal(pcm16Res.header.channels, 1);
+    assert.ok(Math.abs(pcm16Res.header.durationSeconds - 0.1) < 1e-6);
+  }
+
+  // 2. IEEE Float32 WAV (with extended fmt size 18 and fact chunk) -> converted to PCM 16-bit
+  const floatMono = new Float32Array([0.0, 0.5, -0.5, 1.0, -1.0, 0.25, -0.25, 0.0]);
+  const floatWav = makeFloat32Wav(floatMono, 22_050, 1, { includeFactChunk: true, extendedFmtSize: true });
+  // Ensure strict PCM/Whisper validators STILL reject Float32 (no silent weakening)
+  assert.equal(parsePcmWavHeader(floatWav).ok, false);
+  assert.equal(validateWhisperWavBuffer(floatWav).ok, false);
+
+  const floatRes = normalizeWavToPcm16(floatWav);
+  assert.equal(floatRes.ok, true);
+  if (floatRes.ok) {
+    assert.equal(floatRes.converted, true);
+    assert.equal(floatRes.sourceFormat, 3);
+    assert.equal(floatRes.sourceBitsPerSample, 32);
+    assert.equal(floatRes.clippedSamples, 0);
+    assert.equal(floatRes.sanitizedNonFiniteSamples, 0);
+    const outHeader = parsePcmWavHeader(floatRes.wavBytes);
+    assert.equal(outHeader.ok, true);
+    if (outHeader.ok) {
+      assert.equal(outHeader.header.audioFormat, 1);
+      assert.equal(outHeader.header.bitsPerSample, 16);
+      assert.equal(outHeader.header.channels, 1);
+      assert.equal(outHeader.header.sampleRate, 22_050);
+      assert.equal(outHeader.header.dataBytes, floatMono.length * 2);
+      assert.ok(Math.abs(outHeader.header.durationSeconds - floatMono.length / 22_050) < 1e-9);
+    }
+    const outView = new DataView(floatRes.wavBytes.buffer, floatRes.wavBytes.byteOffset, floatRes.wavBytes.byteLength);
+    assert.equal(outView.getInt16(44 + 0 * 2, true), 0);
+    assert.equal(outView.getInt16(44 + 1 * 2, true), Math.round(0.5 * 32767));
+    assert.equal(outView.getInt16(44 + 2 * 2, true), Math.round(-0.5 * 32768));
+    assert.equal(outView.getInt16(44 + 3 * 2, true), 32767);
+    assert.equal(outView.getInt16(44 + 4 * 2, true), -32768);
+  }
+
+  // 3. Float32 out-of-range clipping and NaN / ±Infinity sanitization
+  assert.equal(convertFloat32ToInt16(1.75), 32767);
+  assert.equal(convertFloat32ToInt16(-2.5), -32768);
+  assert.equal(convertFloat32ToInt16(Number.NaN), 0);
+  assert.equal(convertFloat32ToInt16(Number.POSITIVE_INFINITY), 0);
+  assert.equal(convertFloat32ToInt16(Number.NEGATIVE_INFINITY), 0);
+
+  const extremeSamples = new Float32Array([1.5, -1.5, 1.0001, -1.0001, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 0.0]);
+  const extremeRes = normalizeWavToPcm16(makeFloat32Wav(extremeSamples, 24_000, 1));
+  assert.equal(extremeRes.ok, true);
+  if (extremeRes.ok) {
+    assert.equal(extremeRes.clippedSamples, 4);
+    assert.equal(extremeRes.sanitizedNonFiniteSamples, 3);
+    const v = new DataView(extremeRes.wavBytes.buffer, extremeRes.wavBytes.byteOffset, extremeRes.wavBytes.byteLength);
+    assert.equal(v.getInt16(44 + 0 * 2, true), 32767);
+    assert.equal(v.getInt16(44 + 1 * 2, true), -32768);
+    assert.equal(v.getInt16(44 + 2 * 2, true), 32767);
+    assert.equal(v.getInt16(44 + 3 * 2, true), -32768);
+    assert.equal(v.getInt16(44 + 4 * 2, true), 0);
+    assert.equal(v.getInt16(44 + 5 * 2, true), 0);
+    assert.equal(v.getInt16(44 + 6 * 2, true), 0);
+    assert.equal(v.getInt16(44 + 7 * 2, true), 0);
+  }
+
+  // 4. Multi-channel interleaved WAV (stereo 2ch & 4ch) preserves channels, order, and duration
+  const stereo = new Float32Array([0.5, -0.5, 1.0, -1.0, -0.25, 0.25]);
+  const stereoRes = normalizeWavToPcm16(makeFloat32Wav(stereo, 48_000, 2));
+  assert.equal(stereoRes.ok, true);
+  if (stereoRes.ok) {
+    assert.equal(stereoRes.header.channels, 2);
+    assert.equal(stereoRes.header.sampleRate, 48_000);
+    assert.equal(stereoRes.header.blockAlign, 4);
+    assert.equal(stereoRes.header.byteRate, 48_000 * 4);
+    assert.equal(stereoRes.header.dataBytes, 12);
+    assert.ok(Math.abs(stereoRes.header.durationSeconds - 3 / 48_000) < 1e-9);
+    const v = new DataView(stereoRes.wavBytes.buffer, stereoRes.wavBytes.byteOffset, stereoRes.wavBytes.byteLength);
+    assert.equal(v.getInt16(44, true), Math.round(0.5 * 32767)); // L0
+    assert.equal(v.getInt16(46, true), Math.round(-0.5 * 32768)); // R0
+    assert.equal(v.getInt16(48, true), 32767); // L1
+    assert.equal(v.getInt16(50, true), -32768); // R1
+  }
+
+  const quad = new Float32Array([0.1, 0.2, 0.3, 0.4, -0.1, -0.2, -0.3, -0.4]);
+  const quadRes = normalizeWavToPcm16(makeFloat32Wav(quad, 44_100, 4));
+  assert.equal(quadRes.ok, true);
+  if (quadRes.ok) {
+    assert.equal(quadRes.header.channels, 4);
+    assert.equal(quadRes.header.blockAlign, 8);
+    assert.ok(Math.abs(quadRes.header.durationSeconds - 2 / 44_100) < 1e-9);
+  }
+
+  // 5. Different sample rates preserved accurately
+  for (const rate of [16_000, 22_050, 24_000, 44_100, 48_000]) {
+    const frames = Math.round(rate * 0.05);
+    const samples = new Float32Array(frames).fill(0.25);
+    const res = normalizeWavToPcm16(makeFloat32Wav(samples, rate, 1));
+    assert.equal(res.ok, true, `sampleRate=${rate} should succeed`);
+    if (res.ok) {
+      assert.equal(res.header.sampleRate, rate);
+      assert.ok(Math.abs(res.header.durationSeconds - frames / rate) < 1e-9);
+    }
+  }
+
+  // 6. Malformed, truncated, misaligned, and unsupported WAVs rejected clearly
+  assert.equal(normalizeWavToPcm16(new Uint8Array(0)).ok, false);
+  assert.equal(normalizeWavToPcm16(new Uint8Array(20)).ok, false);
+  assert.equal(normalizeWavToPcm16(Buffer.from('NOT_A_RIFF_FILE_AT_ALL_012345678901234567890123456')).ok, false);
+
+  // Truncated data chunk (declares more bytes than present)
+  const truncatedFloat = makeFloat32Wav(new Float32Array([0.1, 0.2, 0.3, 0.4]), 22_050, 1);
+  truncatedFloat.writeUInt32LE(64, 40); // declare 64 bytes, only 16 bytes remain
+  const truncRes = normalizeWavToPcm16(truncatedFloat);
+  assert.equal(truncRes.ok, false);
+  assert.equal(truncRes.errorCode, 'invalid_audio');
+  assert.match(truncRes.error, /truncado/i);
+
+  // Misaligned partial Float32 sample frame (6 bytes instead of multiple of 4)
+  const misaligned = Buffer.alloc(44 + 6);
+  misaligned.write('RIFF', 0, 'ascii');
+  misaligned.writeUInt32LE(36 + 6, 4);
+  misaligned.write('WAVEfmt ', 8, 'ascii');
+  misaligned.writeUInt32LE(16, 16);
+  misaligned.writeUInt16LE(3, 20);
+  misaligned.writeUInt16LE(1, 22);
+  misaligned.writeUInt32LE(22_050, 24);
+  misaligned.writeUInt32LE(22_050 * 4, 28);
+  misaligned.writeUInt16LE(4, 32);
+  misaligned.writeUInt16LE(32, 34);
+  misaligned.write('data', 36, 'ascii');
+  misaligned.writeUInt32LE(6, 40);
+  assert.equal(normalizeWavToPcm16(misaligned).ok, false);
+
+  // Inconsistent blockAlign
+  const badAlign = makeFloat32Wav(new Float32Array([0.1, 0.2]), 22_050, 1);
+  badAlign.writeUInt16LE(2, 32); // claims 2 instead of 4
+  assert.equal(normalizeWavToPcm16(badAlign).ok, false);
+
+  // Unsupported audioFormat=6 (A-law) and unsupported Float64 / PCM24
+  const alaw = makeFloat32Wav(new Float32Array([0.1, 0.2]), 22_050, 1);
+  alaw.writeUInt16LE(6, 20);
+  const alawRes = normalizeWavToPcm16(alaw);
+  assert.equal(alawRes.ok, false);
+  assert.equal(alawRes.errorCode, 'unsupported_format');
+
+  const float64 = makeFloat32Wav(new Float32Array([0.1, 0.2, 0.3, 0.4]), 22_050, 1);
+  float64.writeUInt16LE(64, 34);
+  float64.writeUInt16LE(8, 32);
+  const float64Res = normalizeWavToPcm16(float64);
+  assert.equal(float64Res.ok, false);
+  assert.equal(float64Res.errorCode, 'unsupported_format');
+
+  const pcm24 = Buffer.alloc(44 + 6);
+  pcm24.write('RIFF', 0, 'ascii');
+  pcm24.writeUInt32LE(36 + 6, 4);
+  pcm24.write('WAVEfmt ', 8, 'ascii');
+  pcm24.writeUInt32LE(16, 16);
+  pcm24.writeUInt16LE(1, 20);
+  pcm24.writeUInt16LE(1, 22);
+  pcm24.writeUInt32LE(22_050, 24);
+  pcm24.writeUInt32LE(22_050 * 3, 28);
+  pcm24.writeUInt16LE(3, 32);
+  pcm24.writeUInt16LE(24, 34);
+  pcm24.write('data', 36, 'ascii');
+  pcm24.writeUInt32LE(6, 40);
+  const pcm24Res = normalizeWavToPcm16(pcm24);
+  assert.equal(pcm24Res.ok, false);
+  assert.equal(pcm24Res.errorCode, 'unsupported_format');
+});
+
+test('VoiceService: Piper C++ 1.9.3 (Float32 WAV) and legacy Piper (PCM16 WAV) both output strict PCM 16-bit and reject malformed WAVs without silent fallback', async () => {
+  const tmp = makeTempDir('jarvis-piper-wav-');
+  const modelsDir = path.join(tmp, 'models');
+  const cacheDir = path.join(tmp, 'cache');
+  const tugaoDir = path.join(modelsDir, 'voice', 'tts', 'piper-pt-pt-tugao-medium');
+  fs.mkdirSync(tugaoDir, { recursive: true });
+  fs.writeFileSync(path.join(tugaoDir, 'pt_PT-tugao-medium.onnx'), Buffer.from('onnx-mock'));
+  fs.writeFileSync(
+    path.join(tugaoDir, 'pt_PT-tugao-medium.onnx.json'),
+    JSON.stringify({ audio: { sample_rate: 22050 }, inference: { noise_scale: 0.667, length_scale: 1.0, noise_w: 0.8 } })
+  );
+  const albaDir = path.join(modelsDir, 'voice', 'tts', 'piper-en-gb-alba-medium');
+  fs.mkdirSync(albaDir, { recursive: true });
+  fs.writeFileSync(path.join(albaDir, 'en_GB-alba-medium.onnx'), Buffer.from('onnx-alba-mock'));
+  fs.writeFileSync(
+    path.join(albaDir, 'en_GB-alba-medium.onnx.json'),
+    JSON.stringify({ audio: { sample_rate: 22050 }, inference: { noise_scale: 0.667, length_scale: 1.0, noise_w: 0.8 } })
+  );
+
+  const mgr = new VoiceModelManager({ modelsDir, diskSpaceCheck: () => 5 * 1024 ** 3 });
+  const env = makeIsolatedVoiceEnv(tmp);
+  let activeHelp = PIPER_GPL_HELP;
+  let activeVersion = 'piper_exe 1.9.3';
+  let outputMode: 'float32' | 'pcm16' | 'corrupt' = 'float32';
+
+  const makeSine = (frames: number, rate: number) => {
+    const out = new Float32Array(frames);
+    for (let i = 0; i < frames; i += 1) {
+      out[i] = 0.45 * Math.sin((2 * Math.PI * 330 * i) / rate);
+    }
+    return out;
+  };
+
+  const service = new VoiceService({
+    cacheDir,
+    modelManager: mgr,
+    env,
+    execRunner: async (file, args) => {
+      if (file === 'which' || file === 'where') {
+        if (args[0] === 'piper') return { stdout: '/usr/local/bin/piper\n', stderr: '' };
+        throw new Error('not found');
+      }
+      if (file === '/usr/local/bin/piper') {
+        if (args.includes('--help')) return { stdout: activeHelp, stderr: '' };
+        if (args.includes('--version')) return { stdout: `${activeVersion}\n`, stderr: '' };
+        const outIdx = args.indexOf('--output_file');
+        if (outIdx !== -1 && args[outIdx + 1]) {
+          const outPath = args[outIdx + 1];
+          if (outputMode === 'float32') {
+            fs.writeFileSync(outPath, makeFloat32Wav(makeSine(2205, 22_050), 22_050, 1, { includeFactChunk: true }));
+          } else if (outputMode === 'pcm16') {
+            fs.writeFileSync(outPath, Buffer.from(encodePcm16Wav(makeSine(2205, 22_050), 22_050)));
+          } else {
+            const bad = makeFloat32Wav(new Float32Array([0.1, 0.2]), 22_050, 1);
+            bad.writeUInt32LE(512, 40); // truncated data chunk
+            fs.writeFileSync(outPath, bad);
+          }
+          return { stdout: '', stderr: '' };
+        }
+      }
+      throw new Error(`unexpected command: ${file}`);
+    },
+  });
+
+  try {
+    // 1. Piper C++ 1.9.3 emitting IEEE Float32 (audioFormat=3) -> returned as valid PCM16 (audioFormat=1)
+    const gplRes = await service.synthesizeSpeech({
+      requestId: 'wav-gpl-f32',
+      text: 'Olá, eu sou o Jarvis.',
+      language: 'pt-PT',
+      engineId: 'piper',
+      modelId: 'piper-pt-pt-tugao-medium',
+      rate: 1.15,
+      pitch: 1.0,
+    });
+    assert.equal(gplRes.ok, true);
+    if (gplRes.ok && gplRes.mode === 'audio') {
+      assert.equal(gplRes.engineId, 'piper');
+      assert.equal(gplRes.mimeType, 'audio/wav');
+      assert.ok(gplRes.audioBuffer);
+      const parsed = parsePcmWavHeader(gplRes.audioBuffer);
+      assert.equal(parsed.ok, true);
+      if (parsed.ok) {
+        assert.equal(parsed.header.audioFormat, 1);
+        assert.equal(parsed.header.bitsPerSample, 16);
+        assert.equal(parsed.header.sampleRate, 22_050);
+        assert.equal(parsed.header.channels, 1);
+        assert.ok(Math.abs(parsed.header.durationSeconds - 0.1) < 1e-6);
+      }
+    }
+
+    // 2. Piper C++ 1.9.3 Float32 + active DSP profile (warmth + pitch shift) works end-to-end
+    const gplDspRes = await service.synthesizeSpeech({
+      requestId: 'wav-gpl-dsp',
+      text: 'Teste com perfil vocal.',
+      language: 'pt-PT',
+      engineId: 'piper',
+      modelId: 'piper-pt-pt-tugao-medium',
+      rate: 1.1,
+      pitch: 1.0,
+      audioProcessing: {
+        enabled: true,
+        pitchSemitones: -1.5,
+        roboticAmount: 0,
+        lowGainDb: 2,
+        highGainDb: 0,
+        volume: 0.9,
+        effectPreset: 'subtle_warm',
+        normalizePeak: true,
+      },
+    });
+    assert.equal(gplDspRes.ok, true);
+    if (gplDspRes.ok && gplDspRes.mode === 'audio') {
+      assert.equal(gplDspRes.dspApplied, true);
+      assert.ok(gplDspRes.audioBuffer);
+      const parsed = parsePcmWavHeader(gplDspRes.audioBuffer);
+      assert.equal(parsed.ok, true);
+      if (parsed.ok) {
+        assert.equal(parsed.header.audioFormat, 1);
+        assert.equal(parsed.header.bitsPerSample, 16);
+        assert.equal(parsed.header.sampleRate, 22_050);
+      }
+    }
+
+    // 3. Corrupt/truncated WAV from Piper C++ 1.9.3 -> rejected clearly, NO fallback to another engine
+    outputMode = 'corrupt';
+    const corruptRes = await service.synthesizeSpeech({
+      requestId: 'wav-gpl-corrupt',
+      text: 'Teste corrompido.',
+      language: 'pt-PT',
+      engineId: 'piper',
+      modelId: 'piper-pt-pt-tugao-medium',
+      rate: 1.1,
+      pitch: 1.0,
+    });
+    assert.equal(corruptRes.ok, false);
+    if (!corruptRes.ok) {
+      assert.equal(corruptRes.engineId, 'piper');
+      assert.equal(corruptRes.errorCode, 'invalid_audio');
+      assert.ok(corruptRes.error);
+      assert.match(corruptRes.error, /truncado|inválido/i);
+    }
+
+    // 4. Legacy Piper (rhasspy-cpp 1.2.0) emitting PCM16 with compatible voice -> same strict PCM16 output contract
+    activeHelp = PIPER_RHASSPY_HELP;
+    activeVersion = 'piper 1.2.0';
+    outputMode = 'pcm16';
+    await service.probeEngines({ forceRefresh: true });
+    const legacyRes = await service.synthesizeSpeech({
+      requestId: 'wav-legacy-pcm16',
+      text: 'Legacy Piper test.',
+      language: 'en-GB',
+      engineId: 'piper',
+      modelId: 'piper-en-gb-alba-medium',
+      rate: 1.15,
+      pitch: 1.0,
+    });
+    assert.equal(legacyRes.ok, true);
+    if (legacyRes.ok && legacyRes.mode === 'audio') {
+      assert.equal(legacyRes.engineId, 'piper');
+      assert.ok(legacyRes.audioBuffer);
+      const parsed = parsePcmWavHeader(legacyRes.audioBuffer);
+      assert.equal(parsed.ok, true);
+      if (parsed.ok) {
+        assert.equal(parsed.header.audioFormat, 1);
+        assert.equal(parsed.header.bitsPerSample, 16);
+        assert.equal(parsed.header.sampleRate, 22_050);
+        assert.equal(parsed.header.channels, 1);
+        assert.ok(Math.abs(parsed.header.durationSeconds - 0.1) < 1e-6);
+      }
+    }
+  } finally {
+    await service.shutdown();
+    await mgr.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
