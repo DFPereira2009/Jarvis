@@ -65,7 +65,7 @@
     "test:phase5": "tsx --test server/research/phase5-browser-context.test.ts",
     "test:ai": "tsx --test server/ai-optimization.test.ts server/ollama-reliability.test.ts server/ollama-model-manager.test.ts server/ollama-http.test.ts server/ai-providers/providers.test.ts server/ai-providers/provider-reliability.test.ts",
     "test:workspace": "tsx --test src/shared/workspace-voice.test.ts",
-    "test:voice": "tsx --test src/shared/voiceCatalog.test.ts server/voice/voice.test.ts",
+    "test:voice": "tsx --test src/shared/voiceCatalog.test.ts src/shared/voiceProfiles.test.ts server/voice/voice.test.ts",
     "test:print-studio": "tsx --test server/print-studio/print-studio.test.ts",
     "test:all": "npm test && npm run test:workspace && npm run test:voice && npm run test:ai && npm run test:auth && npm run test:config && npm run test:memory && npm run test:research && npm run test:expansion && npm run test:browser-agent && npm run test:productivity && npm run test:content && npm run test:inbox && npm run test:security && npm run test:phase3 && npm run test:phase4 && npm run test:phase4_1 && npm run test:phase4_2 && npm run test:phase4_3 && npm run test:phase5 && npm run test:printer && npm run test:print-studio && npm run test:electron",
     "verify": "npm run lint && npm run build && npm run test:all && node scripts/build-electron.mjs --prepare-only --skip-root-install --skip-build"

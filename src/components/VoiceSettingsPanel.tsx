@@ -20,12 +20,16 @@ import {
   getDefaultTtsModelForLanguage,
   type AssessedVoiceModelItem,
   type PiperCapabilities,
+  type PiperRuntimeDependencies,
   type VoiceDownloadJob,
   type VoiceEngineDescriptor,
   type VoiceModelReadinessState,
 } from '../shared/voiceCatalog';
 import type { AudioInputDeviceOption } from '../hooks/useVoiceEngine';
 import { apiFetch } from '../utils/apiClient';
+import { VoiceLibraryTab } from './voice/VoiceLibraryTab';
+import { VoiceProfilesTab } from './voice/VoiceProfilesTab';
+import { AgentVoiceEditor } from './voice/AgentVoiceEditor';
 
 interface VoiceProbeInfo {
   id: string;
@@ -33,6 +37,9 @@ interface VoiceProbeInfo {
   available: boolean;
   executableFound: boolean;
   executablePath: string | null;
+  executableName?: string | null;
+  architecture?: string | null;
+  dependencies?: PiperRuntimeDependencies | null;
   variant?: string | null;
   version?: string | null;
   meetsPiper15?: boolean | null;
@@ -149,6 +156,8 @@ export function VoiceSettingsPanel({
   );
   const [fileBusy, setFileBusy] = useState(false);
   const [fileTranscript, setFileTranscript] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<'general' | 'library' | 'profiles' | 'agents'>('general');
+  const [selectedAgentVoiceId, setSelectedAgentVoiceId] = useState<string>(state.agents[0]?.id ?? 'agent-main');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const wakeWordTimerRef = useRef<number | null>(null);
 
@@ -602,6 +611,82 @@ export function VoiceSettingsPanel({
         )}
       </section>
 
+      {/* Navigation Tabs */}
+      <nav
+        aria-label="Secções de voz"
+        className="flex flex-wrap gap-1.5 rounded-xl border border-slate-800/80 bg-[#0B111C] p-1.5"
+      >
+        {(
+          [
+            { id: 'general', label: 'Motor & Geral' },
+            { id: 'library', label: 'Biblioteca de Vozes' },
+            { id: 'profiles', label: 'Perfis Vocais' },
+            { id: 'agents', label: 'Voz dos Agentes' },
+          ] as const
+        ).map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            onClick={() => setActiveTab(tab.id)}
+            className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+              activeTab === tab.id
+                ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-400/40'
+                : 'text-slate-400 border border-transparent hover:text-slate-200 hover:bg-slate-900/60'
+            }`}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </nav>
+
+      {activeTab === 'library' && (
+        <VoiceLibraryTab onModelsChanged={() => void loadVoiceStatus(false)} />
+      )}
+
+      {activeTab === 'profiles' && (
+        <VoiceProfilesTab
+          state={state}
+          onRefreshState={async () => {
+            await loadVoiceStatus(false);
+          }}
+        />
+      )}
+
+      {activeTab === 'agents' && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap gap-1.5 rounded-xl border border-slate-800/80 bg-[#0B111C] p-3">
+            {state.agents.map((agent) => (
+              <button
+                key={agent.id}
+                type="button"
+                onClick={() => setSelectedAgentVoiceId(agent.id)}
+                className={`rounded-lg border px-2.5 py-1.5 text-xs transition ${
+                  selectedAgentVoiceId === agent.id
+                    ? 'border-cyan-400/50 bg-cyan-500/15 text-cyan-100'
+                    : 'border-slate-800 bg-[#06090F] text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {agent.name}
+              </button>
+            ))}
+          </div>
+          {(() => {
+            const target = state.agents.find((a) => a.id === selectedAgentVoiceId) ?? state.agents[0];
+            if (!target) return null;
+            return (
+              <AgentVoiceEditor
+                agentId={target.id}
+                agentName={target.name}
+                state={state}
+                onUpdated={() => void loadVoiceStatus(false)}
+              />
+            );
+          })()}
+        </div>
+      )}
+
+      {activeTab === 'general' && (
+      <>
       {/* Core Voice Settings */}
       <section className="rounded-xl border border-slate-800/80 bg-[#0B111C] p-5 space-y-4">
         <h3 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
@@ -901,6 +986,106 @@ export function VoiceSettingsPanel({
                 </button>
               </div>
 
+              {piperProbe && (
+                <div className="space-y-2 rounded-md border border-slate-800/90 bg-slate-950/60 px-2.5 py-2">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                    <span
+                      className={`rounded border px-1.5 py-0.5 font-medium ${
+                        piperProbe.status === 'ready'
+                          ? 'border-emerald-400/35 bg-emerald-500/15 text-emerald-200'
+                          : piperProbe.status === 'model_missing'
+                            ? 'border-amber-400/35 bg-amber-500/15 text-amber-200'
+                            : piperProbe.status === 'incompatible'
+                              ? 'border-rose-400/35 bg-rose-500/15 text-rose-200'
+                              : 'border-slate-700 bg-slate-800/70 text-slate-300'
+                      }`}
+                    >
+                      {piperProbe.status === 'ready'
+                        ? 'Pronto offline'
+                        : piperProbe.status === 'model_missing'
+                          ? 'Binário OK · falta modelo'
+                          : piperProbe.status === 'incompatible'
+                            ? 'Incompatível / dependências em falta'
+                            : 'Não encontrado'}
+                    </span>
+                    {piperProbe.executableName && (
+                      <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-slate-200">
+                        {piperProbe.executableName}
+                      </span>
+                    )}
+                    {piperProbe.variant && (
+                      <span className="rounded border border-cyan-400/30 bg-cyan-500/10 px-1.5 py-0.5 text-cyan-200">
+                        {piperProbe.variant}
+                      </span>
+                    )}
+                    <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-slate-300">
+                      {piperProbe.version ? `v${piperProbe.version}` : 'versão não confirmada'}
+                    </span>
+                    {piperProbe.architecture && piperProbe.architecture !== 'unknown' && (
+                      <span className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 uppercase text-slate-300">
+                        {piperProbe.architecture}
+                      </span>
+                    )}
+                  </div>
+
+                  {piperProbe.dependencies?.checked && (
+                    <div className="flex flex-wrap gap-1.5 text-[10px]">
+                      <span
+                        className={`rounded border px-1.5 py-0.5 font-mono ${
+                          piperProbe.dependencies.onnxRuntimeDll
+                            ? 'border-emerald-400/35 bg-emerald-500/10 text-emerald-200'
+                            : 'border-rose-400/35 bg-rose-500/10 text-rose-200'
+                        }`}
+                      >
+                        onnxruntime.dll {piperProbe.dependencies.onnxRuntimeDll ? '✓' : '✗'}
+                      </span>
+                      <span
+                        className={`rounded border px-1.5 py-0.5 font-mono ${
+                          piperProbe.dependencies.espeakNgDll
+                            ? 'border-emerald-400/35 bg-emerald-500/10 text-emerald-200'
+                            : 'border-rose-400/35 bg-rose-500/10 text-rose-200'
+                        }`}
+                      >
+                        espeak-ng.dll {piperProbe.dependencies.espeakNgDll ? '✓' : '✗'}
+                      </span>
+                      <span
+                        className={`rounded border px-1.5 py-0.5 font-mono ${
+                          piperProbe.dependencies.espeakNgDataDir
+                            ? 'border-emerald-400/35 bg-emerald-500/10 text-emerald-200'
+                            : 'border-rose-400/35 bg-rose-500/10 text-rose-200'
+                        }`}
+                      >
+                        espeak-ng-data {piperProbe.dependencies.espeakNgDataDir ? '✓' : '✗'}
+                      </span>
+                      {piperProbe.dependencies.piperDll && (
+                        <span className="rounded border border-emerald-400/35 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-emerald-200">
+                          piper.dll ✓
+                        </span>
+                      )}
+                      {piperProbe.dependencies.piperPhonemizeDll && (
+                        <span className="rounded border border-emerald-400/35 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-emerald-200">
+                          piper_phonemize.dll ✓
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {(piperProbe.status === 'incompatible' || piperProbe.status === 'unavailable') && piperProbe.detail && (
+                    <p
+                      className={`text-[10px] leading-relaxed ${
+                        piperProbe.status === 'incompatible' ? 'text-rose-200' : 'text-slate-400'
+                      }`}
+                    >
+                      {piperProbe.detail}
+                    </p>
+                  )}
+
+                  <p className="text-[10px] text-slate-500">
+                    Motor externo opcional: Piper C++ (OHF-Voice/piper1-gpl, GPL-3.0-or-later) não é distribuído nem descarregado automaticamente pelo Jarvis.
+                  </p>
+                </div>
+              )}
+
               <div className="flex flex-wrap gap-1.5 text-[10px]">
                 {piperProbeKnown && piperCaps ? (
                   <>
@@ -940,7 +1125,7 @@ export function VoiceSettingsPanel({
                   </>
                 ) : (
                   <span className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-slate-400">
-                    Executável Piper não detetado neste ambiente — os parâmetros ficam guardados para quando o motor estiver ativo.
+                    Executável Piper compatível não detetado neste ambiente — os parâmetros ficam guardados para quando o motor estiver ativo.
                   </span>
                 )}
               </div>
@@ -1221,6 +1406,8 @@ export function VoiceSettingsPanel({
           <div className="space-y-2">{ttsModels.map(renderModelCard)}</div>
         </div>
       </section>
+      </>
+      )}
     </div>
   );
 }

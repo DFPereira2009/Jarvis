@@ -18,6 +18,8 @@ import {
   classifyPiperHelpOutput,
   classifyWhisperHelpOutput,
   detectPiperCapabilities,
+  inspectPeArchitecture,
+  inspectPiperRuntimeDependencies,
   readPiperModelInferenceDefaults,
 } from './voice-service';
 
@@ -232,7 +234,16 @@ test('VoiceModelManager: SHA-256 verification, unverified stage honesty, disk ch
     modelsDir: path.join(tmp, 'models-alba'),
     externalSearchDirs: [],
     diskSpaceCheck: () => 5 * 1024 ** 3,
-    fetchImpl: async () => new Response(makeChunkedStream([Buffer.from('mock-onnx-or-json')]), { status: 200 }),
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.endsWith('.onnx.json')) {
+        return new Response(makeChunkedStream([Buffer.from('{"audio":{"sample_rate":22050},"phoneme_id_map":{"a":[1]}}')]), { status: 200 });
+      }
+      const onnx = Buffer.alloc(128, 0x08);
+      onnx[0] = 0x08;
+      onnx[1] = 0x07;
+      return new Response(makeChunkedStream([onnx]), { status: 200 });
+    },
   });
   try {
     const r = mgrUnverified.startDownload('piper-en-gb-alba-medium');
@@ -329,7 +340,13 @@ test('VoiceModelManager: manual redirect hops, symlinked temp file rejection, an
           headers: { location: 'https://cdn-lfs.huggingface.co/model/file.onnx' },
         });
       }
-      return new Response(makeChunkedStream([Buffer.from('ok')]), { status: 200 });
+      if (u.endsWith('.onnx.json')) {
+        return new Response(makeChunkedStream([Buffer.from('{"audio":{"sample_rate":22050},"phoneme_id_map":{"a":[1]}}')]), { status: 200 });
+      }
+      const onnx = Buffer.alloc(128, 0x08);
+      onnx[0] = 0x08;
+      onnx[1] = 0x07;
+      return new Response(makeChunkedStream([onnx]), { status: 200 });
     },
   });
   try {
@@ -793,7 +810,7 @@ test('VoiceService: Chatterbox loopback redirect, content-type, size/WAV validat
     const settingsIdx = serverSrc.indexOf("app.put('/api/settings/voice'");
     assert.ok(statusIdx !== -1 && serverSrc.slice(statusIdx, statusIdx + 180).includes('requireOwnerOrDesktop'));
     assert.ok(modelsIdx !== -1 && serverSrc.slice(modelsIdx, modelsIdx + 180).includes('requireOwnerOrDesktop'));
-    assert.ok(settingsIdx !== -1 && serverSrc.slice(settingsIdx, settingsIdx + 2400).includes('configManager.updateUserPreferences'));
+    assert.ok(settingsIdx !== -1 && serverSrc.slice(settingsIdx, settingsIdx + 3000).includes('configManager.updateUserPreferences'));
   } finally {
     await service.shutdown();
     await mgr.shutdown();
@@ -1002,13 +1019,15 @@ eSpeak NG text-to-speech: 1.51
 test('VoiceModelManager: redirect response body is cancelled and shutdown retains unsettled activeDownloads entries', async () => {
   const tmp = makeTempDir('jarvis-voice-b2b3-');
   let redirectBodyCancelled = 0;
-
+  let lastRedirectArtifactKind: 'onnx' | 'json' | 'card' = 'onnx';
   const mgrRedir = new VoiceModelManager({
     modelsDir: path.join(tmp, 'models-redir'),
     externalSearchDirs: [],
     diskSpaceCheck: () => 5 * 1024 ** 3,
     fetchImpl: async (url) => {
-      if (String(url).includes('tug')) {
+      const u = String(url);
+      if (u.includes('tug')) {
+        lastRedirectArtifactKind = u.endsWith('.onnx.json') ? 'json' : u.endsWith('MODEL_CARD') ? 'card' : 'onnx';
         const redirectStream = new ReadableStream<Uint8Array>({
           start(controller) {
             controller.enqueue(new Uint8Array([1, 2, 3]));
@@ -1022,7 +1041,16 @@ test('VoiceModelManager: redirect response body is cancelled and shutdown retain
           headers: { location: 'https://cdn-lfs.huggingface.co/ok/model.onnx' },
         });
       }
-      return new Response(makeChunkedStream([Buffer.from('ok')]), { status: 200 });
+      if (lastRedirectArtifactKind === 'json') {
+        return new Response(makeChunkedStream([Buffer.from('{"audio":{"sample_rate":22050},"phoneme_id_map":{"a":[1]}}')]), { status: 200 });
+      }
+      if (lastRedirectArtifactKind === 'card') {
+        return new Response('model card', { status: 200 });
+      }
+      const onnx = Buffer.alloc(128, 0x08);
+      onnx[0] = 0x08;
+      onnx[1] = 0x07;
+      return new Response(makeChunkedStream([onnx]), { status: 200 });
     },
   });
 
@@ -2021,6 +2049,944 @@ usage: piper [options]
     await service.shutdown();
     await mgr.shutdown();
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+function makeFakePeExecutable(arch: 'x64' | 'x86' | 'arm64' | 'invalid'): Buffer {
+  if (arch === 'invalid') {
+    return Buffer.from('not-a-valid-pe-executable-header-0123456789');
+  }
+  const buf = Buffer.alloc(0x100);
+  // DOS MZ header
+  buf.writeUInt16LE(0x5a4d, 0);
+  // e_lfanew pointing to PE signature at 0x80
+  buf.writeUInt32LE(0x80, 0x3c);
+  // PE\0\0 signature
+  buf.writeUInt32LE(0x00004550, 0x80);
+  // COFF Machine field
+  const machine = arch === 'x64' ? 0x8664 : arch === 'x86' ? 0x014c : 0xaa64;
+  buf.writeUInt16LE(machine, 0x84);
+  return buf;
+}
+
+function writeCompletePiperDir(
+  dir: string,
+  exeName: string,
+  arch: 'x64' | 'x86' | 'arm64' | 'invalid' = 'x64',
+  opts: {
+    onnxRuntime?: boolean;
+    espeakDll?: boolean;
+    espeakData?: 'full' | 'empty' | 'missing';
+    cmakeLayout?: boolean;
+  } = {}
+): string {
+  const { onnxRuntime = true, espeakDll = true, espeakData = 'full', cmakeLayout = false } = opts;
+  const binDir = cmakeLayout ? path.join(dir, 'bin') : dir;
+  const libDir = cmakeLayout ? path.join(dir, 'lib') : dir;
+  const dataDir = cmakeLayout ? path.join(dir, 'share', 'espeak-ng-data') : path.join(dir, 'espeak-ng-data');
+
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.mkdirSync(libDir, { recursive: true });
+
+  const exePath = path.join(binDir, exeName);
+  fs.writeFileSync(exePath, makeFakePeExecutable(arch));
+
+  if (onnxRuntime) fs.writeFileSync(path.join(libDir, 'onnxruntime.dll'), Buffer.from('onnxrt'));
+  if (espeakDll) fs.writeFileSync(path.join(libDir, 'espeak-ng.dll'), Buffer.from('espeakdll'));
+  if (espeakData === 'full') {
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(path.join(dataDir, 'pt_dict'), Buffer.from('dict'));
+  } else if (espeakData === 'empty') {
+    fs.mkdirSync(dataDir, { recursive: true });
+  }
+
+  return exePath;
+}
+
+function seedTugaoAndAlbaModels(modelsDir: string): void {
+  const tugaoDir = path.join(modelsDir, 'voice', 'tts', 'piper-pt-pt-tugao-medium');
+  const albaDir = path.join(modelsDir, 'voice', 'tts', 'piper-en-gb-alba-medium');
+  fs.mkdirSync(tugaoDir, { recursive: true });
+  fs.mkdirSync(albaDir, { recursive: true });
+  fs.writeFileSync(path.join(tugaoDir, 'pt_PT-tugao-medium.onnx'), Buffer.from('onnx'));
+  fs.writeFileSync(
+    path.join(tugaoDir, 'pt_PT-tugao-medium.onnx.json'),
+    JSON.stringify({ audio: { sample_rate: 22050 }, espeak: { voice: 'pt-pt' }, inference: { noise_scale: 0.667, noise_w: 0.8 } })
+  );
+  fs.writeFileSync(path.join(albaDir, 'en_GB-alba-medium.onnx'), Buffer.from('onnx'));
+  fs.writeFileSync(path.join(albaDir, 'en_GB-alba-medium.onnx.json'), JSON.stringify({ inference: { noise_scale: 0.667, noise_w: 0.8 } }));
+}
+
+test('VoiceService: Piper 1.9.3 C++ executable discovery, ranking, legacy fallback, and -V/--help version fallback', async () => {
+  const tmp = makeTempDir('jarvis-piper-193-');
+  const modelsDir = path.join(tmp, 'models');
+  const cacheDir = path.join(tmp, 'cache');
+  seedTugaoAndAlbaModels(modelsDir);
+
+  const dirBad = path.join(tmp, 'bad-bin');
+  const dirLegacy = path.join(tmp, 'legacy-bin');
+  const dirTts = path.join(tmp, 'tts-bin');
+  const dir193 = path.join(tmp, 'libpiper-193');
+
+  const badExe = writeCompletePiperDir(dirBad, 'piper.exe', 'x64');
+  const legacyExe = writeCompletePiperDir(dirLegacy, 'piper.exe', 'x64');
+  const ttsExe = writeCompletePiperDir(dirTts, 'piper-tts.exe', 'x64');
+  const libpiperExe = writeCompletePiperDir(dir193, 'piper_exe.exe', 'x64');
+
+  const PIPER_193_HELP = `
+OHF-Voice/piper1-gpl libpiper 1.9.3
+usage: piper_exe [options]
+  --model FILE
+  --config FILE
+  --output-file FILE
+  --length-scale VALUE
+  --noise-scale VALUE
+  --noise-w-scale VALUE
+  --sentence-silence SECONDS
+`;
+  const validWav = makeValidWhisperWav(0.2);
+
+  // Case 1: Skip bogus piper.exe and prefer piper_exe.exe 1.9.3 over legacy piper.exe 1.2.0
+  const execRanking: ExecFileRunner = async (file, args, options) => {
+    if (file === 'where' || file === 'which') {
+      if (args[0] === 'piper') return { stdout: `${badExe}\r\n${legacyExe}\r\n`, stderr: '' };
+      if (args[0] === 'piper-tts') return { stdout: `${ttsExe}\r\n`, stderr: '' };
+      if (args[0] === 'piper_exe') return { stdout: `${libpiperExe}\r\n`, stderr: '' };
+      throw new Error('not found');
+    }
+    if (file === badExe) {
+      if (args.includes('--help')) return { stdout: 'some unrelated tool --help', stderr: '' };
+      throw new Error('unsupported');
+    }
+    if (file === legacyExe) {
+      if (args.includes('--help')) return { stdout: PIPER_RHASSPY_HELP, stderr: '' };
+      if (args.includes('--version')) return { stdout: 'piper 1.2.0', stderr: '' };
+      const idx = args.indexOf('--output_file');
+      if (idx !== -1) fs.writeFileSync(args[idx + 1], validWav);
+      return { stdout: '', stderr: '' };
+    }
+    if (file === ttsExe) {
+      if (args.includes('--help')) return { stdout: PIPER_193_HELP.replace('1.9.3', '1.4.2'), stderr: '' };
+      if (args.includes('--version')) return { stdout: 'piper-tts 1.4.2', stderr: '' };
+      return { stdout: '', stderr: '' };
+    }
+    if (file === libpiperExe) {
+      if (args.includes('--help')) return { stdout: PIPER_193_HELP, stderr: '' };
+      if (args.includes('--version')) return { stdout: 'libpiper version: 1.9.3 (onnxruntime 1.20.1)', stderr: '' };
+      assert.ok((options.stdin ?? '').toString().includes('olá') || (options.stdin ?? '').toString().length > 0);
+      const idx = args.indexOf('--output-file');
+      if (idx !== -1) fs.writeFileSync(args[idx + 1], validWav);
+      return { stdout: '', stderr: '' };
+    }
+    throw new Error(`unexpected ${file}`);
+  };
+
+  const mgr = new VoiceModelManager({ modelsDir, externalSearchDirs: [] });
+  const service = new VoiceService({
+    cacheDir,
+    modelManager: mgr,
+    platform: 'win32',
+    targetArch: 'x64',
+    piperSearchDirs: [dirBad, dirLegacy, dirTts, dir193],
+    execRunner: execRanking,
+  });
+
+  try {
+    const probes = await service.probeEngines({ forceRefresh: true });
+    const piperProbe = probes.find((p) => p.id === 'piper')!;
+    assert.equal(piperProbe.status, 'ready');
+    assert.equal(piperProbe.executablePath, libpiperExe);
+    assert.equal(piperProbe.executableName, 'piper_exe.exe');
+    assert.equal(piperProbe.variant, 'piper1-gpl');
+    assert.equal(piperProbe.version, '1.9.3');
+    assert.equal(piperProbe.meetsPiper15, true);
+    assert.equal(piperProbe.architecture, 'x64');
+    assert.equal(piperProbe.dependencies?.ok, true);
+
+    // Tugão succeeds on 1.9.3
+    const tugaoRes = await service.synthesizeSpeech({
+      requestId: 'tts-193-tugao',
+      text: 'Olá no Piper 1.9.3.',
+      engineId: 'piper',
+      modelId: 'piper-pt-pt-tugao-medium',
+      language: 'pt-PT',
+      rate: 1.15,
+      pitch: 1.0,
+    });
+    assert.equal(tugaoRes.ok, true);
+
+    // Case 2: Legacy 1.2.0 only -> fallback still works for Alba, blocks Tugão
+    const legacyOnlyService = new VoiceService({
+      cacheDir,
+      modelManager: mgr,
+      platform: 'win32',
+      targetArch: 'x64',
+      piperSearchDirs: [dirLegacy],
+      execRunner: async (file, args) => {
+        if (file === 'where') {
+          if (args[0] === 'piper') return { stdout: `${legacyExe}\r\n`, stderr: '' };
+          throw new Error('not found');
+        }
+        if (file === legacyExe) {
+          if (args.includes('--help')) return { stdout: PIPER_RHASSPY_HELP, stderr: '' };
+          if (args.includes('--version')) return { stdout: 'piper 1.2.0', stderr: '' };
+          const idx = args.indexOf('--output_file');
+          if (idx !== -1) fs.writeFileSync(args[idx + 1], validWav);
+          return { stdout: '', stderr: '' };
+        }
+        throw new Error(`unexpected ${file}`);
+      },
+    });
+    try {
+      const legacyAlba = await legacyOnlyService.synthesizeSpeech({
+        requestId: 'tts-legacy-alba',
+        text: 'Hello Alba.',
+        engineId: 'piper',
+        modelId: 'piper-en-gb-alba-medium',
+        language: 'en-GB',
+        rate: 1.0,
+        pitch: 1.0,
+      });
+      assert.equal(legacyAlba.ok, true);
+
+      const legacyTugao = await legacyOnlyService.synthesizeSpeech({
+        requestId: 'tts-legacy-tugao',
+        text: 'Olá Tugão.',
+        engineId: 'piper',
+        modelId: 'piper-pt-pt-tugao-medium',
+        language: 'pt-PT',
+        rate: 1.0,
+        pitch: 1.0,
+      });
+      assert.equal(legacyTugao.ok, false);
+      assert.equal(legacyTugao.errorCode, 'incompatible_binary');
+    } finally {
+      await legacyOnlyService.shutdown();
+    }
+
+    // Case 3: -V fallback when --version fails, and --help header fallback when both fail
+    let failVersionMode: 'dash-v' | 'help-header' = 'dash-v';
+    const fallbackVerService = new VoiceService({
+      cacheDir,
+      modelManager: mgr,
+      platform: 'win32',
+      targetArch: 'x64',
+      piperSearchDirs: [dir193],
+      execRunner: async (file, args) => {
+        if (file === 'where') {
+          if (args[0] === 'piper_exe') return { stdout: `${libpiperExe}\r\n`, stderr: '' };
+          throw new Error('not found');
+        }
+        if (file === libpiperExe) {
+          if (args.includes('--help')) return { stdout: PIPER_193_HELP, stderr: '' };
+          if (args.includes('--version')) throw new Error('unknown flag --version');
+          if (args.includes('-V')) {
+            if (failVersionMode === 'dash-v') return { stdout: 'piper_exe 1.9.3', stderr: '' };
+            throw new Error('unknown flag -V');
+          }
+        }
+        throw new Error(`unexpected ${file}`);
+      },
+    });
+    try {
+      const pDashV = (await fallbackVerService.probeEngines({ forceRefresh: true })).find((p) => p.id === 'piper')!;
+      assert.equal(pDashV.version, '1.9.3');
+      assert.equal(pDashV.meetsPiper15, true);
+
+      failVersionMode = 'help-header';
+      const pHelp = (await fallbackVerService.probeEngines({ forceRefresh: true })).find((p) => p.id === 'piper')!;
+      assert.equal(pHelp.version, '1.9.3');
+      assert.equal(pHelp.meetsPiper15, true);
+    } finally {
+      await fallbackVerService.shutdown();
+    }
+
+    // Case 4: software-detection recognizes piper-tts.exe and piper_exe.exe
+    const swCaps = await detectVoiceCapabilities({
+      platform: 'win32',
+      execRunner: async (file, args) => {
+        if (file === 'where') {
+          if (args[0] === 'piper_exe') return { stdout: `${libpiperExe}\r\n`, stderr: '' };
+          throw new Error('not found');
+        }
+        if (file === libpiperExe && args.includes('--help')) {
+          return { stdout: PIPER_193_HELP, stderr: '' };
+        }
+        throw new Error('not found');
+      },
+    });
+    assert.equal(swCaps.osTtsEngines.find((e) => e.id === 'piper')?.available, true);
+  } finally {
+    await service.shutdown();
+    await mgr.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('VoiceService: Piper C++ PE/DLL/espeak-ng-data security checks, CMake layout, spaces/non-ASCII cwd/PATH, and cancel/error cleanup', async () => {
+  const tmp = makeTempDir('jarvis-piper-sec-');
+  const modelsDir = path.join(tmp, 'models');
+  const cacheDir = path.join(tmp, 'cache');
+  seedTugaoAndAlbaModels(modelsDir);
+
+  const mgr = new VoiceModelManager({ modelsDir, externalSearchDirs: [] });
+
+  try {
+    // 1. Direct PE architecture inspection
+    const x64Exe = writeCompletePiperDir(path.join(tmp, 'arch-x64'), 'piper_exe.exe', 'x64');
+    const x86Exe = writeCompletePiperDir(path.join(tmp, 'arch-x86'), 'piper_exe.exe', 'x86');
+    const arm64Exe = writeCompletePiperDir(path.join(tmp, 'arch-arm64'), 'piper_exe.exe', 'arm64');
+    const corruptExe = writeCompletePiperDir(path.join(tmp, 'arch-bad'), 'piper_exe.exe', 'invalid');
+    assert.equal(inspectPeArchitecture(x64Exe), 'x64');
+    assert.equal(inspectPeArchitecture(x86Exe), 'x86');
+    assert.equal(inspectPeArchitecture(arm64Exe), 'arm64');
+    assert.equal(inspectPeArchitecture(corruptExe), 'unknown');
+
+    // 2. Missing onnxruntime.dll, missing espeak-ng.dll, missing/empty espeak-ng-data, symlink, corrupt PE, wrong arch
+    const noOnnxExe = writeCompletePiperDir(path.join(tmp, 'no-onnx'), 'piper_exe.exe', 'x64', { onnxRuntime: false });
+    const noEspeakDllExe = writeCompletePiperDir(path.join(tmp, 'no-espeak-dll'), 'piper_exe.exe', 'x64', { espeakDll: false });
+    const noEspeakDataExe = writeCompletePiperDir(path.join(tmp, 'no-espeak-data'), 'piper_exe.exe', 'x64', { espeakData: 'missing' });
+    const emptyEspeakDataExe = writeCompletePiperDir(path.join(tmp, 'empty-espeak-data'), 'piper_exe.exe', 'x64', { espeakData: 'empty' });
+    const symlinkDir = path.join(tmp, 'symlink-dir');
+    fs.mkdirSync(symlinkDir, { recursive: true });
+    const symlinkExe = path.join(symlinkDir, 'piper_exe.exe');
+    fs.symlinkSync(x64Exe, symlinkExe);
+
+    assert.equal(inspectPiperRuntimeDependencies(noOnnxExe, { platform: 'win32', targetArch: 'x64' }).ok, false);
+    assert.match(inspectPiperRuntimeDependencies(noOnnxExe, { platform: 'win32', targetArch: 'x64' }).missing.join(','), /onnxruntime\.dll/);
+    assert.equal(inspectPiperRuntimeDependencies(noEspeakDllExe, { platform: 'win32', targetArch: 'x64' }).ok, false);
+    assert.match(inspectPiperRuntimeDependencies(noEspeakDllExe, { platform: 'win32', targetArch: 'x64' }).missing.join(','), /espeak-ng\.dll/);
+    assert.equal(inspectPiperRuntimeDependencies(noEspeakDataExe, { platform: 'win32', targetArch: 'x64' }).ok, false);
+    assert.equal(inspectPiperRuntimeDependencies(emptyEspeakDataExe, { platform: 'win32', targetArch: 'x64' }).ok, false);
+    assert.equal(inspectPiperRuntimeDependencies(x86Exe, { platform: 'win32', targetArch: 'x64' }).ok, false);
+    assert.equal(inspectPiperRuntimeDependencies(corruptExe, { platform: 'win32', targetArch: 'x64' }).ok, false);
+    assert.equal(inspectPiperRuntimeDependencies(symlinkExe, { platform: 'win32', targetArch: 'x64' }).ok, false);
+
+    // Ensure rejected binaries are NEVER spawned by VoiceService
+    const spawnedPaths: string[] = [];
+    const rejectService = new VoiceService({
+      cacheDir,
+      modelManager: mgr,
+      platform: 'win32',
+      targetArch: 'x64',
+      piperSearchDirs: [],
+      execRunner: async (file, args) => {
+        if (file === 'where') {
+          if (args[0] === 'piper_exe') {
+            return {
+              stdout: [noOnnxExe, noEspeakDllExe, emptyEspeakDataExe, x86Exe, corruptExe, symlinkExe].join('\r\n') + '\r\n',
+              stderr: '',
+            };
+          }
+          throw new Error('not found');
+        }
+        spawnedPaths.push(file);
+        throw new Error('MUST NOT EXECUTE');
+      },
+    });
+    try {
+      const probes = await rejectService.probeEngines({ forceRefresh: true });
+      const piperProbe = probes.find((p) => p.id === 'piper')!;
+      assert.equal(piperProbe.status, 'incompatible');
+      assert.equal(piperProbe.compatible, false);
+      assert.equal(piperProbe.dependencies?.ok, false);
+      assert.deepEqual(spawnedPaths, []);
+    } finally {
+      await rejectService.shutdown();
+    }
+
+    // 3. CMake install layout (bin/piper_exe.exe + lib/*.dll + share/espeak-ng-data) with spaces & non-ASCII
+    const installRoot = path.join(tmp, 'Dir com Espaços e João Tugão');
+    const cmakeExe = writeCompletePiperDir(installRoot, 'piper_exe.exe', 'x64', { cmakeLayout: true });
+    const cmakeDeps = inspectPiperRuntimeDependencies(cmakeExe, { platform: 'win32', targetArch: 'x64' });
+    assert.equal(cmakeDeps.ok, true);
+    assert.ok(cmakeDeps.onnxRuntimeDll?.includes(path.join(installRoot, 'lib')));
+    assert.ok(cmakeDeps.espeakNgDll?.includes(path.join(installRoot, 'lib')));
+    assert.ok(cmakeDeps.espeakNgDataDir?.includes(path.join(installRoot, 'share', 'espeak-ng-data')));
+
+    const validWav = makeValidWhisperWav(0.2);
+    let capturedCwd: string | undefined;
+    let capturedPathEnv = '';
+    let capturedArgs: string[] = [];
+    let capturedStdin = '';
+    let synthMode: 'ok' | 'error' | 'abort' = 'ok';
+
+    const cmakeService = new VoiceService({
+      cacheDir,
+      modelManager: mgr,
+      platform: 'win32',
+      targetArch: 'x64',
+      piperSearchDirs: [path.dirname(cmakeExe)],
+      execRunner: async (file, args, options) => {
+        if (file === 'where') {
+          if (args[0] === 'piper_exe') return { stdout: `${cmakeExe}\r\n`, stderr: '' };
+          throw new Error('not found');
+        }
+        if (file === cmakeExe) {
+          if (args.includes('--help')) {
+            return {
+              stdout: `
+OHF-Voice/piper1-gpl libpiper 1.9.3
+  --model FILE
+  --output-file FILE
+  --length-scale VALUE
+  --noise-scale VALUE
+  --noise-w-scale VALUE
+  --sentence-silence SECONDS
+`,
+              stderr: '',
+            };
+          }
+          if (args.includes('--version')) return { stdout: 'piper_exe 1.9.3', stderr: '' };
+          capturedCwd = options.cwd;
+          capturedPathEnv = String(options.env?.Path ?? options.env?.PATH ?? '');
+          capturedArgs = args;
+          capturedStdin = typeof options.stdin === 'string' ? options.stdin : options.stdin?.toString('utf8') ?? '';
+          if (synthMode === 'error') {
+            throw new Error('onnxruntime init failed');
+          }
+          if (synthMode === 'abort') {
+            return await new Promise((_, reject) => {
+              options.signal?.addEventListener('abort', () => reject(new Error('AbortError: cancelled')));
+            });
+          }
+          const idx = args.indexOf('--output-file');
+          if (idx !== -1) fs.writeFileSync(args[idx + 1], validWav);
+          return { stdout: '', stderr: '' };
+        }
+        throw new Error(`unexpected ${file}`);
+      },
+    });
+
+    try {
+      const okRes = await cmakeService.synthesizeSpeech({
+        requestId: 'tts-cmake-ok',
+        text: 'Atenção: 18,5% concluído.',
+        engineId: 'piper',
+        modelId: 'piper-pt-pt-tugao-medium',
+        language: 'pt-PT',
+        rate: 1.15,
+        pitch: 1.0,
+        noiseScale: 0.65,
+        noiseWidth: 0.82,
+        sentenceSilence: 0.25,
+      });
+      assert.equal(okRes.ok, true);
+      assert.equal(capturedCwd, path.dirname(cmakeExe));
+      assert.ok(capturedPathEnv.includes(path.join(installRoot, 'bin')));
+      assert.ok(capturedPathEnv.includes(path.join(installRoot, 'lib')));
+      assert.match(capturedStdin, /dezoito vírgula cinco por cento concluído/);
+      assert.ok(capturedArgs.includes('--length-scale') && capturedArgs.includes('0.87'));
+      assert.ok(capturedArgs.includes('--noise-scale') && capturedArgs.includes('0.65'));
+      assert.ok(capturedArgs.includes('--noise-w-scale') && capturedArgs.includes('0.82'));
+      assert.ok(capturedArgs.includes('--sentence-silence') && capturedArgs.includes('0.25'));
+
+      // Error leaves no leftover temp files
+      synthMode = 'error';
+      const errRes = await cmakeService.synthesizeSpeech({
+        requestId: 'tts-cmake-err',
+        text: 'Falha controlada.',
+        engineId: 'piper',
+        modelId: 'piper-pt-pt-tugao-medium',
+        language: 'pt-PT',
+        rate: 1.15,
+        pitch: 1.0,
+      });
+      assert.equal(errRes.ok, false);
+
+      // Abort via cancelTts leaves no leftover temp files
+      synthMode = 'abort';
+      const abortPromise = cmakeService.synthesizeSpeech({
+        requestId: 'tts-cmake-abort',
+        text: 'Cancelamento controlado.',
+        engineId: 'piper',
+        modelId: 'piper-pt-pt-tugao-medium',
+        language: 'pt-PT',
+        rate: 1.15,
+        pitch: 1.0,
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      const cancelledCount = cmakeService.cancelTts('tts-cmake-abort');
+      assert.equal(cancelledCount, 1);
+      const abortRes = await abortPromise;
+      assert.equal(abortRes.ok, false);
+      assert.equal(abortRes.errorCode, 'cancelled');
+
+      const voiceTmpDir = path.join(cacheDir, 'voice-tmp');
+      if (fs.existsSync(voiceTmpDir)) {
+        assert.deepEqual(fs.readdirSync(voiceTmpDir), []);
+      }
+    } finally {
+      await cmakeService.shutdown();
+    }
+  } finally {
+    await mgr.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('VoiceModelManager: dynamic catalog refresh, Range resume (206/200), optional MODEL_CARD 404, corrupt ONNX rejection, atomic install, and delete-in-use 409', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-voice-lib-'));
+  const validOnnx = Buffer.alloc(256, 0x08);
+  validOnnx[0] = 0x08;
+  validOnnx[1] = 0x07;
+  const validJson = Buffer.from(
+    JSON.stringify({
+      audio: { sample_rate: 22050, quality: 'medium' },
+      phoneme_type: 'espeak',
+      espeak: { voice: 'pt-pt' },
+      num_speakers: 2,
+      speaker_id_map: { s0: 0, s1: 1 },
+      phoneme_id_map: { a: [1] },
+    })
+  );
+
+  try {
+    // 1. Dynamic catalog refresh (manual) + offline persistence reload
+    const registryPayload = {
+      'pt_BR-faber-medium': {
+        key: 'pt_BR-faber-medium',
+        name: 'faber',
+        language: { code: 'pt_BR', family: 'pt', region: 'BR', name_native: 'Português (BR)' },
+        quality: 'medium',
+        num_speakers: 1,
+        speaker_id_map: {},
+        files: {
+          'pt/pt_BR/faber/medium/pt_BR-faber-medium.onnx': { size_bytes: validOnnx.length },
+          'pt/pt_BR/faber/medium/pt_BR-faber-medium.onnx.json': { size_bytes: validJson.length },
+          'pt/pt_BR/faber/medium/MODEL_CARD': { size_bytes: 120 },
+        },
+      },
+    };
+    const mgr1 = new VoiceModelManager({
+      modelsDir: tmp,
+      externalSearchDirs: [],
+      diskSpaceCheck: () => 5 * 1024 ** 3,
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.endsWith('voices.json')) {
+          return new Response(JSON.stringify(registryPayload), { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    const ref = await mgr1.refreshOfficialCatalog();
+    assert.equal(ref.ok, true);
+    assert.equal(ref.addedCount, 1);
+    assert.ok(mgr1.getModelEntry('piper-pt_br-faber-medium'));
+
+    // Reload from disk cache without network
+    const mgrReload = new VoiceModelManager({
+      modelsDir: tmp,
+      externalSearchDirs: [],
+      diskSpaceCheck: () => 5 * 1024 ** 3,
+      fetchImpl: async () => {
+        throw new Error('must not auto-fetch on startup');
+      },
+    });
+    assert.equal(mgrReload.getCatalogMeta().fromCache, true);
+    assert.ok(mgrReload.getModelEntry('piper-pt_br-faber-medium'));
+
+    // 2. Corrupt ONNX (MZ executable) is rejected and does not commit JSON either
+    const mgrCorrupt = new VoiceModelManager({
+      modelsDir: path.join(tmp, 'corrupt'),
+      externalSearchDirs: [],
+      diskSpaceCheck: () => 5 * 1024 ** 3,
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.endsWith('.onnx.json')) return new Response(validJson, { status: 200 });
+        const mz = Buffer.alloc(128);
+        mz[0] = 0x4d;
+        mz[1] = 0x5a;
+        return new Response(mz, { status: 200 });
+      },
+    });
+    const badStart = mgrCorrupt.startDownload('piper-en-gb-alba-medium');
+    assert.equal(badStart.ok, true);
+    if (badStart.ok && badStart.donePromise) {
+      const done = await badStart.donePromise;
+      assert.equal(done.status, 'failed');
+      assert.match(done.error ?? '', /MZ\/PE/i);
+    }
+    assert.equal(mgrCorrupt.resolveInstalledModel('piper-en-gb-alba-medium').installed, false);
+
+    // 3. Resumable download (Range -> 206) + optional MODEL_CARD 404 tolerated
+    let seenRangeHeader: string | null = null;
+    const resumeDir = path.join(tmp, 'resume');
+    const partialTarget = path.join(resumeDir, 'voice', 'tts', 'piper-pt-pt-tugao-medium');
+    fs.mkdirSync(partialTarget, { recursive: true });
+    const half = validOnnx.subarray(0, 128);
+    fs.writeFileSync(path.join(partialTarget, 'pt_PT-tugao-medium.onnx.downloading'), half);
+
+    const mgrResume = new VoiceModelManager({
+      modelsDir: resumeDir,
+      externalSearchDirs: [],
+      diskSpaceCheck: () => 5 * 1024 ** 3,
+      fetchImpl: async (url, init) => {
+        const u = String(url);
+        if (u.endsWith('MODEL_CARD')) return new Response('missing', { status: 404 });
+        if (u.endsWith('.onnx.json')) return new Response(validJson, { status: 200 });
+        const hdrs = (init?.headers ?? {}) as Record<string, string>;
+        seenRangeHeader = hdrs.Range ?? null;
+        if (seenRangeHeader === 'bytes=128-') {
+          return new Response(validOnnx.subarray(128), {
+            status: 206,
+            headers: { 'content-range': `bytes 128-${validOnnx.length - 1}/${validOnnx.length}` },
+          });
+        }
+        return new Response(validOnnx, { status: 200 });
+      },
+    });
+    const resStart = mgrResume.startDownload('piper-pt-pt-tugao-medium', { resume: true });
+    assert.equal(resStart.ok, true);
+    if (resStart.ok && resStart.donePromise) {
+      const done = await resStart.donePromise;
+      assert.equal(done.status, 'completed');
+    }
+    assert.equal(seenRangeHeader, 'bytes=128-');
+    assert.equal(mgrResume.resolveInstalledModel('piper-pt-pt-tugao-medium').installed, true);
+    const details = mgrResume.getModelDetails('piper-pt-pt-tugao-medium');
+    assert.equal(details?.onnxValid, true);
+    assert.equal(details?.jsonValid, true);
+    assert.equal(details?.metadata?.numSpeakers, 2);
+
+    // 4. Delete in use returns 409 with affectedAgents until confirmAgentsInUse=true
+    const blocked = mgrResume.deleteModel('piper-pt-pt-tugao-medium', true, {
+      affectedAgents: [{ id: 'agent-dev', name: 'T.A.D.A.S.H.I.' }],
+      confirmAgentsInUse: false,
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.statusCode, 409);
+    assert.equal(blocked.affectedAgents?.length, 1);
+
+    const allowed = mgrResume.deleteModel('piper-pt-pt-tugao-medium', true, {
+      affectedAgents: [{ id: 'agent-dev', name: 'T.A.D.A.S.H.I.' }],
+      confirmAgentsInUse: true,
+    });
+    assert.equal(allowed.ok, true);
+
+    await mgr1.shutdown();
+    await mgrReload.shutdown();
+    await mgrCorrupt.shutdown();
+    await mgrResume.shutdown();
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('VoiceService: concurrent synthesis of 2 agents sharing exact same Piper model stays strictly isolated (zero cross-agent contamination)', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-voice-conc-'));
+  const modelsDir = path.join(tmp, 'models');
+  const cacheDir = path.join(tmp, 'cache');
+  const tugaoDir = path.join(modelsDir, 'voice', 'tts', 'piper-pt-pt-tugao-medium');
+  fs.mkdirSync(tugaoDir, { recursive: true });
+  const onnx = Buffer.alloc(128, 0x08);
+  onnx[0] = 0x08;
+  onnx[1] = 0x07;
+  fs.writeFileSync(path.join(tugaoDir, 'pt_PT-tugao-medium.onnx'), onnx);
+  fs.writeFileSync(
+    path.join(tugaoDir, 'pt_PT-tugao-medium.onnx.json'),
+    JSON.stringify({
+      audio: { sample_rate: 22050 },
+      num_speakers: 3,
+      speaker_id_map: { s0: 0, s1: 1, s2: 2 },
+      phoneme_id_map: { a: [1] },
+      inference: { noise_scale: 0.667, noise_w: 0.8 },
+    })
+  );
+
+  // Build valid 22050 Hz sine wave WAV for mock Piper executable output
+  const sampleCount = Math.round(22050 * 0.15);
+  const pcmData = Buffer.alloc(sampleCount * 2);
+  for (let i = 0; i < sampleCount; i += 1) {
+    pcmData.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 220 * i) / 22050) * 14000), i * 2);
+  }
+  const wavHeader = Buffer.alloc(44);
+  wavHeader.write('RIFF', 0);
+  wavHeader.writeUInt32LE(36 + pcmData.length, 4);
+  wavHeader.write('WAVE', 8);
+  wavHeader.write('fmt ', 12);
+  wavHeader.writeUInt32LE(16, 16);
+  wavHeader.writeUInt16LE(1, 20);
+  wavHeader.writeUInt16LE(1, 22);
+  wavHeader.writeUInt32LE(22050, 24);
+  wavHeader.writeUInt32LE(22050 * 2, 28);
+  wavHeader.writeUInt16LE(2, 32);
+  wavHeader.writeUInt16LE(16, 34);
+  wavHeader.write('data', 36);
+  wavHeader.writeUInt32LE(pcmData.length, 40);
+  const synthWav = Buffer.concat([wavHeader, pcmData]);
+
+  const invocations: Array<{ args: string[]; stdin: string }> = [];
+  const mgr = new VoiceModelManager({ modelsDir, externalSearchDirs: [] });
+  const service = new VoiceService({
+    cacheDir,
+    modelManager: mgr,
+    platform: 'linux',
+    execRunner: async (file, args, options) => {
+      if (file === 'which') {
+        if (args[0] === 'piper') return { stdout: '/usr/local/bin/piper\n', stderr: '' };
+        throw new Error('not found');
+      }
+      if (args.includes('--help')) {
+        return {
+          stdout: 'usage: piper --model M --output-file O --length-scale L --noise-scale N --noise-w-scale W --sentence-silence S --speaker K',
+          stderr: '',
+        };
+      }
+      if (args.includes('--version')) {
+        return { stdout: '1.9.3\n', stderr: '' };
+      }
+      invocations.push({ args: [...args], stdin: String(options.stdin ?? '') });
+      await new Promise((r) => setTimeout(r, args.includes('1') ? 35 : 10));
+      const outIdx = args.indexOf('--output-file');
+      if (outIdx !== -1 && args[outIdx + 1]) {
+        fs.writeFileSync(args[outIdx + 1], synthWav);
+      }
+      return { stdout: '', stderr: '' };
+    },
+  });
+
+  try {
+    const [resA, resB] = await Promise.all([
+      service.synthesizeSpeech({
+        requestId: 'conc-agent-a',
+        agentId: 'agent-dev',
+        profileId: 'preset-grave',
+        text: 'Mensagem do agente A.',
+        engineId: 'piper',
+        modelId: 'piper-pt-pt-tugao-medium',
+        language: 'pt-PT',
+        rate: 0.9,
+        pitch: 1.0,
+        speakerId: 1,
+        audioProcessing: { enabled: true, effectPreset: 'subtle_warm', pitchSemitones: -4, lowGainDb: 3, highGainDb: -1, roboticAmount: 0, volume: 1, normalizePeak: true },
+      }),
+      service.synthesizeSpeech({
+        requestId: 'conc-agent-b',
+        agentId: 'agent-research',
+        profileId: 'preset-rapido',
+        text: 'Mensagem do agente B.',
+        engineId: 'piper',
+        modelId: 'piper-pt-pt-tugao-medium',
+        language: 'pt-PT',
+        rate: 1.4,
+        pitch: 1.0,
+        speakerId: 2,
+        audioProcessing: { enabled: false, effectPreset: 'none', pitchSemitones: 0, lowGainDb: 0, highGainDb: 0, roboticAmount: 0, volume: 1, normalizePeak: true },
+      }),
+    ]);
+
+    assert.equal(resA.ok, true);
+    assert.equal(resB.ok, true);
+    assert.equal(resA.agentId, 'agent-dev');
+    assert.equal(resB.agentId, 'agent-research');
+    assert.equal(resA.speakerId, 1);
+    assert.equal(resB.speakerId, 2);
+    assert.equal(resA.dspApplied, true);
+    assert.equal(resB.dspApplied, undefined);
+    assert.notEqual(Buffer.compare(resA.audioBuffer!, resB.audioBuffer!), 0);
+
+    const invA = invocations.find((i) => i.stdin.includes('agente A'));
+    const invB = invocations.find((i) => i.stdin.includes('agente B'));
+    assert.ok(invA && invB);
+    assert.equal(invA.args[invA.args.indexOf('--speaker') + 1], '1');
+    assert.equal(invB.args[invB.args.indexOf('--speaker') + 1], '2');
+    assert.equal(invA.args[invA.args.indexOf('--length-scale') + 1], '1.11');
+    assert.equal(invB.args[invB.args.indexOf('--length-scale') + 1], '0.71');
+
+    // Out-of-range speaker ID rejected cleanly
+    const badSpk = await service.synthesizeSpeech({
+      requestId: 'conc-bad-spk',
+      text: 'Teste speaker inválido.',
+      engineId: 'piper',
+      modelId: 'piper-pt-pt-tugao-medium',
+      language: 'pt-PT',
+      rate: 1.0,
+      pitch: 1.0,
+      speakerId: 9,
+    });
+    assert.equal(badSpk.ok, false);
+    assert.equal(badSpk.errorCode, 'invalid_speaker');
+  } finally {
+    await service.shutdown();
+    await mgr.shutdown();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Voice HTTP integration: library auth, 9 presets, custom profile CRUD, shared-model agents, restart persistence, and safe agent deletion', async () => {
+  const passphrase = 'VoiceLibraryStrongPassphrase!123';
+  const srv1 = await startVoiceHttpTestServer();
+  let srv2: Awaited<ReturnType<typeof startVoiceHttpTestServer>> | null = null;
+  const dataDir = srv1.dataDir;
+
+  try {
+    // 1. Unauthenticated requests blocked with 401
+    for (const p of ['/api/voice/library', '/api/voice/profiles', '/api/voice/agents']) {
+      const r = await fetch(`${srv1.baseUrl}${p}`);
+      assert.equal(r.status, 401, `expected 401 on ${p}`);
+    }
+
+    const setupResp = await fetch(`${srv1.baseUrl}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-jarvis-token-response': 'bearer' },
+      body: JSON.stringify({ passphrase }),
+    });
+    assert.equal(setupResp.status, 201);
+    const { sessionToken } = (await setupResp.json()) as { sessionToken: string };
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${sessionToken}`,
+    };
+
+    // 2. Library endpoint returns curated Piper entries including pt_PT-tugao-medium
+    const libResp = await fetch(`${srv1.baseUrl}/api/voice/library?kind=tts`, { headers: authHeaders });
+    assert.equal(libResp.status, 200);
+    const lib = (await libResp.json()) as { ok: boolean; models: Array<{ id: string }> };
+    assert.equal(lib.ok, true);
+    assert.ok(lib.models.some((m) => m.id === 'piper-pt-pt-tugao-medium'));
+
+    // 3. Profiles list returns 9 built-in presets; built-ins cannot be modified or deleted
+    const profResp = await fetch(`${srv1.baseUrl}/api/voice/profiles`, { headers: authHeaders });
+    assert.equal(profResp.status, 200);
+    const profData = (await profResp.json()) as { profiles: Array<{ id: string; isBuiltin: boolean }> };
+    assert.equal(profData.profiles.filter((p) => p.isBuiltin).length, 9);
+
+    const editBuiltin = await fetch(`${srv1.baseUrl}/api/voice/profiles/preset-grave`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ name: 'Hacked' }),
+    });
+    assert.equal(editBuiltin.status, 403);
+
+    const delBuiltin = await fetch(`${srv1.baseUrl}/api/voice/profiles/preset-grave`, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
+    assert.equal(delBuiltin.status, 403);
+
+    // 4. Create custom profile & assign to 2 agents sharing exact same model
+    const createProf = await fetch(`${srv1.baseUrl}/api/voice/profiles`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        name: 'Narrador Calmo',
+        rate: 0.95,
+        volume: 0.9,
+        noiseScale: 0.6,
+        noiseWidth: 0.75,
+        sentenceSilence: 0.35,
+        audioProcessing: {
+          enabled: true,
+          effectPreset: 'subtle_warm',
+          pitchSemitones: -2,
+          lowGainDb: 2,
+          highGainDb: -1,
+          roboticAmount: 0,
+          volume: 0.9,
+          normalizePeak: true,
+        },
+      }),
+    });
+    assert.equal(createProf.status, 201);
+    const { profile: customProf } = (await createProf.json()) as { profile: { id: string; name: string } };
+
+    // Create a custom agent to verify safe deletion preserves shared models/profiles
+    const createAgent = await fetch(`${srv1.baseUrl}/api/agents`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        name: 'Narrador Auxiliar',
+        role: 'Voice Test',
+        description: 'Temporary custom agent for voice isolation test',
+      }),
+    });
+    assert.equal(createAgent.status, 201);
+    const customAgent = (await createAgent.json()) as { id: string };
+
+    const assignDev = await fetch(`${srv1.baseUrl}/api/voice/agents/agent-dev`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        ttsEngine: 'piper',
+        modelId: 'piper-pt-pt-tugao-medium',
+        profileId: customProf.id,
+      }),
+    });
+    assert.equal(assignDev.status, 200);
+
+    const assignCustom = await fetch(`${srv1.baseUrl}/api/voice/agents/${customAgent.id}`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        ttsEngine: 'piper',
+        modelId: 'piper-pt-pt-tugao-medium',
+        profileId: 'preset-rapido',
+      }),
+    });
+    assert.equal(assignCustom.status, 200);
+
+    // 5. Deleting profile in use returns 409 until confirmed
+    const delBlocked = await fetch(`${srv1.baseUrl}/api/voice/profiles/${customProf.id}`, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
+    assert.equal(delBlocked.status, 409);
+
+    // 6. Restart server and verify persistence
+    await srv1.stop(false);
+    srv2 = await startVoiceHttpTestServer(dataDir);
+    const loginResp = await fetch(`${srv2.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-jarvis-token-response': 'bearer' },
+      body: JSON.stringify({ passphrase }),
+    });
+    assert.equal(loginResp.status, 200);
+    const { sessionToken: tok2 } = (await loginResp.json()) as { sessionToken: string };
+    const authHeaders2 = { 'Content-Type': 'application/json', Authorization: `Bearer ${tok2}` };
+
+    const agentsVoiceResp = await fetch(`${srv2.baseUrl}/api/voice/agents`, { headers: authHeaders2 });
+    assert.equal(agentsVoiceResp.status, 200);
+    const agentsVoice = (await agentsVoiceResp.json()) as {
+      configs: Record<string, { modelId?: string; profileId?: string }>;
+      profiles: Array<{ id: string }>;
+    };
+    assert.equal(agentsVoice.configs['agent-dev']?.profileId, customProf.id);
+    assert.equal(agentsVoice.configs[customAgent.id]?.profileId, 'preset-rapido');
+    assert.ok(agentsVoice.profiles.some((p) => p.id === customProf.id));
+
+    // 7. Deleting custom agent removes its voice config without touching agent-dev or shared profile
+    const delAgent = await fetch(`${srv2.baseUrl}/api/agents/${customAgent.id}`, {
+      method: 'DELETE',
+      headers: authHeaders2,
+    });
+    assert.equal(delAgent.status, 200);
+    const afterDel = (await (await fetch(`${srv2.baseUrl}/api/voice/agents`, { headers: authHeaders2 })).json()) as {
+      configs: Record<string, { profileId?: string }>;
+      profiles: Array<{ id: string }>;
+    };
+    assert.equal(afterDel.configs[customAgent.id], undefined);
+    assert.equal(afterDel.configs['agent-dev']?.profileId, customProf.id);
+    assert.ok(afterDel.profiles.some((p) => p.id === customProf.id));
+
+    // 8. Confirmed delete of custom profile clears agent-dev reference cleanly
+    const delConfirmed = await fetch(`${srv2.baseUrl}/api/voice/profiles/${customProf.id}`, {
+      method: 'DELETE',
+      headers: authHeaders2,
+      body: JSON.stringify({ confirmAgentsInUse: true }),
+    });
+    assert.equal(delConfirmed.status, 200);
+
+    // 9. Reset agent-dev voice back to global defaults
+    const resetDev = await fetch(`${srv2.baseUrl}/api/voice/agents/agent-dev`, {
+      method: 'DELETE',
+      headers: authHeaders2,
+    });
+    assert.equal(resetDev.status, 200);
+  } finally {
+    if (srv2) await srv2.stop(true);
+    else await srv1.stop(true);
   }
 });
 

@@ -38,6 +38,26 @@ import {
   type TtsEngineId,
   type VoiceLanguageCode,
 } from './src/shared/voiceCatalog';
+import {
+  DEFAULT_AUDIO_PROCESSING,
+  sanitizeAudioProcessingConfig,
+  type VoiceAudioProcessingConfig,
+} from './src/shared/voiceAudioDsp';
+import {
+  filterAndSortVoiceLibrary,
+  getAgentsUsingModel,
+  getAgentsUsingProfile,
+  getAllVoiceProfiles,
+  isBuiltinVoiceProfile,
+  resolveEffectiveVoiceParams,
+  validateAgentVoiceConfigInput,
+  validateVoiceProfileId,
+  validateVoiceProfileInput,
+  type AgentVoiceConfig,
+  type PiperQualityLevel,
+  type VoiceGender,
+  type VoiceProfile,
+} from './src/shared/voiceProfiles';
 import { CURRENT_SCHEMA_VERSION, MemoryDatabase, deriveProjectKey, hydrateInitialGraphFromState } from './server/memory/db';
 import { KnowledgeGraphStore, normalizeRelationshipType } from './server/memory/graph';
 import {
@@ -2706,7 +2726,12 @@ app.put('/api/settings/voice', (req: AuthenticatedRequest, res) => {
     }
   }
   if (validated.value.ttsEngine && !('ttsModelId' in validated.value)) {
-    const check = validateVoiceModelForEngine(nextMerged.ttsModelId || '', validated.value.ttsEngine, 'tts');
+    const check = validateVoiceModelForEngine(
+      nextMerged.ttsModelId || '',
+      validated.value.ttsEngine,
+      'tts',
+      (id) => voiceModelManager.getModelEntry(id)
+    );
     if (!check.ok) {
       nextMerged.ttsModelId =
         validated.value.ttsEngine === 'piper'
@@ -2725,7 +2750,12 @@ app.put('/api/settings/voice', (req: AuthenticatedRequest, res) => {
     }
   }
   if (nextMerged.ttsEngine && nextMerged.ttsModelId && nextMerged.ttsEngine !== 'web-speech' && nextMerged.ttsEngine !== 'espeak') {
-    const compat = validateVoiceModelForEngine(nextMerged.ttsModelId, nextMerged.ttsEngine, 'tts');
+    const compat = validateVoiceModelForEngine(
+      nextMerged.ttsModelId,
+      nextMerged.ttsEngine,
+      'tts',
+      (id) => voiceModelManager.getModelEntry(id)
+    );
     if (!compat.ok) {
       res.status(400).json({ error: compat.error });
       return;
@@ -2834,6 +2864,7 @@ app.get('/api/voice/models', async (req: AuthenticatedRequest, res) => {
   res.json({
     ok: true,
     storageDir: voiceModelManager.voiceModelsRoot,
+    catalogMeta: voiceModelManager.getCatalogMeta(),
     models: voiceModelManager.getAssessedCatalog(
       {
         totalRamGb: hardware.totalRamGb,
@@ -2846,10 +2877,360 @@ app.get('/api/voice/models', async (req: AuthenticatedRequest, res) => {
   });
 });
 
+app.get('/api/voice/library', async (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const state = store.getState();
+  const vs = state.voiceSettings;
+  const hardware = getVoiceHardwareSnapshot();
+  const probes = await voiceService.probeEngines({
+    chatterboxEndpoint: vs.chatterboxEndpoint,
+    forceRefresh: req.query.refresh === '1' || req.query.refresh === 'true',
+  });
+  const assessed = voiceModelManager.getAssessedCatalog(
+    {
+      totalRamGb: hardware.totalRamGb,
+      vramGb: hardware.vramGb,
+      hasGpu: hardware.hasGpu,
+    },
+    buildProbeLookupMap(probes)
+  );
+  const kindFilter = req.query.kind === 'stt' || req.query.kind === 'tts' ? req.query.kind : 'tts';
+  const scoped = kindFilter === 'tts' ? assessed.filter((m) => m.kind === 'tts') : assessed.filter((m) => m.kind === 'stt');
+  const filtered = filterAndSortVoiceLibrary(scoped, {
+    query: typeof req.query.q === 'string' ? req.query.q : undefined,
+    language: typeof req.query.language === 'string' ? req.query.language : undefined,
+    variant: typeof req.query.variant === 'string' ? req.query.variant : undefined,
+    gender: typeof req.query.gender === 'string' ? (req.query.gender as VoiceGender | 'all') : 'all',
+    quality: typeof req.query.quality === 'string' ? (req.query.quality as PiperQualityLevel | 'all') : 'all',
+    sizeBucket:
+      req.query.sizeBucket === 'small' || req.query.sizeBucket === 'medium' || req.query.sizeBucket === 'large'
+        ? req.query.sizeBucket
+        : 'all',
+    installFilter:
+      req.query.installFilter === 'installed' || req.query.installFilter === 'available'
+        ? req.query.installFilter
+        : 'all',
+    sortBy:
+      req.query.sortBy === 'quality' || req.query.sortBy === 'name' || req.query.sortBy === 'size'
+        ? req.query.sortBy
+        : 'language',
+  });
+
+  const agentUsage: Record<string, Array<{ id: string; name: string; viaGlobal: boolean }>> = {};
+  for (const m of filtered) {
+    const usage = getAgentsUsingModel(m.id, state.agents, state.agentVoiceConfigs, vs);
+    if (usage.length > 0) agentUsage[m.id] = usage;
+  }
+  const partialDownloads: Record<string, number> = {};
+  for (const m of filtered) {
+    const partial = voiceModelManager.getPartialDownloadBytes(m.id);
+    if (partial > 0) partialDownloads[m.id] = partial;
+  }
+
+  res.json({
+    ok: true,
+    storageDir: voiceModelManager.voiceModelsRoot,
+    catalogMeta: voiceModelManager.getCatalogMeta(),
+    piperProbe: probes.find((p) => p.kind === 'tts' && p.id === 'piper') ?? null,
+    models: filtered,
+    agentUsage,
+    partialDownloads,
+    jobs: voiceModelManager.listJobs(),
+  });
+});
+
+app.post('/api/voice/library/refresh', async (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const refreshed = await voiceModelManager.refreshOfficialCatalog();
+  if (!refreshed.ok) {
+    res.status(502).json({
+      ok: false,
+      error: refreshed.error || 'Não foi possível atualizar o catálogo oficial Piper.',
+      catalogMeta: refreshed.meta,
+    });
+    return;
+  }
+  store.addAudit(
+    'Voice',
+    'voice_catalog_refresh',
+    1,
+    'allowed',
+    `Refreshed official Piper voice catalog (${refreshed.addedCount} dynamic entries).`
+  );
+  res.json({
+    ok: true,
+    catalogMeta: refreshed.meta,
+    addedCount: refreshed.addedCount,
+  });
+});
+
+app.get('/api/voice/models/:modelId/details', async (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const check = validateVoiceModelId(req.params.modelId);
+  if (!check.ok) {
+    res.status(400).json({ ok: false, error: check.error });
+    return;
+  }
+  const entry = voiceModelManager.getModelEntry(check.modelId);
+  if (!entry) {
+    res.status(404).json({ ok: false, error: `Modelo desconhecido: ${check.modelId}.` });
+    return;
+  }
+  const state = store.getState();
+  const hardware = getVoiceHardwareSnapshot();
+  const details = voiceModelManager.getModelDetails(check.modelId);
+  const compatibility = await voiceService.getModelCompatibility(check.modelId, hardware.availableRamGb);
+  const affectedAgents = getAgentsUsingModel(check.modelId, state.agents, state.agentVoiceConfigs, state.voiceSettings);
+  res.json({
+    ok: true,
+    entry,
+    details,
+    compatibility,
+    affectedAgents,
+  });
+});
+
+app.get('/api/voice/profiles', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const state = store.getState();
+  const profiles = getAllVoiceProfiles(state.voiceProfiles);
+  const usage: Record<string, Array<{ id: string; name: string }>> = {};
+  for (const p of profiles) {
+    const usedBy = getAgentsUsingProfile(p.id, state.agents, state.agentVoiceConfigs);
+    if (usedBy.length > 0) usage[p.id] = usedBy;
+  }
+  res.json({ ok: true, profiles, usage });
+});
+
+app.post('/api/voice/profiles', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const validated = validateVoiceProfileInput(req.body, { requireName: true });
+  if (!validated.ok) {
+    res.status(400).json({ ok: false, error: validated.error });
+    return;
+  }
+  const now = new Date().toISOString();
+  const profile: VoiceProfile = {
+    id: `profile-${crypto.randomUUID().slice(0, 8)}`,
+    name: validated.value.name!,
+    description: validated.value.description ?? 'Perfil vocal personalizado.',
+    isBuiltin: false,
+    rate: validated.value.rate ?? 1.15,
+    volume: validated.value.volume ?? 1.0,
+    expressiveness: validated.value.expressiveness ?? 0.55,
+    stability: validated.value.stability ?? 0.55,
+    noiseScale: validated.value.noiseScale ?? 0.667,
+    noiseWidth: validated.value.noiseWidth ?? 0.8,
+    sentenceSilence: validated.value.sentenceSilence ?? 0.2,
+    audioProcessing: validated.value.audioProcessing ?? { ...DEFAULT_AUDIO_PROCESSING },
+    createdAt: now,
+    updatedAt: now,
+  };
+  store.update((draft) => {
+    if (!Array.isArray(draft.voiceProfiles)) draft.voiceProfiles = [];
+    draft.voiceProfiles.push(profile);
+  });
+  store.addAudit('Voice', 'voice_profile_create', 1, 'allowed', `Created voice profile "${profile.name}".`);
+  syncClients();
+  res.status(201).json({ ok: true, profile, profiles: getAllVoiceProfiles(store.getState().voiceProfiles) });
+});
+
+app.put('/api/voice/profiles/:id', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const idCheck = validateVoiceProfileId(req.params.id);
+  if (!idCheck.ok) {
+    res.status(400).json({ ok: false, error: idCheck.error });
+    return;
+  }
+  if (isBuiltinVoiceProfile(idCheck.id)) {
+    res.status(403).json({
+      ok: false,
+      error: 'Os presets integrados não podem ser alterados diretamente. Duplique o preset para personalizar.',
+    });
+    return;
+  }
+  const validated = validateVoiceProfileInput(req.body, { requireName: false });
+  if (!validated.ok) {
+    res.status(400).json({ ok: false, error: validated.error });
+    return;
+  }
+  let updated: VoiceProfile | null = null;
+  store.update((draft) => {
+    if (!Array.isArray(draft.voiceProfiles)) draft.voiceProfiles = [];
+    const target = draft.voiceProfiles.find((p) => p.id === idCheck.id);
+    if (!target) return;
+    Object.assign(target, validated.value, { updatedAt: new Date().toISOString() });
+    updated = { ...target };
+  });
+  if (!updated) {
+    res.status(404).json({ ok: false, error: 'Perfil vocal não encontrado.' });
+    return;
+  }
+  syncClients();
+  res.json({ ok: true, profile: updated, profiles: getAllVoiceProfiles(store.getState().voiceProfiles) });
+});
+
+app.delete('/api/voice/profiles/:id', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const idCheck = validateVoiceProfileId(req.params.id);
+  if (!idCheck.ok) {
+    res.status(400).json({ ok: false, error: idCheck.error });
+    return;
+  }
+  if (isBuiltinVoiceProfile(idCheck.id)) {
+    res.status(403).json({ ok: false, error: 'Os presets integrados do Jarvis não podem ser eliminados.' });
+    return;
+  }
+  const state = store.getState();
+  const affectedAgents = getAgentsUsingProfile(idCheck.id, state.agents, state.agentVoiceConfigs);
+  const confirmAgentsInUse = req.body?.confirmAgentsInUse === true || req.query.confirmAgentsInUse === 'true';
+  if (affectedAgents.length > 0 && !confirmAgentsInUse) {
+    res.status(409).json({
+      ok: false,
+      affectedAgents,
+      error: `Este perfil vocal está em utilização por ${affectedAgents.map((a) => a.name).join(', ')}. Confirme para eliminar e repor a referência desses agentes.`,
+    });
+    return;
+  }
+  let removed = false;
+  store.update((draft) => {
+    if (!Array.isArray(draft.voiceProfiles)) draft.voiceProfiles = [];
+    const before = draft.voiceProfiles.length;
+    draft.voiceProfiles = draft.voiceProfiles.filter((p) => p.id !== idCheck.id);
+    removed = draft.voiceProfiles.length < before;
+    if (removed && draft.agentVoiceConfigs) {
+      for (const cfg of Object.values(draft.agentVoiceConfigs)) {
+        if (cfg && cfg.profileId === idCheck.id) {
+          delete cfg.profileId;
+          cfg.updatedAt = new Date().toISOString();
+        }
+      }
+    }
+  });
+  if (!removed) {
+    res.status(404).json({ ok: false, error: 'Perfil vocal não encontrado.' });
+    return;
+  }
+  store.addAudit('Voice', 'voice_profile_delete', 1, 'allowed', `Deleted voice profile ${idCheck.id}.`);
+  syncClients();
+  res.json({ ok: true, deletedId: idCheck.id, profiles: getAllVoiceProfiles(store.getState().voiceProfiles) });
+});
+
+app.get('/api/voice/agents', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const state = store.getState();
+  const configs = state.agentVoiceConfigs ?? {};
+  const allProfiles = getAllVoiceProfiles(state.voiceProfiles);
+  const resolved = state.agents.map((agent) => ({
+    agentId: agent.id,
+    agentName: agent.name,
+    role: agent.role,
+    isCustom: Boolean(agent.isCustom),
+    config: configs[agent.id] ?? null,
+    effective: resolveEffectiveVoiceParams({
+      agentId: agent.id,
+      globalSettings: state.voiceSettings,
+      agentConfig: configs[agent.id] ?? null,
+      profiles: allProfiles,
+      modelInstalled: (modelId) => voiceModelManager.resolveInstalledModel(modelId).installed,
+    }),
+  }));
+  res.json({ ok: true, agents: resolved, configs, profiles: allProfiles });
+});
+
+app.put('/api/voice/agents/:agentId', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const idRes = validateIdentifier(req.params.agentId, 'agent id');
+  if (!idRes.ok) {
+    res.status(400).json({ ok: false, error: idRes.error });
+    return;
+  }
+  const state = store.getState();
+  const agent = state.agents.find((a) => a.id === idRes.value);
+  if (!agent) {
+    res.status(404).json({ ok: false, error: 'Agente não encontrado.' });
+    return;
+  }
+  const validated = validateAgentVoiceConfigInput(req.body);
+  if (!validated.ok) {
+    res.status(400).json({ ok: false, error: validated.error });
+    return;
+  }
+  if (validated.value.profileId) {
+    const allProfiles = getAllVoiceProfiles(state.voiceProfiles);
+    if (!allProfiles.some((p) => p.id === validated.value.profileId)) {
+      res.status(400).json({ ok: false, error: `Perfil vocal "${validated.value.profileId}" não encontrado.` });
+      return;
+    }
+  }
+  if (validated.value.ttsEngine && validated.value.modelId && validated.value.ttsEngine !== 'web-speech' && validated.value.ttsEngine !== 'espeak') {
+    const compat = validateVoiceModelForEngine(
+      validated.value.modelId,
+      validated.value.ttsEngine,
+      'tts',
+      (id) => voiceModelManager.getModelEntry(id)
+    );
+    if (!compat.ok) {
+      res.status(400).json({ ok: false, error: compat.error });
+      return;
+    }
+  }
+
+  let saved: AgentVoiceConfig | null = null;
+  store.update((draft) => {
+    if (!draft.agentVoiceConfigs || typeof draft.agentVoiceConfigs !== 'object') {
+      draft.agentVoiceConfigs = {};
+    }
+    const existing = draft.agentVoiceConfigs[idRes.value];
+    const next: AgentVoiceConfig = {
+      ...(existing ?? { agentId: idRes.value }),
+      ...validated.value,
+      agentId: idRes.value,
+      updatedAt: new Date().toISOString(),
+    };
+    if (req.body?.modelId === null || req.body?.modelId === '') delete next.modelId;
+    if (req.body?.profileId === null || req.body?.profileId === '') delete next.profileId;
+    if (req.body?.fallbackModelId === null || req.body?.fallbackModelId === '') delete next.fallbackModelId;
+    if (req.body?.overrides === null) delete next.overrides;
+    draft.agentVoiceConfigs[idRes.value] = next;
+    saved = next;
+  });
+
+  const nextState = store.getState();
+  const effective = resolveEffectiveVoiceParams({
+    agentId: idRes.value,
+    globalSettings: nextState.voiceSettings,
+    agentConfig: saved,
+    profiles: getAllVoiceProfiles(nextState.voiceProfiles),
+    modelInstalled: (modelId) => voiceModelManager.resolveInstalledModel(modelId).installed,
+  });
+  store.addAudit('Voice', 'agent_voice_update', 1, 'allowed', `Updated voice config for agent "${agent.name}".`);
+  syncClients();
+  res.json({ ok: true, config: saved, effective });
+});
+
+app.delete('/api/voice/agents/:agentId', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const idRes = validateIdentifier(req.params.agentId, 'agent id');
+  if (!idRes.ok) {
+    res.status(400).json({ ok: false, error: idRes.error });
+    return;
+  }
+  store.update((draft) => {
+    if (draft.agentVoiceConfigs && draft.agentVoiceConfigs[idRes.value]) {
+      delete draft.agentVoiceConfigs[idRes.value];
+    }
+  });
+  syncClients();
+  res.json({ ok: true, agentId: idRes.value, resetToGlobal: true });
+});
+
 app.post('/api/voice/models/download', (req: AuthenticatedRequest, res) => {
   if (!requireOwnerOrDesktop(req, res)) return;
   const modelId = typeof req.body?.modelId === 'string' ? req.body.modelId : '';
-  const result = voiceModelManager.startDownload(modelId);
+  const replaceExisting = req.body?.replaceExisting === true;
+  const resume = req.body?.resume !== false;
+  const result = voiceModelManager.startDownload(modelId, { replaceExisting, resume });
   if (!result.ok) {
     res.status(result.statusCode).json({ ok: false, error: result.error });
     return;
@@ -2877,7 +3258,8 @@ app.post('/api/voice/models/download', (req: AuthenticatedRequest, res) => {
 app.post('/api/voice/models/download/cancel', (req: AuthenticatedRequest, res) => {
   if (!requireOwnerOrDesktop(req, res)) return;
   const modelId = typeof req.body?.modelId === 'string' ? req.body.modelId : '';
-  const result = voiceModelManager.cancelDownload(modelId);
+  const preservePartial = req.body?.preservePartial === true;
+  const result = voiceModelManager.cancelDownload(modelId, { preservePartial });
   if (!result.ok) {
     res.status(400).json({ ok: false, error: result.error || 'Identificador inválido.' });
     return;
@@ -2903,14 +3285,24 @@ app.post('/api/voice/models/delete', async (req: AuthenticatedRequest, res) => {
   if (!requireOwnerOrDesktop(req, res)) return;
   const modelId = typeof req.body?.modelId === 'string' ? req.body.modelId : '';
   const confirmed = req.body?.confirmed === true;
+  const confirmAgentsInUse = req.body?.confirmAgentsInUse === true;
   const check = validateVoiceModelId(modelId);
   if (!check.ok) {
     res.status(400).json({ ok: false, error: check.error });
     return;
   }
-  const result = voiceModelManager.deleteModel(check.modelId, confirmed);
+  const state = store.getState();
+  const affectedAgents = getAgentsUsingModel(check.modelId, state.agents, state.agentVoiceConfigs, state.voiceSettings);
+  const result = voiceModelManager.deleteModel(check.modelId, confirmed, {
+    affectedAgents,
+    confirmAgentsInUse,
+  });
   if (!result.ok) {
-    res.status(result.statusCode).json({ ok: false, error: result.error });
+    res.status(result.statusCode).json({
+      ok: false,
+      error: result.error,
+      ...(result.affectedAgents ? { affectedAgents: result.affectedAgents } : {}),
+    });
     return;
   }
   store.addAudit('Voice', 'voice_model_delete', 2, 'allowed', `Deleted local voice model ${result.modelId}.`);
@@ -3024,25 +3416,81 @@ app.post('/api/voice/stt/cancel', (req: AuthenticatedRequest, res) => {
 
 app.post('/api/voice/tts/synthesize', async (req: AuthenticatedRequest, res) => {
   if (!requireOwnerOrDesktop(req, res)) return;
-  const vs = store.getState().voiceSettings;
+  const state = store.getState();
+  const vs = state.voiceSettings;
   const text = typeof req.body?.text === 'string' ? req.body.text : '';
+  const rawAgentId = typeof req.body?.agentId === 'string' && req.body.agentId.trim() ? req.body.agentId.trim() : null;
+  const rawProfileId = typeof req.body?.profileId === 'string' && req.body.profileId.trim() ? req.body.profileId.trim() : null;
+  const rawSpeakerId =
+    typeof req.body?.speakerId === 'number' && Number.isInteger(req.body.speakerId) && req.body.speakerId >= 0
+      ? req.body.speakerId
+      : undefined;
+  const rawAudioProcessing =
+    req.body?.audioProcessing && typeof req.body.audioProcessing === 'object' && !Array.isArray(req.body.audioProcessing)
+      ? sanitizeAudioProcessingConfig(req.body.audioProcessing as Partial<VoiceAudioProcessingConfig>)
+      : undefined;
+
+  let agentConfig: AgentVoiceConfig | null = null;
+  if (rawAgentId) {
+    const idCheck = validateIdentifier(rawAgentId, 'agent id');
+    if (!idCheck.ok) {
+      res.status(400).json({ ok: false, errorCode: 'invalid_agent_id', error: idCheck.error });
+      return;
+    }
+    agentConfig = state.agentVoiceConfigs?.[idCheck.value] ?? null;
+  }
+
+  let effectiveProfileId: string | null = rawProfileId;
+  if (effectiveProfileId) {
+    const pCheck = validateVoiceProfileId(effectiveProfileId);
+    if (!pCheck.ok) {
+      res.status(400).json({ ok: false, errorCode: 'invalid_profile_id', error: pCheck.error });
+      return;
+    }
+    effectiveProfileId = pCheck.id;
+  }
+
+  const useAgentResolver = Boolean(rawAgentId || effectiveProfileId);
+  const resolvedParams = useAgentResolver
+    ? resolveEffectiveVoiceParams({
+        agentId: rawAgentId,
+        globalSettings: vs,
+        agentConfig,
+        profiles: getAllVoiceProfiles(state.voiceProfiles),
+        overrideProfileId: effectiveProfileId,
+        requestOverrides: {
+          ...(typeof req.body?.rate === 'number' ? { rate: req.body.rate } : {}),
+          ...(typeof req.body?.volume === 'number' ? { volume: req.body.volume } : {}),
+          ...(typeof req.body?.noiseScale === 'number' ? { noiseScale: req.body.noiseScale } : {}),
+          ...(typeof req.body?.noiseWidth === 'number' ? { noiseWidth: req.body.noiseWidth } : {}),
+          ...(typeof req.body?.sentenceSilence === 'number' ? { sentenceSilence: req.body.sentenceSilence } : {}),
+          ...(rawSpeakerId !== undefined ? { speakerId: rawSpeakerId } : {}),
+          ...(rawAudioProcessing ? { audioProcessing: rawAudioProcessing } : {}),
+        },
+        modelInstalled: (mId) => voiceModelManager.resolveInstalledModel(mId).installed,
+      })
+    : null;
+
   const engineId = (['web-speech', 'piper', 'chatterbox-local', 'espeak'].includes(req.body?.engineId)
     ? req.body.engineId
-    : vs.ttsEngine || 'web-speech') as TtsEngineId;
+    : resolvedParams?.engineId || vs.ttsEngine || 'web-speech') as TtsEngineId;
   const language = (typeof req.body?.language === 'string' && (STT_REQUEST_LANGUAGES as readonly string[]).includes(req.body.language)
     ? req.body.language
-    : vs.language || 'pt-PT') as VoiceLanguageCode;
+    : resolvedParams?.language || vs.language || 'pt-PT') as VoiceLanguageCode;
   const defaultModelForEngine =
     engineId === 'piper'
       ? getDefaultTtsModelForLanguage(language)
       : engineId === 'chatterbox-local'
         ? 'chatterbox-multilingual-local'
         : 'default';
+  const modelResolver = (id: string) => voiceModelManager.getModelEntry(id);
   const modelId = typeof req.body?.modelId === 'string' && req.body.modelId.trim()
     ? req.body.modelId.trim()
-    : vs.ttsModelId && validateVoiceModelForEngine(vs.ttsModelId, engineId, 'tts').ok
-      ? vs.ttsModelId
-      : defaultModelForEngine;
+    : resolvedParams?.modelId && validateVoiceModelForEngine(resolvedParams.modelId, engineId, 'tts', modelResolver).ok
+      ? resolvedParams.modelId
+      : vs.ttsModelId && validateVoiceModelForEngine(vs.ttsModelId, engineId, 'tts', modelResolver).ok
+        ? vs.ttsModelId
+        : defaultModelForEngine;
   const endpointRaw = typeof req.body?.chatterboxEndpoint === 'string'
     ? req.body.chatterboxEndpoint
     : vs.chatterboxEndpoint || '';
@@ -3074,12 +3522,29 @@ app.post('/api/voice/tts/synthesize', async (req: AuthenticatedRequest, res) => 
     modelId,
     language,
     voiceName: vs.voiceName,
-    rate: typeof req.body?.rate === 'number' ? req.body.rate : vs.rate,
+    rate: typeof req.body?.rate === 'number' ? req.body.rate : resolvedParams?.rate ?? vs.rate,
     pitch: typeof req.body?.pitch === 'number' ? req.body.pitch : vs.pitch,
-    expressiveness: typeof req.body?.expressiveness === 'number' ? req.body.expressiveness : vs.ttsExpressiveness,
-    noiseScale: typeof req.body?.noiseScale === 'number' ? req.body.noiseScale : vs.piperNoiseScale,
-    noiseWidth: typeof req.body?.noiseWidth === 'number' ? req.body.noiseWidth : vs.piperNoiseWidth,
-    sentenceSilence: typeof req.body?.sentenceSilence === 'number' ? req.body.sentenceSilence : vs.piperSentenceSilence,
+    expressiveness:
+      typeof req.body?.expressiveness === 'number'
+        ? req.body.expressiveness
+        : resolvedParams?.expressiveness ?? vs.ttsExpressiveness,
+    noiseScale:
+      typeof req.body?.noiseScale === 'number'
+        ? req.body.noiseScale
+        : resolvedParams?.noiseScale ?? vs.piperNoiseScale,
+    noiseWidth:
+      typeof req.body?.noiseWidth === 'number'
+        ? req.body.noiseWidth
+        : resolvedParams?.noiseWidth ?? vs.piperNoiseWidth,
+    sentenceSilence:
+      typeof req.body?.sentenceSilence === 'number'
+        ? req.body.sentenceSilence
+        : resolvedParams?.sentenceSilence ?? vs.piperSentenceSilence,
+    speakerId: rawSpeakerId ?? resolvedParams?.speakerId ?? null,
+    volume: typeof req.body?.volume === 'number' ? req.body.volume : resolvedParams?.volume ?? vs.ttsVolume,
+    audioProcessing: rawAudioProcessing ?? resolvedParams?.audioProcessing ?? null,
+    agentId: rawAgentId,
+    profileId: resolvedParams?.profileId ?? effectiveProfileId,
     disableTextNormalization: req.body?.disableTextNormalization === true,
     useCpuFallback: Boolean(req.body?.useCpuFallback ?? vs.ttsUseCpuFallback),
     chatterboxEndpoint: endpointRaw,
@@ -3105,6 +3570,7 @@ app.post('/api/voice/tts/synthesize', async (req: AuthenticatedRequest, res) => 
       mode: 'renderer',
       engineId: result.engineId,
       modelId: result.modelId,
+      ...(resolvedParams?.usedFallback ? { usedFallback: true, warning: resolvedParams.warning } : {}),
     });
     return;
   }
@@ -3117,6 +3583,11 @@ app.post('/api/voice/tts/synthesize', async (req: AuthenticatedRequest, res) => 
     mimeType: result.mimeType || 'audio/wav',
     audioBase64: result.audioBuffer ? result.audioBuffer.toString('base64') : '',
     durationMs: result.durationMs,
+    ...(result.agentId ? { agentId: result.agentId } : {}),
+    ...(result.profileId ? { profileId: result.profileId } : {}),
+    ...(result.speakerId !== undefined && result.speakerId !== null ? { speakerId: result.speakerId } : {}),
+    ...(result.dspApplied ? { dspApplied: true } : {}),
+    ...(resolvedParams?.usedFallback ? { usedFallback: true, warning: resolvedParams.warning } : {}),
     ...(result.notice ? { notice: result.notice } : {}),
   });
 });
@@ -3887,6 +4358,36 @@ app.put('/api/agents/:id', (req: AuthenticatedRequest, res) => {
   }
   syncClients();
   res.json(updated);
+});
+
+app.delete('/api/agents/:id', (req: AuthenticatedRequest, res) => {
+  if (!requireOwnerOrDesktop(req, res)) return;
+  const idRes = validateIdentifier(req.params.id, 'agent id');
+  if (!idRes.ok) {
+    res.status(400).json({ error: idRes.error });
+    return;
+  }
+  const state = store.getState();
+  const target = state.agents.find((a) => a.id === idRes.value);
+  if (!target) {
+    res.status(404).json({ error: 'Agent not found.' });
+    return;
+  }
+  if (!target.isCustom) {
+    res.status(403).json({ error: 'Built-in Jarvis agents cannot be deleted.' });
+    return;
+  }
+  // Strictly remove only the agent and its own voice binding — NEVER delete shared voice models or profiles.
+  store.update((draft) => {
+    draft.agents = draft.agents.filter((a) => a.id !== idRes.value);
+    if (draft.agentVoiceConfigs && draft.agentVoiceConfigs[idRes.value]) {
+      delete draft.agentVoiceConfigs[idRes.value];
+    }
+  });
+  executionControl.cancelOperationsForActor(idRes.value, 'Agent was deleted by user.');
+  store.addAudit('Agent Workspace', 'delete_agent', 1, 'allowed', `Deleted custom agent "${target.name}". Shared voice models preserved.`);
+  syncClients();
+  res.json({ ok: true, deletedId: idRes.value, sharedModelsPreserved: true });
 });
 
 app.post('/api/agents/:id/run', async (req: AuthenticatedRequest, res) => {

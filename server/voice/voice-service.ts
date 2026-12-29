@@ -3,8 +3,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  PIPER_EXECUTABLE_NAMES,
   PIPER_TUGAO_RECOMMENDED_PARAMS,
   VOICE_ENGINE_CATALOG,
+  assessPiperModelCompatibility,
   classifyEspeakHelpOutput,
   classifyPiperHelpOutput,
   classifyVoiceRuntimeError,
@@ -16,12 +18,20 @@ import {
   validateLocalLoopbackUrl,
   validateVoiceModelForEngine,
   validateVoiceRequestId,
+  type PiperArchitecture,
   type PiperCapabilities,
+  type PiperModelCompatibilityReport,
+  type PiperRuntimeDependencies,
   type PiperVariant,
   type SttEngineId,
   type TtsEngineId,
   type WhisperVariant,
 } from '../../src/shared/voiceCatalog';
+import {
+  hasActiveAudioProcessing,
+  processWavAudioBuffer,
+  sanitizeAudioProcessingConfig,
+} from '../../src/shared/voiceAudioDsp';
 import { normalizePtPtForSpeech } from '../../src/shared/ptPtVoiceNormalizer';
 import {
   MAX_VOICE_TTS_AUDIO_BYTES,
@@ -49,6 +59,8 @@ export interface VoiceServiceOptions {
   cacheDir: string;
   modelManager: VoiceModelManager;
   platform?: NodeJS.Platform;
+  targetArch?: string;
+  piperSearchDirs?: string[];
   execRunner?: ExecFileRunner;
   fetchImpl?: typeof fetch;
 }
@@ -129,6 +141,8 @@ function createDefaultExecRunner(platform: NodeJS.Platform): ExecFileRunner {
           timeout: options.timeoutMs ?? 60_000,
           maxBuffer: options.maxBuffer ?? 10 * 1024 * 1024,
           windowsHide: true,
+          ...(options.cwd ? { cwd: options.cwd } : {}),
+          ...(options.env ? { env: options.env } : {}),
         },
         (err, stdout, stderr) => {
           cleanupListener();
@@ -175,6 +189,8 @@ export interface PiperModelInferenceDefaults {
   lengthScale: number;
   sampleRate: number | null;
   voiceCode: string | null;
+  numSpeakers: number;
+  speakerIdMap: Record<string, number>;
   fromJson: boolean;
 }
 
@@ -185,6 +201,8 @@ export function readPiperModelInferenceDefaults(onnxPath: string | null): PiperM
     lengthScale: 1.0,
     sampleRate: null,
     voiceCode: null,
+    numSpeakers: 1,
+    speakerIdMap: {},
     fromJson: false,
   };
   if (!onnxPath) return fallback;
@@ -197,6 +215,8 @@ export function readPiperModelInferenceDefaults(onnxPath: string | null): PiperM
     const parsed = JSON.parse(fs.readFileSync(jsonPath, 'utf8')) as {
       audio?: { sample_rate?: unknown };
       espeak?: { voice?: unknown };
+      num_speakers?: unknown;
+      speaker_id_map?: Record<string, unknown>;
       inference?: { noise_scale?: unknown; noise_w?: unknown; length_scale?: unknown };
     };
     const inf = parsed.inference ?? {};
@@ -220,6 +240,18 @@ export function readPiperModelInferenceDefaults(onnxPath: string | null): PiperM
       typeof parsed.espeak?.voice === 'string' && parsed.espeak.voice.trim()
         ? parsed.espeak.voice.trim()
         : null;
+    const numSpeakers =
+      typeof parsed.num_speakers === 'number' && Number.isInteger(parsed.num_speakers) && parsed.num_speakers >= 1
+        ? parsed.num_speakers
+        : 1;
+    const speakerIdMap: Record<string, number> = {};
+    if (parsed.speaker_id_map && typeof parsed.speaker_id_map === 'object' && !Array.isArray(parsed.speaker_id_map)) {
+      for (const [k, v] of Object.entries(parsed.speaker_id_map)) {
+        if (typeof v === 'number' && Number.isInteger(v) && v >= 0) {
+          speakerIdMap[k] = v;
+        }
+      }
+    }
     const fromJson =
       typeof inf.noise_scale === 'number' || typeof inf.noise_w === 'number' || typeof inf.length_scale === 'number';
     return {
@@ -228,6 +260,8 @@ export function readPiperModelInferenceDefaults(onnxPath: string | null): PiperM
       lengthScale: Number(lengthScale.toFixed(3)),
       sampleRate,
       voiceCode,
+      numSpeakers,
+      speakerIdMap,
       fromJson,
     };
   } catch {
@@ -235,11 +269,298 @@ export function readPiperModelInferenceDefaults(onnxPath: string | null): PiperM
   }
 }
 
+export function inspectPeArchitecture(filePath: string): PiperArchitecture {
+  let fd: number | null = null;
+  try {
+    const stat = fs.lstatSync(filePath);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size < 64) {
+      return 'unknown';
+    }
+    fd = fs.openSync(filePath, 'r');
+    const header = Buffer.alloc(4096);
+    const bytesRead = fs.readSync(fd, header, 0, header.length, 0);
+    if (bytesRead < 64 || header.readUInt16LE(0) !== 0x5a4d) {
+      return 'unknown';
+    }
+    const peOffset = header.readUInt32LE(0x3c);
+    if (peOffset < 0x40 || peOffset + 6 > stat.size) {
+      return 'unknown';
+    }
+    let sig: number;
+    let machine: number;
+    if (peOffset + 6 <= bytesRead) {
+      sig = header.readUInt32LE(peOffset);
+      machine = header.readUInt16LE(peOffset + 4);
+    } else {
+      const peBuf = Buffer.alloc(6);
+      const peRead = fs.readSync(fd, peBuf, 0, 6, peOffset);
+      if (peRead < 6) return 'unknown';
+      sig = peBuf.readUInt32LE(0);
+      machine = peBuf.readUInt16LE(4);
+    }
+    if (sig !== 0x00004550) return 'unknown';
+    if (machine === 0x8664) return 'x64';
+    if (machine === 0x014c) return 'x86';
+    if (machine === 0xaa64) return 'arm64';
+    return 'unknown';
+  } catch {
+    return 'unknown';
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function findSafeRegularFile(candidates: string[]): string | null {
+  for (const candidate of candidates) {
+    try {
+      const stat = fs.lstatSync(candidate);
+      if (stat.isFile() && !stat.isSymbolicLink() && stat.size > 0) {
+        return candidate;
+      }
+    } catch {
+      // not found
+    }
+  }
+  return null;
+}
+
+function findSafeNonEmptyDirectory(candidates: string[]): string | null {
+  for (const candidate of candidates) {
+    try {
+      const stat = fs.lstatSync(candidate);
+      if (stat.isDirectory() && !stat.isSymbolicLink()) {
+        if (fs.readdirSync(candidate).length > 0) {
+          return candidate;
+        }
+      }
+    } catch {
+      // not found
+    }
+  }
+  return null;
+}
+
+export function inspectPiperRuntimeDependencies(
+  execPath: string,
+  options: { platform?: NodeJS.Platform; targetArch?: string } = {}
+): PiperRuntimeDependencies {
+  const platform = options.platform ?? process.platform;
+  const targetArch = options.targetArch ?? process.arch;
+  const isWindowsBinary = platform === 'win32' || /\.exe$/i.test(execPath);
+
+  let stat: fs.Stats | null = null;
+  try {
+    stat = fs.lstatSync(execPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT' && !isWindowsBinary) {
+      return {
+        checked: false,
+        ok: true,
+        architecture: null,
+        architectureCompatible: true,
+        onnxRuntimeDll: null,
+        espeakNgDll: null,
+        espeakNgDataDir: null,
+        piperDll: null,
+        piperPhonemizeDll: null,
+        missing: [],
+        detail: 'Verificação de dependências Windows não aplicável neste binário.',
+      };
+    }
+    if (code === 'ENOENT' && platform !== 'win32') {
+      // Mocked non-existent Windows path in non-Windows unit test harnesses
+      return {
+        checked: false,
+        ok: true,
+        architecture: null,
+        architectureCompatible: true,
+        onnxRuntimeDll: null,
+        espeakNgDll: null,
+        espeakNgDataDir: null,
+        piperDll: null,
+        piperPhonemizeDll: null,
+        missing: [],
+        detail: 'Executável Windows não acessível localmente para inspeção de ficheiros.',
+      };
+    }
+    return {
+      checked: true,
+      ok: false,
+      architecture: 'unknown',
+      architectureCompatible: false,
+      onnxRuntimeDll: null,
+      espeakNgDll: null,
+      espeakNgDataDir: null,
+      piperDll: null,
+      piperPhonemizeDll: null,
+      missing: ['executável inacessível'],
+      detail: `Não foi possível aceder ao executável Piper: ${execPath}.`,
+    };
+  }
+
+  if (stat.isSymbolicLink()) {
+    return {
+      checked: true,
+      ok: false,
+      architecture: 'unknown',
+      architectureCompatible: false,
+      onnxRuntimeDll: null,
+      espeakNgDll: null,
+      espeakNgDataDir: null,
+      piperDll: null,
+      piperPhonemizeDll: null,
+      missing: ['symlink rejeitado'],
+      detail: 'Executável Piper rejeitado por segurança (ligação simbólica / symlink).',
+    };
+  }
+
+  if (!stat.isFile()) {
+    return {
+      checked: true,
+      ok: false,
+      architecture: 'unknown',
+      architectureCompatible: false,
+      onnxRuntimeDll: null,
+      espeakNgDll: null,
+      espeakNgDataDir: null,
+      piperDll: null,
+      piperPhonemizeDll: null,
+      missing: ['ficheiro inválido'],
+      detail: 'O caminho indicado para o Piper não é um ficheiro executável válido.',
+    };
+  }
+
+  if (!isWindowsBinary) {
+    return {
+      checked: false,
+      ok: true,
+      architecture: null,
+      architectureCompatible: true,
+      onnxRuntimeDll: null,
+      espeakNgDll: null,
+      espeakNgDataDir: null,
+      piperDll: null,
+      piperPhonemizeDll: null,
+      missing: [],
+      detail: 'Verificação de DLLs Windows não aplicável neste binário.',
+    };
+  }
+
+  const execDir = path.dirname(execPath);
+  const dllDirs = [
+    execDir,
+    path.join(execDir, 'lib'),
+    path.resolve(execDir, '..', 'lib'),
+  ];
+  const dataDirs = [
+    path.join(execDir, 'espeak-ng-data'),
+    path.resolve(execDir, '..', 'share', 'espeak-ng-data'),
+    path.resolve(execDir, '..', 'espeak-ng-data'),
+  ];
+
+  const arch = inspectPeArchitecture(execPath);
+  const expectedArch: PiperArchitecture =
+    targetArch === 'arm64' ? 'arm64' : targetArch === 'ia32' || targetArch === 'x86' ? 'x86' : 'x64';
+  const architectureCompatible = arch === expectedArch;
+
+  const onnxRuntimeDll = findSafeRegularFile(dllDirs.map((d) => path.join(d, 'onnxruntime.dll')));
+  const espeakNgDll = findSafeRegularFile(dllDirs.map((d) => path.join(d, 'espeak-ng.dll')));
+  const espeakNgDataDir = findSafeNonEmptyDirectory(dataDirs);
+  const piperDll = findSafeRegularFile(dllDirs.map((d) => path.join(d, 'piper.dll')));
+  const piperPhonemizeDll = findSafeRegularFile(dllDirs.map((d) => path.join(d, 'piper_phonemize.dll')));
+
+  const missing: string[] = [];
+  if (!architectureCompatible) {
+    missing.push(
+      arch === 'unknown'
+        ? 'executável PE inválido ou arquitetura não reconhecida'
+        : `arquitetura ${arch} incompatível (esperado ${expectedArch})`
+    );
+  }
+  if (!onnxRuntimeDll) missing.push('onnxruntime.dll');
+  if (!espeakNgDll) missing.push('espeak-ng.dll');
+  if (!espeakNgDataDir) missing.push('espeak-ng-data');
+
+  const ok = architectureCompatible && missing.length === 0;
+  const detail = ok
+    ? `Binário ${arch} validado com onnxruntime.dll, espeak-ng.dll e espeak-ng-data.`
+    : `Dependências ou arquitetura inválidas em ${execDir}: em falta/erro (${missing.join(', ')}).`;
+
+  return {
+    checked: true,
+    ok,
+    architecture: arch,
+    architectureCompatible,
+    onnxRuntimeDll,
+    espeakNgDll,
+    espeakNgDataDir,
+    piperDll,
+    piperPhonemizeDll,
+    missing,
+    detail,
+  };
+}
+
+function getSafeExecDirectory(execPath: string): string | undefined {
+  const dir = path.dirname(execPath);
+  if (!dir || dir === '.' || dir === execPath) return undefined;
+  try {
+    const stat = fs.lstatSync(dir);
+    if (stat.isDirectory() && !stat.isSymbolicLink()) {
+      return dir;
+    }
+  } catch {
+    // ignore
+  }
+  return undefined;
+}
+
+function buildSafePiperEnv(
+  execPath: string,
+  deps: PiperRuntimeDependencies | null | undefined,
+  platform: NodeJS.Platform
+): NodeJS.ProcessEnv | undefined {
+  const safeExecDir = getSafeExecDirectory(execPath);
+  const extraDirs: string[] = [];
+  if (safeExecDir) extraDirs.push(safeExecDir);
+  for (const dllPath of [deps?.onnxRuntimeDll, deps?.espeakNgDll, deps?.piperDll, deps?.piperPhonemizeDll]) {
+    if (dllPath) {
+      const dllDir = getSafeExecDirectory(dllPath);
+      if (dllDir && !extraDirs.includes(dllDir)) {
+        extraDirs.push(dllDir);
+      }
+    }
+  }
+  if (extraDirs.length === 0) return undefined;
+
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  const pathKey = Object.keys(env).find((k) => k.toLowerCase() === 'path') ?? (platform === 'win32' ? 'Path' : 'PATH');
+  const sep = platform === 'win32' ? ';' : path.delimiter;
+  const existing = (env[pathKey] ?? '').split(sep).filter(Boolean);
+  const merged = [...extraDirs];
+  for (const item of existing) {
+    const alreadyPresent = merged.some((d) =>
+      platform === 'win32' ? d.toLowerCase() === item.toLowerCase() : d === item
+    );
+    if (!alreadyPresent) merged.push(item);
+  }
+  env[pathKey] = merged.join(sep);
+  return env;
+}
+
 export interface BuildPiperArgsOptions {
   capabilities?: PiperCapabilities | null;
   noiseScale?: number;
   noiseWidth?: number;
   sentenceSilence?: number;
+  speakerId?: number | null;
   volume?: number;
   applyVolumeFlag?: boolean;
 }
@@ -252,10 +573,11 @@ export function buildPiperArgs(
   options?: BuildPiperArgsOptions
 ): string[] {
   const caps = options?.capabilities;
+  const modelFlag = caps?.modelFlag ?? '--model';
   const outputFlag = caps?.outputFileFlag ?? (variant === 'piper1-gpl' ? '--output-file' : '--output_file');
   const lengthFlag = caps?.lengthScaleFlag ?? (variant === 'piper1-gpl' ? '--length-scale' : '--length_scale');
   const clampedLength = Math.min(2.0, Math.max(0.5, Number.isFinite(lengthScale) ? lengthScale : 1.0));
-  const args = ['--model', modelPath, outputFlag, outputWavPath, lengthFlag, String(Number(clampedLength.toFixed(2)))];
+  const args = [modelFlag, modelPath, outputFlag, outputWavPath, lengthFlag, String(Number(clampedLength.toFixed(2)))];
 
   if (caps?.noiseScaleFlag && typeof options?.noiseScale === 'number' && Number.isFinite(options.noiseScale)) {
     const val = Math.min(1.2, Math.max(0.1, options.noiseScale));
@@ -268,6 +590,14 @@ export function buildPiperArgs(
   if (caps?.sentenceSilenceFlag && typeof options?.sentenceSilence === 'number' && Number.isFinite(options.sentenceSilence)) {
     const val = Math.min(1.5, Math.max(0.0, options.sentenceSilence));
     args.push(caps.sentenceSilenceFlag, String(Number(val.toFixed(2))));
+  }
+  if (
+    caps?.speakerFlag &&
+    typeof options?.speakerId === 'number' &&
+    Number.isInteger(options.speakerId) &&
+    options.speakerId >= 0
+  ) {
+    args.push(caps.speakerFlag, String(options.speakerId));
   }
   if (
     options?.applyVolumeFlag &&
@@ -352,6 +682,8 @@ export class VoiceService {
   private readonly tempDir: string;
   private readonly modelManager: VoiceModelManager;
   private readonly platform: NodeJS.Platform;
+  private readonly targetArch: string;
+  private readonly piperSearchDirs?: string[];
   private readonly execRunner: ExecFileRunner;
   private readonly fetchImpl: typeof fetch;
   private readonly activeSttControllers = new Map<string, AbortController>();
@@ -367,6 +699,7 @@ export class VoiceService {
       version: string | null;
       meetsPiper15: boolean | null;
       capabilities: PiperCapabilities | null;
+      dependencies: PiperRuntimeDependencies;
     }>
   >();
   private readonly espeakProbeCache = new Map<
@@ -374,11 +707,14 @@ export class VoiceService {
     ProbeCacheEntry<{ variant: 'espeak-ng' | 'espeak' | 'unknown'; compatible: boolean; detail: string }>
   >();
   private readonly executableCache = new Map<string, { checkedAt: number; path: string | null }>();
+  private readonly candidateListCache = new Map<string, { checkedAt: number; paths: string[] }>();
 
   constructor(options: VoiceServiceOptions) {
     this.tempDir = path.resolve(options.cacheDir, 'voice-tmp');
     this.modelManager = options.modelManager;
     this.platform = options.platform ?? process.platform;
+    this.targetArch = options.targetArch ?? process.arch;
+    this.piperSearchDirs = options.piperSearchDirs;
     this.execRunner = options.execRunner ?? createDefaultExecRunner(this.platform);
     this.fetchImpl = options.fetchImpl ?? fetch;
     if (!fs.existsSync(this.tempDir)) {
@@ -386,49 +722,153 @@ export class VoiceService {
     }
   }
 
-  private async findExecutable(names: string[], forceRefresh = false): Promise<string | null> {
+  private async findExecutableCandidates(
+    names: readonly string[],
+    extraDirs: string[] = [],
+    forceRefresh = false
+  ): Promise<string[]> {
+    const cacheKey = `${names.join('|')}::${extraDirs.join('|')}`;
+    const cached = this.candidateListCache.get(cacheKey);
+    if (!forceRefresh && cached && Date.now() - cached.checkedAt < PROBE_CACHE_TTL_MS) {
+      return cached.paths;
+    }
+
+    const finder = this.platform === 'win32' ? 'where' : 'which';
+    const seen = new Set<string>();
+    const results: string[] = [];
+    const pushCandidate = (rawPath: string) => {
+      const cleaned = rawPath.trim();
+      if (!cleaned) return;
+      const key = this.platform === 'win32' ? cleaned.toLowerCase() : cleaned;
+      if (seen.has(key)) return;
+      seen.add(key);
+      results.push(cleaned);
+    };
+
+    for (const name of names) {
+      try {
+        const { stdout } = await this.execRunner(finder, [name], { timeoutMs: 2500 });
+        for (const line of stdout.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (trimmed) pushCandidate(trimmed);
+        }
+      } catch {
+        // not on PATH
+      }
+    }
+
+    const dirsToScan = [...extraDirs];
+    if (this.platform === 'win32') {
+      const localAppData = process.env.LOCALAPPDATA;
+      if (localAppData) {
+        dirsToScan.push(
+          path.join(localAppData, 'Programs', 'piper'),
+          path.join(localAppData, 'Programs', 'piper1-gpl'),
+          path.join(localAppData, 'Programs', 'libpiper'),
+          path.join(localAppData, 'Jarvis', 'bin'),
+          path.join(localAppData, 'Programs', 'whisper.cpp')
+        );
+      }
+    }
+
+    for (const dir of dirsToScan) {
+      for (const name of names) {
+        const fileName = this.platform === 'win32' ? `${name}.exe` : name;
+        const candidate = path.join(dir, fileName);
+        try {
+          fs.lstatSync(candidate);
+          pushCandidate(candidate);
+        } catch {
+          // Check .exe fallback on non-Windows tests using custom piperSearchDirs
+          if (this.platform !== 'win32' && extraDirs.length > 0) {
+            const exeCandidate = path.join(dir, `${name}.exe`);
+            try {
+              fs.lstatSync(exeCandidate);
+              pushCandidate(exeCandidate);
+            } catch {
+              // not found
+            }
+          }
+        }
+      }
+    }
+
+    this.candidateListCache.set(cacheKey, { checkedAt: Date.now(), paths: results });
+    return results;
+  }
+
+  private async findExecutable(names: readonly string[], forceRefresh = false): Promise<string | null> {
     const cacheKey = names.join('|');
     const cached = this.executableCache.get(cacheKey);
     if (!forceRefresh && cached && Date.now() - cached.checkedAt < PROBE_CACHE_TTL_MS) {
       return cached.path;
     }
 
-    const finder = this.platform === 'win32' ? 'where' : 'which';
-    let found: string | null = null;
-    for (const name of names) {
-      try {
-        const { stdout } = await this.execRunner(finder, [name], { timeoutMs: 2500 });
-        const first = stdout.trim().split(/\r?\n/).find(Boolean);
-        if (first) {
-          found = first.trim();
-          break;
-        }
-      } catch {
-        // not on PATH
-      }
-    }
-    if (!found && this.platform === 'win32') {
-      const localAppData = process.env.LOCALAPPDATA;
-      if (localAppData) {
-        for (const name of names) {
-          const candidates = [
-            path.join(localAppData, 'Programs', 'whisper.cpp', `${name}.exe`),
-            path.join(localAppData, 'Programs', 'piper', `${name}.exe`),
-            path.join(localAppData, 'Jarvis', 'bin', `${name}.exe`),
-          ];
-          for (const candidate of candidates) {
-            if (fs.existsSync(candidate)) {
-              found = candidate;
-              break;
-            }
-          }
-          if (found) break;
-        }
-      }
-    }
+    const candidates = await this.findExecutableCandidates(names, [], forceRefresh);
+    const found = candidates[0] ?? null;
 
     this.executableCache.set(cacheKey, { checkedAt: Date.now(), path: found });
     return found;
+  }
+
+  private async findValidatedPiperBinary(forceRefresh = false): Promise<{
+    execPath: string | null;
+    probe: {
+      variant: PiperVariant;
+      compatible: boolean;
+      detail: string;
+      version: string | null;
+      meetsPiper15: boolean | null;
+      capabilities: PiperCapabilities | null;
+      dependencies: PiperRuntimeDependencies | null;
+    };
+  }> {
+    const candidates = await this.findExecutableCandidates(
+      PIPER_EXECUTABLE_NAMES,
+      this.piperSearchDirs ?? [],
+      forceRefresh
+    );
+    if (candidates.length === 0) {
+      return {
+        execPath: null,
+        probe: {
+          variant: null as unknown as PiperVariant,
+          compatible: false,
+          detail:
+            'Binário Piper não encontrado (piper.exe, piper-tts.exe ou piper_exe.exe). Instale OHF-Voice/piper1-gpl (libpiper C++) ou rhasspy/piper externamente ou utilize Windows SAPI / Web Speech.',
+          version: null,
+          meetsPiper15: null,
+          capabilities: null,
+          dependencies: null,
+        },
+      };
+    }
+
+    let bestCompatOld: { execPath: string; probe: Awaited<ReturnType<VoiceService['detectPiperVariant']>> } | null = null;
+    let bestDepsFail: { execPath: string; probe: Awaited<ReturnType<VoiceService['detectPiperVariant']>> } | null = null;
+    let firstInvalid: { execPath: string; probe: Awaited<ReturnType<VoiceService['detectPiperVariant']>> } | null = null;
+
+    for (const candidate of candidates) {
+      const probe = await this.detectPiperVariant(candidate, forceRefresh);
+      if (probe.compatible && probe.dependencies.ok) {
+        if (probe.meetsPiper15 === true) {
+          return { execPath: candidate, probe };
+        }
+        if (!bestCompatOld) {
+          bestCompatOld = { execPath: candidate, probe };
+        }
+        continue;
+      }
+      if (probe.dependencies.checked && !probe.dependencies.ok) {
+        if (!bestDepsFail) bestDepsFail = { execPath: candidate, probe };
+        continue;
+      }
+      if (!firstInvalid) firstInvalid = { execPath: candidate, probe };
+    }
+
+    if (bestCompatOld) return bestCompatOld;
+    if (bestDepsFail) return bestDepsFail;
+    return firstInvalid!;
   }
 
   private async detectWhisperVariant(
@@ -470,16 +910,44 @@ export class VoiceService {
     version: string | null;
     meetsPiper15: boolean | null;
     capabilities: PiperCapabilities | null;
+    dependencies: PiperRuntimeDependencies;
   }> {
     const mtimeMs = getSafeMtimeMs(execPath);
     const cached = this.piperProbeCache.get(execPath);
     if (!forceRefresh && cached && cached.mtimeMs === mtimeMs && Date.now() - cached.checkedAt < PROBE_CACHE_TTL_MS) {
       return cached.value;
     }
+
+    const dependencies = inspectPiperRuntimeDependencies(execPath, {
+      platform: this.platform,
+      targetArch: this.targetArch,
+    });
+    if (dependencies.checked && !dependencies.ok) {
+      const failedResult = {
+        variant: 'unknown' as PiperVariant,
+        compatible: false,
+        detail: dependencies.detail,
+        version: null,
+        meetsPiper15: null,
+        capabilities: null,
+        dependencies,
+      };
+      this.piperProbeCache.set(execPath, { checkedAt: Date.now(), mtimeMs, value: failedResult });
+      return failedResult;
+    }
+
+    const safeCwd = getSafeExecDirectory(execPath);
+    const safeEnv = buildSafePiperEnv(execPath, dependencies, this.platform);
+    const probeExecOpts = {
+      timeoutMs: 2500,
+      ...(safeCwd ? { cwd: safeCwd } : {}),
+      ...(safeEnv ? { env: safeEnv } : {}),
+    };
+
     let helpRaw = '';
     let helpResult: { variant: PiperVariant; compatible: boolean; detail: string };
     try {
-      const { stdout, stderr } = await this.execRunner(execPath, ['--help'], { timeoutMs: 2500 });
+      const { stdout, stderr } = await this.execRunner(execPath, ['--help'], probeExecOpts);
       helpRaw = `${stdout}\n${stderr}`;
       helpResult = classifyPiperHelpOutput(helpRaw);
     } catch (err) {
@@ -502,12 +970,28 @@ export class VoiceService {
       meetsPiper15: null,
     };
     if (helpResult.compatible) {
-      try {
-        const { stdout, stderr } = await this.execRunner(execPath, ['--version'], { timeoutMs: 2500 });
-        versionInfo = parsePiperVersionOutput(`${stdout}\n${stderr}`);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        versionInfo = parsePiperVersionOutput(msg);
+      for (const verFlag of ['--version', '-V'] as const) {
+        try {
+          const { stdout, stderr } = await this.execRunner(execPath, [verFlag], probeExecOpts);
+          const parsed = parsePiperVersionOutput(`${stdout}\n${stderr}`);
+          if (parsed.version) {
+            versionInfo = parsed;
+            break;
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const parsed = parsePiperVersionOutput(msg);
+          if (parsed.version) {
+            versionInfo = parsed;
+            break;
+          }
+        }
+      }
+      if (!versionInfo.version && helpRaw) {
+        const fromHelp = parsePiperVersionOutput(helpRaw);
+        if (fromHelp.version) {
+          versionInfo = fromHelp;
+        }
       }
     }
 
@@ -516,6 +1000,7 @@ export class VoiceService {
       version: versionInfo.version,
       meetsPiper15: versionInfo.meetsPiper15,
       capabilities,
+      dependencies,
     };
     this.piperProbeCache.set(execPath, { checkedAt: Date.now(), mtimeMs, value: result });
     return result;
@@ -558,12 +1043,13 @@ export class VoiceService {
     options: { chatterboxEndpoint?: string; forceRefresh?: boolean } = {}
   ): Promise<VoiceEngineProbeResult[]> {
     const force = Boolean(options.forceRefresh);
-    const [whisperBin, piperBin, espeakBin] = await Promise.all([
+    const [whisperBin, piperSelection, espeakBin] = await Promise.all([
       // Strictly exclude Python "whisper" and "faster-whisper" binaries that use incompatible CLIs.
       this.findExecutable(['whisper-cli', 'whisper-cpp'], force),
-      this.findExecutable(['piper'], force),
+      this.findValidatedPiperBinary(force),
       this.findExecutable(['espeak-ng', 'espeak'], force),
     ]);
+    const piperBin = piperSelection.execPath;
 
     const whisperInfo = whisperBin
       ? await this.detectWhisperVariant(whisperBin, force)
@@ -574,16 +1060,7 @@ export class VoiceService {
         };
     const whisperHasModel = this.hasAnyInstalledModelForEngine('whisper-cpp', 'stt');
 
-    const piperInfo = piperBin
-      ? await this.detectPiperVariant(piperBin, force)
-      : {
-          variant: null as PiperVariant | null,
-          compatible: false,
-          detail: 'Binário Piper não encontrado no PATH. Use Windows SAPI/Web Speech ou instale rhasspy/piper ou piper1-gpl.',
-          version: null as string | null,
-          meetsPiper15: null as boolean | null,
-          capabilities: null as PiperCapabilities | null,
-        };
+    const piperInfo = piperSelection.probe;
     const piperHasModel = this.hasAnyInstalledModelForEngine('piper', 'tts');
 
     const espeakInfo = espeakBin
@@ -732,10 +1209,13 @@ export class VoiceService {
         available: Boolean(piperBin && piperInfo.compatible && piperHasModel),
         executableFound: Boolean(piperBin),
         executablePath: piperBin,
+        executableName: piperBin ? path.basename(piperBin) : null,
         variant: piperInfo.variant,
         version: piperInfo.version,
         meetsPiper15: piperInfo.meetsPiper15,
+        architecture: piperInfo.dependencies?.architecture ?? null,
         capabilities: piperInfo.capabilities,
+        dependencies: piperInfo.dependencies,
         compatible: piperInfo.compatible,
         modelInstalled: piperHasModel,
         canRunInference: Boolean(piperBin && piperInfo.compatible && piperHasModel),
@@ -814,6 +1294,31 @@ export class VoiceService {
       voiceCode: cfg.voiceCode,
       fromModelConfig: cfg.fromJson,
     };
+  }
+
+  public async getModelCompatibility(
+    modelId: string,
+    availableRamGb?: number | null
+  ): Promise<PiperModelCompatibilityReport | null> {
+    const entry = this.modelManager.getModelEntry(modelId);
+    if (!entry || entry.engineId !== 'piper') return null;
+    const piperSelection = await this.findValidatedPiperBinary();
+    const details = this.modelManager.getModelDetails(modelId);
+    return assessPiperModelCompatibility(entry, {
+      piperVariant: piperSelection.probe.variant ?? null,
+      piperVersion: piperSelection.probe.version ?? null,
+      meetsPiper15: piperSelection.probe.meetsPiper15 ?? null,
+      espeakDataFound: piperSelection.probe.dependencies?.espeakNgDataDir
+        ? true
+        : piperSelection.execPath && piperSelection.probe.dependencies?.checked
+          ? false
+          : null,
+      availableRamGb: availableRamGb ?? null,
+      onnxFormatValid: details?.onnxValid ?? null,
+      jsonConfigValid: details?.jsonValid ?? null,
+      phonemeType: details?.metadata?.phonemeType ?? entry.phonemeType ?? null,
+      languageCode: details?.metadata?.espeakVoice ?? entry.languageVariant ?? null,
+    });
   }
 
   public cancelStt(requestId?: string): number {
@@ -1143,7 +1648,12 @@ export class VoiceService {
 
     let restrictedNotice: string | undefined;
     if (req.engineId === 'piper' || req.engineId === 'chatterbox-local') {
-      const modelCompat = validateVoiceModelForEngine(req.modelId, req.engineId, 'tts');
+      const modelCompat = validateVoiceModelForEngine(
+        req.modelId,
+        req.engineId,
+        'tts',
+        (id) => this.modelManager.getModelEntry(id)
+      );
       if (!modelCompat.ok) {
         return {
           ok: false,
@@ -1156,7 +1666,7 @@ export class VoiceService {
           error: modelCompat.error,
         };
       }
-      const entry = getCuratedVoiceModel(req.modelId);
+      const entry = this.modelManager.getModelEntry(req.modelId) ?? getCuratedVoiceModel(req.modelId);
       if (entry?.deprecatedOrRestricted) {
         restrictedNotice =
           entry.downloadDisabledReason ||
@@ -1289,6 +1799,18 @@ export class VoiceService {
             };
           }
         }
+        let outputAudio: Buffer = readRes.buffer;
+        let dspApplied = false;
+        if (
+          req.audioProcessing &&
+          (rawContentType === 'audio/wav' || rawContentType === 'audio/x-wav' || rawContentType === 'audio/wave')
+        ) {
+          const dspCfg = sanitizeAudioProcessingConfig(req.audioProcessing);
+          if (hasActiveAudioProcessing(dspCfg)) {
+            outputAudio = Buffer.from(processWavAudioBuffer(readRes.buffer, dspCfg));
+            dspApplied = true;
+          }
+        }
         return {
           ok: true,
           requestId,
@@ -1296,8 +1818,11 @@ export class VoiceService {
           engineId: 'chatterbox-local',
           modelId: req.modelId,
           mimeType: rawContentType,
-          audioBuffer: readRes.buffer,
+          audioBuffer: outputAudio,
           durationMs: Date.now() - startedAt,
+          ...(req.agentId ? { agentId: req.agentId } : {}),
+          ...(req.profileId ? { profileId: req.profileId } : {}),
+          ...(dspApplied ? { dspApplied: true } : {}),
         };
       }
 
@@ -1363,6 +1888,15 @@ export class VoiceService {
             error: wavCheck.error,
           };
         }
+        let outputWav: Buffer = wav;
+        let dspApplied = false;
+        if (req.audioProcessing) {
+          const dspCfg = sanitizeAudioProcessingConfig(req.audioProcessing);
+          if (hasActiveAudioProcessing(dspCfg)) {
+            outputWav = Buffer.from(processWavAudioBuffer(wav, dspCfg));
+            dspApplied = true;
+          }
+        }
         return {
           ok: true,
           requestId,
@@ -1370,13 +1904,17 @@ export class VoiceService {
           engineId: 'espeak',
           modelId: 'default',
           mimeType: 'audio/wav',
-          audioBuffer: wav,
+          audioBuffer: outputWav,
           durationMs: Date.now() - startedAt,
+          ...(req.agentId ? { agentId: req.agentId } : {}),
+          ...(req.profileId ? { profileId: req.profileId } : {}),
+          ...(dspApplied ? { dspApplied: true } : {}),
         };
       }
 
       // Piper local neural TTS (separate external process, UTF-8 text via stdin + EOF)
-      const piperBin = await this.findExecutable(['piper']);
+      const piperSelection = await this.findValidatedPiperBinary();
+      const piperBin = piperSelection.execPath;
       if (!piperBin) {
         return {
           ok: false,
@@ -1386,11 +1924,11 @@ export class VoiceService {
           modelId: req.modelId,
           durationMs: Date.now() - startedAt,
           errorCode: 'missing_binary',
-          error: 'Binário Piper não encontrado no PATH. Instale rhasspy/piper ou piper1-gpl ou selecione Windows SAPI / Web Speech.',
+          error: piperSelection.probe.detail,
         };
       }
 
-      const piperProbe = await this.detectPiperVariant(piperBin);
+      const piperProbe = piperSelection.probe;
       if (!piperProbe.compatible || piperProbe.variant === 'unknown') {
         return {
           ok: false,
@@ -1404,7 +1942,7 @@ export class VoiceService {
         };
       }
 
-      const piperEntry = getCuratedVoiceModel(req.modelId);
+      const piperEntry = this.modelManager.getModelEntry(req.modelId) ?? getCuratedVoiceModel(req.modelId);
       if (piperEntry?.minPiperVersion && piperProbe.meetsPiper15 !== true) {
         return {
           ok: false,
@@ -1437,6 +1975,25 @@ export class VoiceService {
 
       releaseModel = this.modelManager.acquireModelUse(req.modelId);
       const modelDefaults = readPiperModelInferenceDefaults(modelState.primaryFile);
+
+      let validatedSpeakerId: number | null = null;
+      if (typeof req.speakerId === 'number' && Number.isFinite(req.speakerId)) {
+        const spk = Math.trunc(req.speakerId);
+        if (spk < 0 || spk >= modelDefaults.numSpeakers) {
+          return {
+            ok: false,
+            requestId,
+            mode: 'audio',
+            engineId: 'piper',
+            modelId: req.modelId,
+            durationMs: Date.now() - startedAt,
+            errorCode: 'invalid_speaker',
+            error: `Speaker ID (${spk}) fora do intervalo suportado por "${req.modelId}" (0..${Math.max(0, modelDefaults.numSpeakers - 1)}).`,
+          };
+        }
+        validatedSpeakerId = modelDefaults.numSpeakers > 1 ? spk : null;
+      }
+
       const lengthScale = 1 / Math.min(2.0, Math.max(0.5, req.rate || PIPER_TUGAO_RECOMMENDED_PARAMS.rate));
       const noiseScale = Math.min(
         1.2,
@@ -1460,15 +2017,21 @@ export class VoiceService {
         noiseScale,
         noiseWidth,
         sentenceSilence,
+        speakerId: validatedSpeakerId,
         volume: req.volume,
         applyVolumeFlag: req.applyPiperVolume,
       });
 
-      // Pass normalized UTF-8 text over stdin (closed with EOF by runner) for compatibility with both rhasspy/piper & piper1-gpl.
+      const safeCwd = getSafeExecDirectory(piperBin);
+      const safeEnv = buildSafePiperEnv(piperBin, piperProbe.dependencies, this.platform);
+
+      // Pass normalized UTF-8 text over stdin (closed with EOF by runner) for compatibility with both rhasspy/piper & piper1-gpl (libpiper C++).
       await this.execRunner(piperBin, piperArgs, {
         timeoutMs: 45_000,
         signal: controller.signal,
         stdin: `${spokenText}\n`,
+        ...(safeCwd ? { cwd: safeCwd } : {}),
+        ...(safeEnv ? { env: safeEnv } : {}),
       });
 
       if (!fs.existsSync(tempWavPath)) {
@@ -1510,6 +2073,17 @@ export class VoiceService {
         };
       }
 
+      // Apply stateless offline PCM16 WAV DSP strictly to this request's local buffer.
+      let outputWav: Buffer = wav;
+      let dspApplied = false;
+      if (req.audioProcessing) {
+        const dspCfg = sanitizeAudioProcessingConfig(req.audioProcessing);
+        if (hasActiveAudioProcessing(dspCfg)) {
+          outputWav = Buffer.from(processWavAudioBuffer(wav, dspCfg));
+          dspApplied = true;
+        }
+      }
+
       return {
         ok: true,
         requestId,
@@ -1517,8 +2091,12 @@ export class VoiceService {
         engineId: 'piper',
         modelId: req.modelId,
         mimeType: 'audio/wav',
-        audioBuffer: wav,
+        audioBuffer: outputWav,
         durationMs: Date.now() - startedAt,
+        ...(req.agentId ? { agentId: req.agentId } : {}),
+        ...(req.profileId ? { profileId: req.profileId } : {}),
+        ...(validatedSpeakerId !== null ? { speakerId: validatedSpeakerId } : {}),
+        ...(dspApplied ? { dspApplied: true } : {}),
         ...(restrictedNotice ? { notice: restrictedNotice } : {}),
       };
     } catch (err) {

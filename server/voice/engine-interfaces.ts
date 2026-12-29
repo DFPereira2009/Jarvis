@@ -1,11 +1,14 @@
 import type {
+  PiperArchitecture,
   PiperCapabilities,
+  PiperRuntimeDependencies,
   SttEngineId,
   SttLanguageMode,
   SttQualityProfile,
   TtsEngineId,
   VoiceLanguageCode,
 } from '../../src/shared/voiceCatalog';
+import type { VoiceAudioProcessingConfig } from '../../src/shared/voiceAudioDsp';
 
 export interface VoiceHardwareSnapshot {
   totalRamGb: number;
@@ -32,10 +35,13 @@ export interface VoiceEngineProbeResult {
   available: boolean;
   executableFound: boolean;
   executablePath: string | null;
+  executableName?: string | null;
   variant?: string | null;
   version?: string | null;
   meetsPiper15?: boolean | null;
+  architecture?: PiperArchitecture | null;
   capabilities?: PiperCapabilities | null;
+  dependencies?: PiperRuntimeDependencies | null;
   compatible: boolean;
   modelInstalled?: boolean;
   canRunInference?: boolean;
@@ -84,8 +90,12 @@ export interface TtsSynthesizeRequest {
   noiseScale?: number;
   noiseWidth?: number;
   sentenceSilence?: number;
+  speakerId?: number | null;
   volume?: number;
   applyPiperVolume?: boolean;
+  audioProcessing?: Partial<VoiceAudioProcessingConfig> | null;
+  agentId?: string | null;
+  profileId?: string | null;
   disableTextNormalization?: boolean;
   useCpuFallback?: boolean;
   chatterboxEndpoint?: string;
@@ -103,6 +113,10 @@ export interface TtsSynthesizeResult {
   mimeType?: string;
   audioBuffer?: Buffer;
   durationMs: number;
+  agentId?: string | null;
+  profileId?: string | null;
+  speakerId?: number | null;
+  dspApplied?: boolean;
   errorCode?: string;
   error?: string;
   notice?: string;
@@ -123,5 +137,12 @@ export interface TtsEngineAdapter {
 export type ExecFileRunner = (
   file: string,
   args: string[],
-  options: { timeoutMs?: number; signal?: AbortSignal; maxBuffer?: number; stdin?: string | Buffer }
+  options: {
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    maxBuffer?: number;
+    stdin?: string | Buffer;
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+  }
 ) => Promise<{ stdout: string; stderr: string }>;

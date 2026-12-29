@@ -3,10 +3,12 @@ import test from 'node:test';
 import {
   APP_VOICE_LANGUAGES,
   CURATED_VOICE_MODEL_CATALOG,
+  PIPER_EXECUTABLE_NAMES,
   VOICE_ENGINE_CATALOG,
   assessVoiceModelForHardware,
   audioExtensionForMime,
   classifyEspeakHelpOutput,
+  classifyPiperHelpOutput,
   classifyVoiceRuntimeError,
   deriveModelReadiness,
   detectPiperCapabilities,
@@ -582,4 +584,82 @@ test('ptPtVoiceNormalizer: covers benchmark phrase, pt-PT numbers/dates, times/p
   assert.ok(elapsedMs < 100, `Expected fast normalization, took ${elapsedMs}ms`);
 });
 
+test('voiceCatalog: Piper 1.9.3 C++ executable names, flexible version parsing, and CLI flag detection', () => {
+  assert.deepEqual([...PIPER_EXECUTABLE_NAMES], ['piper', 'piper-tts', 'piper_exe']);
 
+  // Valid version formats across rhasspy/piper, piper1-gpl, piper-tts, piper_exe, and libpiper
+  assert.deepEqual(parsePiperVersionOutput('piper 1.9.3'), { version: '1.9.3', meetsPiper15: true });
+  assert.deepEqual(parsePiperVersionOutput('piper-tts 1.9.3'), { version: '1.9.3', meetsPiper15: true });
+  assert.deepEqual(parsePiperVersionOutput('piper_exe 1.9.3'), { version: '1.9.3', meetsPiper15: true });
+  assert.deepEqual(parsePiperVersionOutput('piper_exe.exe version 1.9.3'), { version: '1.9.3', meetsPiper15: true });
+  assert.deepEqual(parsePiperVersionOutput('libpiper version: 1.9.3'), { version: '1.9.3', meetsPiper15: true });
+  assert.deepEqual(parsePiperVersionOutput('OHF-Voice/piper1-gpl v1.9.3'), { version: '1.9.3', meetsPiper15: true });
+  assert.deepEqual(parsePiperVersionOutput('Piper version: 1.9.3 (onnxruntime 1.20.1, espeak-ng 1.52.0)'), {
+    version: '1.9.3',
+    meetsPiper15: true,
+  });
+  assert.deepEqual(parsePiperVersionOutput('espeak-ng 1.52.0 / libpiper 1.9.3'), {
+    version: '1.9.3',
+    meetsPiper15: true,
+  });
+  assert.deepEqual(parsePiperVersionOutput('version: 1.9.3'), { version: '1.9.3', meetsPiper15: true });
+  assert.deepEqual(parsePiperVersionOutput('piper 1.4.9'), { version: '1.4.9', meetsPiper15: false });
+  assert.deepEqual(parsePiperVersionOutput('piper 2.0.0'), { version: '2.0.0', meetsPiper15: true });
+  assert.deepEqual(parsePiperVersionOutput('piper unknown'), { version: null, meetsPiper15: null });
+
+  // Dependency-only strings must stay rejected
+  assert.deepEqual(parsePiperVersionOutput('onnxruntime 1.20.1'), { version: null, meetsPiper15: null });
+  assert.deepEqual(parsePiperVersionOutput('espeak-ng 1.52.0'), { version: null, meetsPiper15: null });
+  assert.deepEqual(parsePiperVersionOutput('piper-onnx 1.20.1'), { version: null, meetsPiper15: null });
+  assert.deepEqual(parsePiperVersionOutput('piper ready (onnx 1.16.0)'), { version: null, meetsPiper15: null });
+
+  // Short flags, --config, and --noise_w_scale detection
+  const shortHelp = `
+usage: piper_exe [options]
+  -m, --model FILE
+  -c, --config FILE
+  -f FILE
+  --length-scale: FLOAT
+  --noise-scale: FLOAT
+  --noise_w_scale: FLOAT
+  --sentence-silence: FLOAT
+`;
+  const shortCaps = detectPiperCapabilities(shortHelp);
+  assert.equal(shortCaps.modelFlag, '--model');
+  assert.equal(shortCaps.configFlag, '--config');
+  assert.equal(shortCaps.outputFileFlag, '-f');
+  assert.equal(shortCaps.lengthScaleFlag, '--length-scale');
+  assert.equal(shortCaps.noiseScaleFlag, '--noise-scale');
+  assert.equal(shortCaps.noiseWidthFlag, '--noise_w_scale');
+  assert.equal(shortCaps.sentenceSilenceFlag, '--sentence-silence');
+
+  const shortOnlyHelp = 'usage: piper_exe -m MODEL -c CONFIG -f OUT.wav --length-scale VAL --noise-scale VAL';
+  const shortOnlyCaps = detectPiperCapabilities(shortOnlyHelp);
+  assert.equal(shortOnlyCaps.modelFlag, '-m');
+  assert.equal(shortOnlyCaps.configFlag, '-c');
+  assert.equal(shortOnlyCaps.outputFileFlag, '-f');
+
+  // Variant classification
+  const gplLibpiperHelp = `
+libpiper 1.9.3
+  --model FILE
+  --output-file FILE
+  --length-scale FLOAT
+  --noise-scale FLOAT
+  --noise-w-scale FLOAT
+  --sentence-silence FLOAT
+`;
+  assert.equal(classifyPiperHelpOutput(gplLibpiperHelp).compatible, true);
+  assert.equal(classifyPiperHelpOutput(gplLibpiperHelp).variant, 'piper1-gpl');
+
+  const rhasspyHelp = `
+usage: piper [options]
+  --model FILE
+  --output_file FILE
+  --length_scale FLOAT
+`;
+  assert.equal(classifyPiperHelpOutput(rhasspyHelp).compatible, true);
+  assert.equal(classifyPiperHelpOutput(rhasspyHelp).variant, 'rhasspy-cpp');
+
+  assert.equal(classifyPiperHelpOutput('unrelated cli --help --version').compatible, false);
+});

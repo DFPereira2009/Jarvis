@@ -29,6 +29,7 @@ import { formatPermissionLabel } from '../shared/core';
 import { resolveAgentTheme } from '../shared/agentThemes';
 import { apiFetch } from '../utils/apiClient';
 import { AgentEmblem } from './AgentEmblem';
+import { AgentVoiceEditor } from './voice/AgentVoiceEditor';
 
 interface AgentsViewProps {
   state: OpenJarvisState;
@@ -173,6 +174,7 @@ export function AgentsView({
   const [newDesc, setNewDesc] = useState('');
   const [newModel, setNewModel] = useState(state.routingConfig.activeLocalModelId);
   const [newPerm, setNewPerm] = useState<PermissionLevel>(1);
+  const [confirmDeleteAgentId, setConfirmDeleteAgentId] = useState<string | null>(null);
 
   const selected: AgentProfile | undefined =
     state.agents.find((a) => a.id === selectedId) ?? state.agents[0];
@@ -204,6 +206,17 @@ export function AgentsView({
       await onRefresh();
     } finally {
       setRunningId(null);
+    }
+  };
+
+  const handleDeleteCustomAgent = async (agentId: string) => {
+    const resp = await apiFetch(`/api/agents/${encodeURIComponent(agentId)}`, {
+      method: 'DELETE',
+    });
+    if (resp.ok) {
+      setConfirmDeleteAgentId(null);
+      setSelectedId('agent-main');
+      await onRefresh();
     }
   };
 
@@ -1144,6 +1157,49 @@ export function AgentsView({
                   <p className="mt-1.5 rounded-lg border border-slate-800 bg-[#06090F] p-3 text-xs leading-relaxed text-slate-300 whitespace-pre-wrap">
                     {selected.lastResult}
                   </p>
+                </div>
+              )}
+
+              {/* Per-Agent Independent Voice & Vocal Personality */}
+              <div className="border-t border-slate-800/80 pt-4">
+                <AgentVoiceEditor
+                  agentId={selected.id}
+                  agentName={selected.name}
+                  state={state}
+                  compact
+                  onUpdated={onRefresh}
+                />
+              </div>
+
+              {selected.isCustom && (
+                <div className="border-t border-slate-800/80 pt-3 flex flex-wrap items-center justify-between gap-2">
+                  {confirmDeleteAgentId === selected.id ? (
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-rose-200">
+                      <span>Eliminar agente? Modelos de voz partilhados serão preservados.</span>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteCustomAgent(selected.id)}
+                        className="rounded bg-rose-500 px-2.5 py-1 text-[11px] font-semibold text-slate-950"
+                      >
+                        Confirmar eliminação
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteAgentId(null)}
+                        className="rounded border border-slate-600 px-2 py-1 text-[11px] text-slate-200"
+                      >
+                        Cancelar
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteAgentId(selected.id)}
+                      className="inline-flex items-center gap-1.5 rounded border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[11px] text-rose-200 hover:bg-rose-500/20"
+                    >
+                      <Trash2 className="h-3 w-3" /> Delete Custom Agent
+                    </button>
+                  )}
                 </div>
               )}
             </>

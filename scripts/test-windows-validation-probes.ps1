@@ -209,12 +209,12 @@ if ($whisperPath) {
     Report-Check -Status "WARN" -Name "Whisper.cpp CLI" -Detail "whisper-cli.exe / whisper-cpp.exe not found on PATH or %LOCALAPPDATA%\Programs\whisper.cpp (install manually if testing offline STT)"
 }
 
-$piperPath = Find-LocalExe -Names @("piper") -Dirs $voiceCandidates
+$piperPath = Find-LocalExe -Names @("piper", "piper-tts", "piper_exe") -Dirs $voiceCandidates
 if ($piperPath) {
     $pVer = (& $piperPath --version 2>&1) -join " "
     Report-Check -Status "PASS" -Name "Piper TTS CLI" -Detail "$piperPath ($pVer)"
 } else {
-    Report-Check -Status "WARN" -Name "Piper TTS CLI" -Detail "piper.exe not found on PATH or %LOCALAPPDATA%\Programs\piper (install manually if testing offline TTS)"
+    Report-Check -Status "WARN" -Name "Piper TTS CLI" -Detail "piper.exe / piper-tts.exe / piper_exe.exe not found on PATH or %LOCALAPPDATA%\Programs\piper (install manually if testing offline TTS)"
 }
 
 # 5. Live Jarvis HTTP API Probes (Optional)

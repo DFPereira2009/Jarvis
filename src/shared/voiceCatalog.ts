@@ -18,6 +18,9 @@ export type VoiceCommercialUseStatus =
 
 export type VoiceChecksumStatus = 'verified' | 'unverified' | 'external';
 
+export const PIPER_VOICES_REGISTRY_URL =
+  'https://huggingface.co/rhasspy/piper-voices/resolve/main/voices.json';
+
 export interface VoiceModelDownloadArtifact {
   filename: string;
   altFilenames?: string[];
@@ -25,6 +28,8 @@ export interface VoiceModelDownloadArtifact {
   approxBytes: number;
   maxBytes?: number;
   sha256?: string;
+  md5?: string;
+  optional?: boolean;
   checksumStatus: VoiceChecksumStatus;
   checksumSource?: string;
 }
@@ -36,6 +41,15 @@ export interface CuratedVoiceModelEntry {
   name: string;
   languages: VoiceLanguageCode[];
   primaryLanguage: VoiceLanguageCode | 'multi';
+  languageVariant?: string;
+  gender?: 'male' | 'female' | 'neutral' | 'unspecified';
+  quality?: 'x_low' | 'low' | 'medium' | 'high';
+  sampleRate?: number;
+  numSpeakers?: number;
+  speakerIdMap?: Record<string, number>;
+  phonemeType?: string;
+  modelCardUrl?: string;
+  dynamicCatalog?: boolean;
   supportsPtPt: boolean;
   ptPtNote?: string;
   sizeMb: number;
@@ -199,7 +213,7 @@ export const VOICE_ENGINE_CATALOG: VoiceEngineDescriptor[] = [
     selectable: true,
     availabilityStatus: 'active',
     notes:
-      'Invocado exclusivamente como processo externo via stdin UTF-8 (sem ligação estática ao código MIT do Jarvis). Suporta deteção automática entre rhasspy/piper e OHF-Voice/piper1-gpl.',
+      'Invocado exclusivamente como processo externo via stdin UTF-8 (sem ligação estática ao código MIT do Jarvis e sem inclusão nos instaladores). Suporta deteção validada de piper.exe, piper-tts.exe e piper_exe.exe (rhasspy/piper ou OHF-Voice/piper1-gpl / libpiper C++).',
   },
   {
     id: 'chatterbox-local',
@@ -360,6 +374,13 @@ export const CURATED_VOICE_MODEL_CATALOG: CuratedVoiceModelEntry[] = [
     name: 'Piper · Tugão (pt-PT · Medium)',
     languages: ['pt-PT'],
     primaryLanguage: 'pt-PT',
+    languageVariant: 'pt-PT',
+    gender: 'male',
+    quality: 'medium',
+    sampleRate: 22050,
+    numSpeakers: 1,
+    phonemeType: 'espeak',
+    modelCardUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/pt/pt_PT/tug%C3%A3o/medium/MODEL_CARD',
     supportsPtPt: true,
     ptPtNote: 'Voz nativa de Português de Portugal (22.05 kHz). Dataset domínio público CC0; requer Piper >= 1.5 (base hifi_tts_92).',
     sizeMb: 63,
@@ -395,6 +416,14 @@ export const CURATED_VOICE_MODEL_CATALOG: CuratedVoiceModelEntry[] = [
         maxBytes: 256_000,
         checksumStatus: 'unverified',
       },
+      {
+        filename: 'MODEL_CARD',
+        url: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/pt/pt_PT/tug%C3%A3o/medium/MODEL_CARD',
+        approxBytes: 1_500,
+        maxBytes: 128_000,
+        optional: true,
+        checksumStatus: 'unverified',
+      },
     ],
   },
   {
@@ -404,6 +433,13 @@ export const CURATED_VOICE_MODEL_CATALOG: CuratedVoiceModelEntry[] = [
     name: 'Piper · Alba (en-GB · Medium)',
     languages: ['en-GB'],
     primaryLanguage: 'en-GB',
+    languageVariant: 'en-GB',
+    gender: 'unspecified',
+    quality: 'medium',
+    sampleRate: 22050,
+    numSpeakers: 1,
+    phonemeType: 'espeak',
+    modelCardUrl: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alba/medium/MODEL_CARD',
     supportsPtPt: false,
     sizeMb: 63,
     ramRequiredGb: 0.3,
@@ -434,6 +470,14 @@ export const CURATED_VOICE_MODEL_CATALOG: CuratedVoiceModelEntry[] = [
         maxBytes: 256_000,
         checksumStatus: 'unverified',
       },
+      {
+        filename: 'MODEL_CARD',
+        url: 'https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alba/medium/MODEL_CARD',
+        approxBytes: 1_500,
+        maxBytes: 128_000,
+        optional: true,
+        checksumStatus: 'unverified',
+      },
     ],
   },
   {
@@ -443,6 +487,12 @@ export const CURATED_VOICE_MODEL_CATALOG: CuratedVoiceModelEntry[] = [
     name: 'Piper · Alan (en-GB · Restrito — Transferência desativada)',
     languages: ['en-GB'],
     primaryLanguage: 'en-GB',
+    languageVariant: 'en-GB',
+    gender: 'unspecified',
+    quality: 'medium',
+    sampleRate: 22050,
+    numSpeakers: 1,
+    phonemeType: 'espeak',
     supportsPtPt: false,
     sizeMb: 63,
     ramRequiredGb: 0.3,
@@ -548,7 +598,8 @@ export function getDefaultSttModelForEngine(engineId: SttEngineId): string {
 export function validateVoiceModelForEngine(
   modelId: string,
   engineId: SttEngineId | TtsEngineId,
-  kind: 'stt' | 'tts'
+  kind: 'stt' | 'tts',
+  resolver: (id: string) => CuratedVoiceModelEntry | null = getCuratedVoiceModel
 ): { ok: true; entry: CuratedVoiceModelEntry | null } | { ok: false; error: string } {
   const trimmed = (modelId || '').trim();
   if (engineId === 'web-speech' || engineId === 'espeak') {
@@ -563,7 +614,7 @@ export function validateVoiceModelForEngine(
   }
   const idCheck = validateVoiceModelId(trimmed);
   if (!idCheck.ok) return { ok: false, error: idCheck.error };
-  const entry = getCuratedVoiceModel(idCheck.modelId);
+  const entry = resolver(idCheck.modelId) ?? getCuratedVoiceModel(idCheck.modelId);
   if (!entry) {
     return { ok: false, error: `Modelo desconhecido no catálogo de voz: ${idCheck.modelId}.` };
   }
@@ -680,12 +731,33 @@ export function classifyWhisperHelpOutput(helpText: string): {
   };
 }
 
+export const PIPER_EXECUTABLE_NAMES = ['piper', 'piper-tts', 'piper_exe'] as const;
+
+export type PiperArchitecture = 'x64' | 'x86' | 'arm64' | 'unknown';
+
+export interface PiperRuntimeDependencies {
+  checked: boolean;
+  ok: boolean;
+  architecture: PiperArchitecture | null;
+  architectureCompatible: boolean;
+  onnxRuntimeDll: string | null;
+  espeakNgDll: string | null;
+  espeakNgDataDir: string | null;
+  piperDll: string | null;
+  piperPhonemizeDll: string | null;
+  missing: string[];
+  detail: string;
+}
+
 export interface PiperCapabilities {
-  outputFileFlag: '--output-file' | '--output_file' | null;
+  modelFlag?: '--model' | '-m' | null;
+  configFlag?: '--config' | '-c' | null;
+  outputFileFlag: '--output-file' | '--output_file' | '-f' | null;
   lengthScaleFlag: '--length-scale' | '--length_scale' | null;
   noiseScaleFlag: '--noise-scale' | '--noise_scale' | null;
-  noiseWidthFlag: '--noise-w-scale' | '--noise-w' | '--noise_w' | null;
+  noiseWidthFlag: '--noise-w-scale' | '--noise_w_scale' | '--noise-w' | '--noise_w' | null;
   sentenceSilenceFlag: '--sentence-silence' | '--sentence_silence' | null;
+  speakerFlag?: '--speaker' | '-s' | null;
   volumeFlag: '--volume' | null;
 }
 
@@ -699,18 +771,30 @@ export const PIPER_TUGAO_RECOMMENDED_PARAMS = {
 
 function hasCliFlag(helpText: string, flag: string): boolean {
   const escaped = flag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`(?:^|[\\s,|\\[\\]()=])${escaped}(?=$|[\\s,=\\]\\)<])`, 'im');
+  const re = new RegExp(`(?:^|[\\s,|\\[\\]()=])${escaped}(?=$|[\\s,=\\]\\)<:])`, 'im');
   return re.test(helpText);
 }
 
 export function detectPiperCapabilities(helpText: string): PiperCapabilities {
   const text = helpText || '';
   return {
+    modelFlag: hasCliFlag(text, '--model')
+      ? '--model'
+      : hasCliFlag(text, '-m')
+        ? '-m'
+        : null,
+    configFlag: hasCliFlag(text, '--config')
+      ? '--config'
+      : hasCliFlag(text, '-c')
+        ? '-c'
+        : null,
     outputFileFlag: hasCliFlag(text, '--output-file')
       ? '--output-file'
       : hasCliFlag(text, '--output_file')
         ? '--output_file'
-        : null,
+        : hasCliFlag(text, '-f')
+          ? '-f'
+          : null,
     lengthScaleFlag: hasCliFlag(text, '--length-scale')
       ? '--length-scale'
       : hasCliFlag(text, '--length_scale')
@@ -723,15 +807,22 @@ export function detectPiperCapabilities(helpText: string): PiperCapabilities {
         : null,
     noiseWidthFlag: hasCliFlag(text, '--noise-w-scale')
       ? '--noise-w-scale'
-      : hasCliFlag(text, '--noise-w')
-        ? '--noise-w'
-        : hasCliFlag(text, '--noise_w')
-          ? '--noise_w'
-          : null,
+      : hasCliFlag(text, '--noise_w_scale')
+        ? '--noise_w_scale'
+        : hasCliFlag(text, '--noise-w')
+          ? '--noise-w'
+          : hasCliFlag(text, '--noise_w')
+            ? '--noise_w'
+            : null,
     sentenceSilenceFlag: hasCliFlag(text, '--sentence-silence')
       ? '--sentence-silence'
       : hasCliFlag(text, '--sentence_silence')
         ? '--sentence_silence'
+        : null,
+    speakerFlag: hasCliFlag(text, '--speaker')
+      ? '--speaker'
+      : hasCliFlag(text, '-s')
+        ? '-s'
         : null,
     volumeFlag: hasCliFlag(text, '--volume') ? '--volume' : null,
   };
@@ -742,22 +833,41 @@ export function classifyPiperHelpOutput(helpText: string): {
   compatible: boolean;
   detail: string;
 } {
-  const lower = (helpText || '').toLowerCase();
-  const hasModelFlag = lower.includes('--model') || lower.includes('-m ');
-  const hasOutputFileHyphen = lower.includes('--output-file');
-  const hasOutputFileUnderscore = lower.includes('--output_file');
-  const hasInputFileHyphen = lower.includes('--input-file');
-  const hasLengthScaleHyphen = lower.includes('--length-scale');
-  const hasLengthScaleUnderscore = lower.includes('--length_scale');
+  const text = helpText || '';
+  const hasModelFlag = hasCliFlag(text, '--model') || hasCliFlag(text, '-m');
+  const hasOutputFileHyphen = hasCliFlag(text, '--output-file');
+  const hasOutputFileUnderscore = hasCliFlag(text, '--output_file');
+  const hasInputFileHyphen = hasCliFlag(text, '--input-file');
+  const hasLengthScaleHyphen = hasCliFlag(text, '--length-scale');
+  const hasLengthScaleUnderscore = hasCliFlag(text, '--length_scale');
+  const hasNoiseHyphen =
+    hasCliFlag(text, '--noise-scale') ||
+    hasCliFlag(text, '--noise-w-scale') ||
+    hasCliFlag(text, '--noise-w') ||
+    hasCliFlag(text, '--sentence-silence');
+  const hasNoiseUnderscore =
+    hasCliFlag(text, '--noise_scale') ||
+    hasCliFlag(text, '--noise_w_scale') ||
+    hasCliFlag(text, '--noise_w') ||
+    hasCliFlag(text, '--sentence_silence');
 
-  if (hasModelFlag && (hasInputFileHyphen || (hasOutputFileHyphen && hasLengthScaleHyphen))) {
+  if (
+    hasModelFlag &&
+    (hasInputFileHyphen ||
+      (hasOutputFileHyphen && (hasLengthScaleHyphen || hasNoiseHyphen)))
+  ) {
     return {
       variant: 'piper1-gpl',
       compatible: true,
       detail: 'Variante OHF-Voice/piper1-gpl compatível (texto via stdin UTF-8, --output-file, --length-scale).',
     };
   }
-  if (hasModelFlag && (hasOutputFileUnderscore || hasLengthScaleUnderscore)) {
+  if (
+    hasModelFlag &&
+    (hasOutputFileUnderscore ||
+      hasLengthScaleUnderscore ||
+      (hasOutputFileUnderscore && hasNoiseUnderscore))
+  ) {
     return {
       variant: 'rhasspy-cpp',
       compatible: true,
@@ -767,7 +877,7 @@ export function classifyPiperHelpOutput(helpText: string): {
   return {
     variant: 'unknown',
     compatible: false,
-    detail: 'Executável chamado "piper" encontrado, mas a CLI não corresponde a rhasspy/piper nem OHF-Voice/piper1-gpl.',
+    detail: 'Executável Piper encontrado, mas a CLI não corresponde a rhasspy/piper nem OHF-Voice/piper1-gpl (libpiper).',
   };
 }
 
@@ -793,11 +903,12 @@ export function parsePiperVersionOutput(rawOutput: string): {
   const text = (rawOutput || '').trim();
   if (!text) return { version: null, meetsPiper15: null };
 
-  // 1. Prioritize version tokens explicitly attached to Piper (e.g. "piper 1.5.0",
+  // 1. Prioritize version tokens explicitly attached to Piper / piper_exe / libpiper / piper1-gpl
+  // (e.g. "piper 1.9.3", "piper_exe 1.9.3", "libpiper version: 1.9.3", "OHF-Voice/piper1-gpl v1.9.3",
   // "Piper 1.2.0 (onnx 1.16)", "espeak-ng 1.51 / piper 1.2.0", "piper1-gpl v1.5.0-rc1").
   // Require a boundary separator after the product name so dependency names like "piper-onnx" never match.
   const piperLabeledRe =
-    /\bpiper(?:1-gpl|-tts|_tts|\.exe)?(?=[\s:=(\]]|$)(?:\s+(?:version|ver\.?))?(?:\s*[:=\s(]\s*)v?(?:(20\d{2}\.\d{1,2}\.\d{1,2}(?:-\d+)?)|(\d{1,3})\.(\d{1,3})(?:\.(\d{1,3}))?)(?:[-+][a-z0-9._-]+)?(?=$|[^.\d])/gi;
+    /(?:\b(?:ohf-voice\/)?(?:piper(?:1-gpl|-tts|_tts|_exe)?|libpiper)(?:\.exe)?)(?=[\s:=(\]]|$)(?:[\s:]+(?:version|ver\.?))?(?:[\s:=(\[]+)v?(?:(20\d{2}\.\d{1,2}\.\d{1,2}(?:-\d+)?)|(\d{1,3})\.(\d{1,3})(?:\.(\d{1,3}))?)(?:[-+][a-z0-9._-]+)?(?=$|[^.\d])/gi;
   const labeledMatch = piperLabeledRe.exec(text);
   if (labeledMatch) {
     if (labeledMatch[1]) {
@@ -808,14 +919,14 @@ export function parsePiperVersionOutput(rawOutput: string): {
   }
 
   // 2. If Piper is NOT unambiguously labeled, only accept a clean standalone version string
-  // (e.g. "1.5.0", "v1.2.0", "2023.11.14-2", "version 1.5.0") with no dependency/tool text.
-  const standaloneDateMatch = text.match(/^(?:(?:version|ver\.?)\s+)?v?(20\d{2}\.\d{1,2}\.\d{1,2}(?:-\d+)?)$/i);
+  // (e.g. "1.9.3", "v1.5.0", "2023.11.14-2", "version: 1.9.3") with no dependency/tool text.
+  const standaloneDateMatch = text.match(/^(?:(?:version|ver\.?)\s*[:=]?\s+)?v?(20\d{2}\.\d{1,2}\.\d{1,2}(?:-\d+)?)$/i);
   if (standaloneDateMatch) {
     return { version: standaloneDateMatch[1], meetsPiper15: false };
   }
 
   const standaloneSemverMatch = text.match(
-    /^(?:(?:version|ver\.?)\s+)?v?(\d{1,3})\.(\d{1,3})(?:\.(\d{1,3}))?(?:[-+][a-z0-9._-]+)?$/i
+    /^(?:(?:version|ver\.?)\s*[:=]?\s+)?v?(\d{1,3})\.(\d{1,3})(?:\.(\d{1,3}))?(?:[-+][a-z0-9._-]+)?$/i
   );
   if (standaloneSemverMatch) {
     const parsed = evaluatePiperSemver(
@@ -1010,6 +1121,326 @@ export function audioExtensionForMime(mime: string): string {
     default:
       return '.audio';
   }
+}
+
+function sanitizePiperSlug(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^[-._]+|[-._]+$/g, '');
+}
+
+function encodeHfRepoPath(repoRelPath: string): string {
+  return repoRelPath
+    .split('/')
+    .filter((segment) => segment.length > 0 && segment !== '.' && segment !== '..')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
+}
+
+function mapLangCodeToAppLang(langCode: string): VoiceLanguageCode | 'multi' {
+  const norm = langCode.replace('_', '-');
+  const lower = norm.toLowerCase();
+  if (lower.startsWith('pt-pt')) return 'pt-PT';
+  if (lower.startsWith('pt')) return 'pt-PT';
+  if (lower.startsWith('en-gb')) return 'en-GB';
+  if (lower.startsWith('en-us') || lower.startsWith('en')) return 'en-US';
+  if (lower.startsWith('es')) return 'es-ES';
+  if (lower.startsWith('fr')) return 'fr-FR';
+  return 'multi';
+}
+
+export function parsePiperVoicesRegistryJson(
+  rawJson: unknown,
+  options: { maxEntries?: number } = {}
+): CuratedVoiceModelEntry[] {
+  if (!rawJson || typeof rawJson !== 'object' || Array.isArray(rawJson)) {
+    return [];
+  }
+  const maxEntries = Math.max(1, Math.min(2000, Math.trunc(options.maxEntries ?? 600)));
+  const entries: CuratedVoiceModelEntry[] = [];
+  const seenIds = new Set<string>();
+
+  for (const [key, value] of Object.entries(rawJson as Record<string, unknown>)) {
+    if (entries.length >= maxEntries) break;
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+    const rec = value as Record<string, unknown>;
+    const langObj =
+      rec.language && typeof rec.language === 'object' && !Array.isArray(rec.language)
+        ? (rec.language as Record<string, unknown>)
+        : {};
+    const rawCode = typeof langObj.code === 'string' && langObj.code.trim() ? langObj.code.trim() : '';
+    const langCode = rawCode.replace('_', '-');
+    const langRegion = typeof langObj.region === 'string' ? langObj.region.trim() : '';
+    const langFamily = typeof langObj.family === 'string' ? langObj.family.trim() : '';
+    const langNameNative =
+      typeof langObj.name_native === 'string'
+        ? langObj.name_native.trim()
+        : typeof langObj.name_english === 'string'
+          ? langObj.name_english.trim()
+          : langCode;
+
+    const qualityRaw = typeof rec.quality === 'string' ? rec.quality.trim().toLowerCase() : 'medium';
+    const quality: 'x_low' | 'low' | 'medium' | 'high' =
+      qualityRaw === 'x_low' || qualityRaw === 'low' || qualityRaw === 'high' ? qualityRaw : 'medium';
+    const qualityTier: 'compact' | 'balanced' | 'high' =
+      quality === 'x_low' || quality === 'low' ? 'compact' : quality === 'high' ? 'high' : 'balanced';
+
+    const voiceName = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : key;
+    const slugKey = sanitizePiperSlug(key);
+    if (!slugKey) continue;
+    const id = `piper-${slugKey}`.slice(0, 64).replace(/[-._]+$/, '');
+    if (!id || seenIds.has(id) || !validateVoiceModelId(id).ok) continue;
+
+    const filesObj =
+      rec.files && typeof rec.files === 'object' && !Array.isArray(rec.files)
+        ? (rec.files as Record<string, unknown>)
+        : {};
+
+    let onnxRelPath: string | null = null;
+    let onnxMeta: Record<string, unknown> = {};
+    let jsonRelPath: string | null = null;
+    let jsonMeta: Record<string, unknown> = {};
+    let modelCardRelPath: string | null = null;
+    let modelCardMeta: Record<string, unknown> = {};
+
+    for (const [relPath, fileVal] of Object.entries(filesObj)) {
+      if (relPath.includes('..') || relPath.startsWith('/') || relPath.includes('\\')) continue;
+      const meta =
+        fileVal && typeof fileVal === 'object' && !Array.isArray(fileVal)
+          ? (fileVal as Record<string, unknown>)
+          : {};
+      if (relPath.endsWith('.onnx') && !onnxRelPath) {
+        onnxRelPath = relPath;
+        onnxMeta = meta;
+      } else if (relPath.endsWith('.onnx.json') && !jsonRelPath) {
+        jsonRelPath = relPath;
+        jsonMeta = meta;
+      } else if (relPath.endsWith('MODEL_CARD') && !modelCardRelPath) {
+        modelCardRelPath = relPath;
+        modelCardMeta = meta;
+      }
+    }
+
+    if (!onnxRelPath || !jsonRelPath) continue;
+
+    const onnxBase = onnxRelPath.split('/').pop() ?? '';
+    const jsonBase = jsonRelPath.split('/').pop() ?? '';
+    if (!onnxBase.endsWith('.onnx') || !jsonBase.endsWith('.onnx.json')) continue;
+
+    const baseHfUrl = 'https://huggingface.co/rhasspy/piper-voices/resolve/main/';
+    const onnxBytes =
+      typeof onnxMeta.size_bytes === 'number' && Number.isFinite(onnxMeta.size_bytes) && onnxMeta.size_bytes > 0
+        ? Math.round(onnxMeta.size_bytes)
+        : quality === 'high'
+          ? 110_000_000
+          : quality === 'low' || quality === 'x_low'
+            ? 25_000_000
+            : 63_000_000;
+    const jsonBytes =
+      typeof jsonMeta.size_bytes === 'number' && Number.isFinite(jsonMeta.size_bytes) && jsonMeta.size_bytes > 0
+        ? Math.round(jsonMeta.size_bytes)
+        : 8_192;
+    const onnxMd5 =
+      typeof onnxMeta.md5_digest === 'string' && /^[a-f0-9]{32}$/i.test(onnxMeta.md5_digest)
+        ? onnxMeta.md5_digest.toLowerCase()
+        : undefined;
+    const jsonMd5 =
+      typeof jsonMeta.md5_digest === 'string' && /^[a-f0-9]{32}$/i.test(jsonMeta.md5_digest)
+        ? jsonMeta.md5_digest.toLowerCase()
+        : undefined;
+
+    const artifacts: VoiceModelDownloadArtifact[] = [
+      {
+        filename: onnxBase,
+        url: `${baseHfUrl}${encodeHfRepoPath(onnxRelPath)}`,
+        approxBytes: onnxBytes,
+        maxBytes: Math.max(Math.ceil(onnxBytes * 1.15), onnxBytes + 2 * 1024 * 1024),
+        ...(onnxMd5 ? { md5: onnxMd5 } : {}),
+        checksumStatus: 'unverified',
+        checksumSource: onnxMd5
+          ? 'rhasspy/piper-voices voices.json (MD5 oficial; SHA-256 não fornecido)'
+          : 'rhasspy/piper-voices voices.json',
+      },
+      {
+        filename: jsonBase,
+        url: `${baseHfUrl}${encodeHfRepoPath(jsonRelPath)}`,
+        approxBytes: jsonBytes,
+        maxBytes: Math.max(jsonBytes * 4, 2 * 1024 * 1024),
+        ...(jsonMd5 ? { md5: jsonMd5 } : {}),
+        checksumStatus: 'unverified',
+        checksumSource: jsonMd5
+          ? 'rhasspy/piper-voices voices.json (MD5 oficial; SHA-256 não fornecido)'
+          : 'rhasspy/piper-voices voices.json',
+      },
+    ];
+
+    let modelCardUrl: string | undefined;
+    if (modelCardRelPath) {
+      modelCardUrl = `${baseHfUrl}${encodeHfRepoPath(modelCardRelPath)}`;
+      const cardBytes =
+        typeof modelCardMeta.size_bytes === 'number' &&
+        Number.isFinite(modelCardMeta.size_bytes) &&
+        modelCardMeta.size_bytes > 0
+          ? Math.round(modelCardMeta.size_bytes)
+          : 4_096;
+      artifacts.push({
+        filename: 'MODEL_CARD',
+        url: modelCardUrl,
+        approxBytes: cardBytes,
+        maxBytes: Math.max(cardBytes * 4, 512 * 1024),
+        optional: true,
+        checksumStatus: 'external',
+        checksumSource: 'rhasspy/piper-voices MODEL_CARD (opcional)',
+      });
+    }
+
+    // Never infer gender from voice names — only honor explicit metadata when present.
+    const rawGender = typeof rec.gender === 'string' ? rec.gender.trim().toLowerCase() : '';
+    const gender: 'male' | 'female' | 'neutral' | 'unspecified' =
+      rawGender === 'male' || rawGender === 'female' || rawGender === 'neutral' ? rawGender : 'unspecified';
+
+    const numSpeakers =
+      typeof rec.num_speakers === 'number' && Number.isFinite(rec.num_speakers) && rec.num_speakers >= 1
+        ? Math.trunc(rec.num_speakers)
+        : 1;
+    const speakerIdMap: Record<string, number> = {};
+    if (rec.speaker_id_map && typeof rec.speaker_id_map === 'object' && !Array.isArray(rec.speaker_id_map)) {
+      for (const [spkName, spkIdx] of Object.entries(rec.speaker_id_map as Record<string, unknown>)) {
+        if (typeof spkIdx === 'number' && Number.isInteger(spkIdx) && spkIdx >= 0) {
+          speakerIdMap[spkName] = spkIdx;
+        }
+      }
+    }
+
+    const appLang = mapLangCodeToAppLang(langCode || langFamily || 'en');
+    const supportsPtPt = langCode.toLowerCase().startsWith('pt-pt');
+    const isPtBr = langCode.toLowerCase().startsWith('pt-br');
+    const sizeMb = Math.max(1, Math.round((onnxBytes + jsonBytes) / (1024 * 1024)));
+    const ramRequiredGb = quality === 'high' ? 1.5 : quality === 'medium' ? 1.0 : 0.6;
+    const displayRegion = langCode || [langFamily, langRegion].filter(Boolean).join('-') || 'multi';
+    const prettyVoice = voiceName.charAt(0).toUpperCase() + voiceName.slice(1);
+
+    seenIds.add(id);
+    entries.push({
+      id,
+      kind: 'tts',
+      engineId: 'piper',
+      name: `Piper · ${prettyVoice} (${displayRegion}, ${quality})`,
+      languages: appLang === 'multi' ? ['pt-PT', 'en-GB'] : [appLang],
+      primaryLanguage: appLang,
+      languageVariant: displayRegion,
+      gender,
+      quality,
+      numSpeakers,
+      ...(Object.keys(speakerIdMap).length > 0 ? { speakerIdMap } : {}),
+      ...(modelCardUrl ? { modelCardUrl } : {}),
+      dynamicCatalog: true,
+      supportsPtPt,
+      ...(isPtBr
+        ? {
+            ptPtNote:
+              'Português do Brasil (pt-BR), não Europeu (pt-PT). Para pt-PT utilize pt_PT-tugao-medium.',
+          }
+        : {}),
+      sizeMb,
+      ramRequiredGb,
+      vramRequiredGb: 0,
+      supportsCpu: true,
+      supportsGpu: false,
+      license: 'Verificar MODEL_CARD (catálogo rhasspy/piper-voices)',
+      engineLicense: 'GPL-3.0 (piper1-gpl externo) / MIT (rhasspy/piper legado)',
+      weightsLicense: 'Verificar MODEL_CARD oficial',
+      commercialUse: 'external_check',
+      licenseNote:
+        'Modelo proveniente do índice oficial rhasspy/piper-voices. Consulte o MODEL_CARD antes de uso comercial.',
+      sourceProject: 'rhasspy/piper-voices',
+      qualityTier,
+      summary: `Voz Piper (${langNameNative || displayRegion}) · qualidade ${quality}${numSpeakers > 1 ? ` · ${numSpeakers} speakers` : ''}.`,
+      artifacts,
+    });
+  }
+
+  return entries;
+}
+
+export interface PiperModelCompatibilityReport {
+  modelId: string;
+  compatibleWithPiper193: boolean;
+  compatibleWithLegacy: boolean;
+  onnxFormatValid: boolean | null;
+  jsonConfigValid: boolean | null;
+  phonemeType: string | null;
+  languageCode: string | null;
+  espeakDataRequired: boolean;
+  espeakDataFound: boolean | null;
+  ramRequiredGb: number;
+  ramSufficient: boolean;
+  notes: string[];
+}
+
+export function assessPiperModelCompatibility(
+  entry: CuratedVoiceModelEntry,
+  options: {
+    piperVariant?: PiperVariant | null;
+    piperVersion?: string | null;
+    meetsPiper15?: boolean | null;
+    espeakDataFound?: boolean | null;
+    availableRamGb?: number | null;
+    onnxFormatValid?: boolean | null;
+    jsonConfigValid?: boolean | null;
+    phonemeType?: string | null;
+    languageCode?: string | null;
+  } = {}
+): PiperModelCompatibilityReport {
+  const notes: string[] = [];
+  const phonemeType = options.phonemeType ?? entry.phonemeType ?? 'espeak';
+  const espeakDataRequired = phonemeType.toLowerCase().includes('espeak');
+  const requiresPiper15 = Boolean(entry.minPiperVersion);
+
+  const compatibleWithPiper193 = options.onnxFormatValid !== false && options.jsonConfigValid !== false;
+  let compatibleWithLegacy = !requiresPiper15 && options.onnxFormatValid !== false && options.jsonConfigValid !== false;
+  if (requiresPiper15) {
+    compatibleWithLegacy = false;
+    notes.push(`Requer Piper >= ${entry.minPiperVersion} (incompatível com binários legados < 1.5).`);
+  }
+
+  if (options.espeakDataFound === false && espeakDataRequired) {
+    notes.push('Diretório espeak-ng-data não encontrado junto ao executável Piper.');
+  }
+  if (options.onnxFormatValid === false) {
+    notes.push('Ficheiro .onnx falhou validação estrutural.');
+  }
+  if (options.jsonConfigValid === false) {
+    notes.push('Ficheiro .onnx.json inválido ou em falta.');
+  }
+  if (options.piperVariant === 'rhasspy-cpp' && options.meetsPiper15 === false && requiresPiper15) {
+    notes.push(`Versão Piper instalada (${options.piperVersion || '< 1.5'}) é anterior ao mínimo exigido.`);
+  }
+
+  const ramSufficient =
+    typeof options.availableRamGb === 'number' && options.availableRamGb > 0
+      ? options.availableRamGb >= entry.ramRequiredGb
+      : true;
+  if (!ramSufficient) {
+    notes.push(`RAM estimada insuficiente (${entry.ramRequiredGb} GB recomendados).`);
+  }
+
+  return {
+    modelId: entry.id,
+    compatibleWithPiper193,
+    compatibleWithLegacy,
+    onnxFormatValid: options.onnxFormatValid ?? null,
+    jsonConfigValid: options.jsonConfigValid ?? null,
+    phonemeType,
+    languageCode: options.languageCode ?? entry.languageVariant ?? (entry.primaryLanguage === 'multi' ? null : entry.primaryLanguage),
+    espeakDataRequired,
+    espeakDataFound: options.espeakDataFound ?? null,
+    ramRequiredGb: entry.ramRequiredGb,
+    ramSufficient,
+    notes,
+  };
 }
 
 export function classifyVoiceRuntimeError(rawMessage: string): {

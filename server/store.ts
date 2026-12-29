@@ -223,6 +223,13 @@ export class LocalStore {
             ...defaults.voiceSettings,
             ...(parsed.voiceSettings ?? {}),
           },
+          voiceProfiles: Array.isArray(parsed.voiceProfiles) ? parsed.voiceProfiles : [],
+          agentVoiceConfigs:
+            parsed.agentVoiceConfigs &&
+            typeof parsed.agentVoiceConfigs === 'object' &&
+            !Array.isArray(parsed.agentVoiceConfigs)
+              ? parsed.agentVoiceConfigs
+              : {},
           appearance: {
             ...defaults.appearance,
             ...(parsed.appearance ?? {}),

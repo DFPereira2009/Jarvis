@@ -1959,6 +1959,8 @@ export interface OpenJarvisState {
   media: MediaState;
   auditLog: AuditEntry[];
   voiceSettings: VoiceSettings;
+  voiceProfiles?: import('./voiceProfiles').VoiceProfile[];
+  agentVoiceConfigs?: Record<string, import('./voiceProfiles').AgentVoiceConfig>;
   appearance: AppearanceSettings;
   performanceProfile?: PerformanceProfile;
   optimizationSnapshot?: OptimizationSnapshot | null;

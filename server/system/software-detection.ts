@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
+  PIPER_EXECUTABLE_NAMES,
   classifyEspeakHelpOutput,
   classifyPiperHelpOutput,
   classifyWhisperHelpOutput,
@@ -245,15 +246,42 @@ export async function detectVoiceCapabilities(options: {
     });
   }
 
-  const [whisperBin, piperBin, espeakBin] = await Promise.all([
+  const findFirstCompatiblePiper = async (): Promise<boolean> => {
+    const finder = platform === 'win32' ? 'where' : 'which';
+    const seen = new Set<string>();
+    const candidates: string[] = [];
+    for (const name of PIPER_EXECUTABLE_NAMES) {
+      try {
+        const { stdout } = await exec(finder, [name], 2500);
+        for (const line of String(stdout ?? '').split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          const key = platform === 'win32' ? trimmed.toLowerCase() : trimmed;
+          if (!seen.has(key)) {
+            seen.add(key);
+            candidates.push(trimmed);
+          }
+        }
+      } catch {
+        // ignore missing candidate
+      }
+    }
+    for (const candidate of candidates) {
+      if (await verifyCliHelp(candidate, classifyPiperHelpOutput, exec)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const [whisperBin, piperCompatible, espeakBin] = await Promise.all([
     findExecutable(['whisper-cli', 'whisper-cpp'], platform, exec),
-    findExecutable(['piper'], platform, exec),
+    findFirstCompatiblePiper(),
     findExecutable(['espeak-ng', 'espeak'], platform, exec),
   ]);
 
-  const [whisperCompatible, piperCompatible, espeakCompatible] = await Promise.all([
+  const [whisperCompatible, espeakCompatible] = await Promise.all([
     verifyCliHelp(whisperBin, classifyWhisperHelpOutput, exec),
-    verifyCliHelp(piperBin, classifyPiperHelpOutput, exec),
     verifyCliHelp(espeakBin, classifyEspeakHelpOutput, exec),
   ]);
 

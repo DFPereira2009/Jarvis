@@ -345,10 +345,12 @@ if ($ollamaPsProbe.ok -and $ollamaPsProbe.data -and $ollamaPsProbe.data.models) 
 $voiceExtraBins = @(
     (Join-Path $env:LOCALAPPDATA "Programs\whisper.cpp"),
     (Join-Path $env:LOCALAPPDATA "Programs\piper"),
+    (Join-Path $env:LOCALAPPDATA "Programs\piper1-gpl"),
+    (Join-Path $env:LOCALAPPDATA "Programs\libpiper"),
     (Join-Path $env:LOCALAPPDATA "Jarvis\bin")
 )
 $whisperExe = Find-ToolBinary -Names @("whisper-cli", "whisper-cpp") -ExtraDirs $voiceExtraBins
-$piperExe = Find-ToolBinary -Names @("piper") -ExtraDirs $voiceExtraBins
+$piperExe = Find-ToolBinary -Names @("piper", "piper-tts", "piper_exe") -ExtraDirs $voiceExtraBins
 $espeakExe = Find-ToolBinary -Names @("espeak-ng", "espeak") -ExtraDirs @(
     "C:\Program Files\eSpeak NG",
     "C:\Program Files (x86)\eSpeak NG",
