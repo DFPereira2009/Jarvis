@@ -28,6 +28,19 @@ function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
+function makeIsolatedVoiceEnv(tmp: string): NodeJS.ProcessEnv {
+  const userProfile = path.join(tmp, 'empty-userprofile');
+  const localAppData = path.join(tmp, 'empty-localappdata');
+  fs.mkdirSync(userProfile, { recursive: true });
+  fs.mkdirSync(localAppData, { recursive: true });
+  return {
+    USERPROFILE: userProfile,
+    LOCALAPPDATA: localAppData,
+    PATH: '',
+    Path: '',
+  };
+}
+
 function makeChunkedStream(chunks: Uint8Array[], delayMs = 0): ReadableStream<Uint8Array> {
   return new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -558,6 +571,8 @@ eSpeak NG text-to-speech: 1.51
   const service = new VoiceService({
     cacheDir,
     modelManager: mgr,
+    platform: 'linux',
+    env: makeIsolatedVoiceEnv(tmp),
     execRunner: fakeExec,
     fetchImpl: async (url) => {
       if (String(url).endsWith('/health')) return new Response('ok', { status: 200 });
@@ -909,7 +924,13 @@ eSpeak NG text-to-speech: 1.51
     throw new Error(`unexpected exec ${file}`);
   };
 
-  const service = new VoiceService({ cacheDir, modelManager: mgr, execRunner });
+  const service = new VoiceService({
+    cacheDir,
+    modelManager: mgr,
+    platform: 'linux',
+    env: makeIsolatedVoiceEnv(tmp),
+    execRunner,
+  });
 
   try {
     // 1. Binaries valid but NO models installed -> model_missing & available: false
@@ -2013,7 +2034,13 @@ test('VoiceService: Piper Tugão .onnx.json defaults, safe CLI capability flags,
   };
 
   const mgr = new VoiceModelManager({ modelsDir, externalSearchDirs: [] });
-  const service = new VoiceService({ cacheDir, modelManager: mgr, execRunner });
+  const service = new VoiceService({
+    cacheDir,
+    modelManager: mgr,
+    platform: 'linux',
+    env: makeIsolatedVoiceEnv(tmp),
+    execRunner,
+  });
 
   try {
     const probes = await service.probeEngines({ forceRefresh: true });
@@ -2490,12 +2517,14 @@ test('VoiceService: Piper C++ PE/DLL/espeak-ng-data security checks, CMake layou
     );
 
     // Ensure rejected binaries are NEVER spawned by VoiceService
+    const isolatedEnv = makeIsolatedVoiceEnv(tmp);
     const spawnedPaths: string[] = [];
     const rejectService = new VoiceService({
       cacheDir,
       modelManager: mgr,
       platform: 'win32',
       targetArch: 'x64',
+      env: isolatedEnv,
       piperSearchDirs: [],
       execRunner: async (file, args) => {
         if (file === 'where') {
@@ -2563,6 +2592,7 @@ test('VoiceService: Piper C++ PE/DLL/espeak-ng-data security checks, CMake layou
       modelManager: mgr,
       platform: 'win32',
       targetArch: 'x64',
+      env: isolatedEnv,
       piperSearchDirs: [path.dirname(cmakeExe)],
       execRunner: async (file, args, options) => {
         if (file === 'where') {
