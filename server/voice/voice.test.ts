@@ -70,6 +70,22 @@ usage: piper [options]
 `;
 
 const PIPER_GPL_HELP = `
+usage: piper_exe [options]
+  -m / --model FILE          path to ONNX voice model
+  -c / --config FILE         path to JSON voice config
+  -f / --output_file FILE    path to output WAV file
+  -d / --output_dir DIR      path to output directory
+  -s / --speaker ID          speaker id
+  --noise_scale VALUE        generator noise
+  --length_scale VALUE       phoneme length scale
+  --noise_w VALUE            phoneme width noise
+  --espeak_data DIR          path to espeak-ng-data
+  --data_dir DIR             path to data directory
+  --g2pw_dir DIR             path to g2pW directory
+  --json-input               read JSON lines from stdin
+`;
+
+const PIPER_GPL_HYPHEN_HELP = `
 usage: piper [options]
   --model FILE          path to ONNX voice model
   --output-file FILE    path to output WAV file
@@ -454,9 +470,16 @@ test('VoiceService: Piper variants (rhasspy-cpp vs piper1-gpl vs unknown) via UT
   assert.equal(classifyWhisperHelpOutput(PYTHON_WHISPER_HELP).variant, 'incompatible-python');
   assert.equal(classifyPiperHelpOutput(PIPER_RHASSPY_HELP).variant, 'rhasspy-cpp');
   assert.equal(classifyPiperHelpOutput(PIPER_GPL_HELP).variant, 'piper1-gpl');
+  assert.equal(classifyPiperHelpOutput(PIPER_GPL_HYPHEN_HELP).variant, 'piper1-gpl');
   assert.equal(classifyPiperHelpOutput('random cli tool').compatible, false);
-  assert.ok(!buildPiperArgs('rhasspy-cpp', '/m.onnx', '/o.wav', 1.0).includes('--input_file'));
-  assert.ok(!buildPiperArgs('piper1-gpl', '/m.onnx', '/o.wav', 1.0).includes('--input-file'));
+  const defaultRhasspyArgs = buildPiperArgs('rhasspy-cpp', '/m.onnx', '/o.wav', 1.0);
+  const defaultGplArgs = buildPiperArgs('piper1-gpl', '/m.onnx', '/o.wav', 1.0);
+  assert.ok(defaultRhasspyArgs.includes('--output_file') && defaultRhasspyArgs.includes('--length_scale'));
+  assert.ok(defaultGplArgs.includes('--output_file') && defaultGplArgs.includes('--length_scale'));
+  assert.ok(!defaultRhasspyArgs.includes('--input_file'));
+  assert.ok(!defaultGplArgs.includes('--input-file'));
+  assert.ok(!defaultGplArgs.includes('--sentence-silence'));
+  assert.ok(!defaultGplArgs.includes('--volume'));
 
   const tmp = makeTempDir('jarvis-voice-svc-');
   const modelsDir = path.join(tmp, 'models');
@@ -633,7 +656,7 @@ eSpeak NG text-to-speech: 1.51
     assert.equal(capturedPiperStdin, 'Olá em Português de Portugal: ação, coração!\n');
     assert.equal(fs.readdirSync(path.join(cacheDir, 'voice-tmp')).length, 0);
 
-    // 6. Piper piper1-gpl variant via UTF-8 stdin (no --input-file / --input_file)
+    // 6. Piper piper1-gpl 1.9.3 C++ variant via UTF-8 stdin (underscore flags, no --input-file / --input_file)
     piperHelp = PIPER_GPL_HELP;
     await service.probeEngines({ forceRefresh: true });
     const piperGplRes = await service.synthesizeSpeech({
@@ -646,11 +669,30 @@ eSpeak NG text-to-speech: 1.51
       pitch: 1.0,
     });
     assert.equal(piperGplRes.ok, true);
+    assert.ok(capturedPiperArgs.includes('--output_file'));
+    assert.ok(capturedPiperArgs.includes('--length_scale'));
+    assert.ok(!capturedPiperArgs.includes('--input-file'));
+    assert.ok(!capturedPiperArgs.includes('--input_file'));
+    assert.ok(!capturedPiperArgs.includes('--sentence-silence'));
+    assert.ok(!capturedPiperArgs.includes('--volume'));
+    assert.equal(capturedPiperStdin, 'Teste piper1-gpl.\n');
+
+    // 6b. Hyphenated piper1-gpl CLI variant still works cleanly when --help advertises hyphen flags
+    piperHelp = PIPER_GPL_HYPHEN_HELP;
+    await service.probeEngines({ forceRefresh: true });
+    const piperGplHyphenRes = await service.synthesizeSpeech({
+      requestId: 'tts-piper-gpl-hyphen',
+      text: 'Teste hyphen.',
+      engineId: 'piper',
+      modelId: 'piper-pt-pt-tugao-medium',
+      language: 'pt-PT',
+      rate: 1.2,
+      pitch: 1.0,
+    });
+    assert.equal(piperGplHyphenRes.ok, true);
     assert.ok(capturedPiperArgs.includes('--output-file'));
     assert.ok(capturedPiperArgs.includes('--length-scale'));
     assert.ok(!capturedPiperArgs.includes('--input-file'));
-    assert.ok(!capturedPiperArgs.includes('--input_file'));
-    assert.equal(capturedPiperStdin, 'Teste piper1-gpl.\n');
 
     // 7. Unknown Piper binary rejected as incompatible_binary
     piperHelp = 'not piper at all';
@@ -853,7 +895,7 @@ eSpeak NG text-to-speech: 1.51
         if (piperVersionOut === 'THROW') throw new Error('unknown option --version');
         return { stdout: piperVersionOut, stderr: '' };
       }
-      const outIdx = args.indexOf('--output-file');
+      const outIdx = args.includes('--output_file') ? args.indexOf('--output_file') : args.indexOf('--output-file');
       if (outIdx !== -1) fs.writeFileSync(args[outIdx + 1], validWav);
       return { stdout: '', stderr: '' };
     }
@@ -1891,40 +1933,47 @@ test('VoiceService: Piper Tugão .onnx.json defaults, safe CLI capability flags,
   assert.equal(modelDefaults.sampleRate, 22050);
   assert.equal(modelDefaults.voiceCode, 'pt-pt');
 
-  // buildPiperArgs emits ONLY capabilities actually present in --help
-  const gplFullHelp = `
-usage: piper [options]
-  --model FILE
-  --output-file FILE
-  --length-scale VALUE
-  --noise-scale VALUE
-  --noise-w-scale VALUE
-  --sentence-silence SECONDS
-  --volume VALUE
-`;
-  const gplCaps = detectPiperCapabilities(gplFullHelp);
+  // buildPiperArgs emits ONLY capabilities actually present in real OHF-Voice 1.9.3 C++ --help
+  const gplCaps = detectPiperCapabilities(PIPER_GPL_HELP);
+  assert.equal(gplCaps.modelFlag, '--model');
+  assert.equal(gplCaps.outputFileFlag, '--output_file');
+  assert.equal(gplCaps.lengthScaleFlag, '--length_scale');
+  assert.equal(gplCaps.noiseScaleFlag, '--noise_scale');
+  assert.equal(gplCaps.noiseWidthFlag, '--noise_w');
+  assert.equal(gplCaps.speakerFlag, '--speaker');
+  assert.equal(gplCaps.espeakDataFlag, '--espeak_data');
+  assert.equal(gplCaps.sentenceSilenceFlag, null);
+  assert.equal(gplCaps.volumeFlag, null);
+
   const gplArgsNoVol = buildPiperArgs('piper1-gpl', tugaoOnnx, '/out.wav', 1 / 1.15, {
     capabilities: gplCaps,
     noiseScale: 0.62,
     noiseWidth: 0.78,
     sentenceSilence: 0.25,
+    speakerId: 0,
+    espeakDataDir: 'C:\\piper\\bin\\espeak-ng-data',
     volume: 0.5,
-    applyVolumeFlag: false,
+    applyVolumeFlag: true,
   });
   assert.deepEqual(gplArgsNoVol, [
     '--model',
     tugaoOnnx,
-    '--output-file',
+    '--output_file',
     '/out.wav',
-    '--length-scale',
+    '--length_scale',
     '0.87',
-    '--noise-scale',
+    '--noise_scale',
     '0.62',
-    '--noise-w-scale',
+    '--noise_w',
     '0.78',
-    '--sentence-silence',
-    '0.25',
+    '--speaker',
+    '0',
+    '--espeak_data',
+    'C:\\piper\\bin\\espeak-ng-data',
   ]);
+  assert.equal(gplArgsNoVol.includes('--sentence-silence'), false);
+  assert.equal(gplArgsNoVol.includes('--sentence_silence'), false);
+  assert.equal(gplArgsNoVol.includes('--noise-w-scale'), false);
   assert.equal(gplArgsNoVol.includes('--volume'), false);
 
   const minimalArgs = buildPiperArgs('rhasspy-cpp', tugaoOnnx, '/out.wav', 1 / 1.15, {
@@ -1932,15 +1981,17 @@ usage: piper [options]
     noiseScale: 0.5,
     noiseWidth: 0.5,
     sentenceSilence: 0.4,
+    espeakDataDir: '/espeak-ng-data',
   });
   assert.equal(minimalArgs.includes('--noise_scale'), false);
   assert.equal(minimalArgs.includes('--noise_w'), false);
   assert.equal(minimalArgs.includes('--sentence_silence'), false);
+  assert.equal(minimalArgs.includes('--espeak_data'), false);
 
   const validWav = makeValidWhisperWav(0.2);
   let capturedArgs: string[] = [];
   let capturedStdin = '';
-  let currentHelp = gplFullHelp;
+  let currentHelp = PIPER_GPL_HELP;
 
   const execRunner: ExecFileRunner = async (file, args, options) => {
     if (file === 'which' || file === 'where') {
@@ -1949,7 +2000,7 @@ usage: piper [options]
     }
     if (file.endsWith('piper')) {
       if (args.includes('--help')) return { stdout: currentHelp, stderr: '' };
-      if (args.includes('--version')) return { stdout: 'piper 1.5.2', stderr: '' };
+      if (args.includes('--version')) return { stdout: 'piper_exe 1.9.3', stderr: '' };
       capturedArgs = args;
       capturedStdin = typeof options.stdin === 'string' ? options.stdin : options.stdin?.toString('utf8') ?? '';
       const outFlag = args.includes('--output-file') ? '--output-file' : '--output_file';
@@ -1966,11 +2017,13 @@ usage: piper [options]
   try {
     const probes = await service.probeEngines({ forceRefresh: true });
     const piperProbe = probes.find((p) => p.id === 'piper')!;
-    assert.equal(piperProbe.capabilities?.noiseWidthFlag, '--noise-w-scale');
-    assert.equal(piperProbe.capabilities?.sentenceSilenceFlag, '--sentence-silence');
+    assert.equal(piperProbe.variant, 'piper1-gpl');
+    assert.equal(piperProbe.capabilities?.noiseWidthFlag, '--noise_w');
+    assert.equal(piperProbe.capabilities?.sentenceSilenceFlag, null);
+    assert.equal(piperProbe.capabilities?.espeakDataFlag, '--espeak_data');
     assert.equal(service.getPiperRecommendedDefaults('piper-pt-pt-tugao-medium').noiseScale, 0.62);
 
-    // 1. PT-PT synthesis normalizes benchmark text and uses .onnx.json defaults + rate 1.15 -> length-scale 0.87
+    // 1. PT-PT synthesis normalizes benchmark text and uses .onnx.json defaults + real 1.9.3 underscore flags
     const ptRes = await service.synthesizeSpeech({
       requestId: 'tts-tugao-norm',
       text: 'Hoje são 29 de dezembro de 2026, são 09:30, temperatura 18,5 °C.',
@@ -1979,15 +2032,20 @@ usage: piper [options]
       language: 'pt-PT',
       rate: 1.15,
       pitch: 1.0,
+      sentenceSilence: 0.2,
     });
     assert.equal(ptRes.ok, true);
     assert.match(capturedStdin, /vinte e nove de dezembro de dois mil e vinte e seis/);
     assert.match(capturedStdin, /nove horas e trinta minutos/);
     assert.match(capturedStdin, /dezoito vírgula cinco graus Celsius/);
-    assert.ok(capturedArgs.includes('--length-scale') && capturedArgs.includes('0.87'));
-    assert.ok(capturedArgs.includes('--noise-scale') && capturedArgs.includes('0.62'));
-    assert.ok(capturedArgs.includes('--noise-w-scale') && capturedArgs.includes('0.78'));
-    assert.ok(capturedArgs.includes('--sentence-silence') && capturedArgs.includes('0.2'));
+    assert.ok(capturedArgs.includes('--output_file'));
+    assert.ok(capturedArgs.includes('--length_scale') && capturedArgs.includes('0.87'));
+    assert.ok(capturedArgs.includes('--noise_scale') && capturedArgs.includes('0.62'));
+    assert.ok(capturedArgs.includes('--noise_w') && capturedArgs.includes('0.78'));
+    assert.equal(capturedArgs.includes('--sentence-silence'), false);
+    assert.equal(capturedArgs.includes('--sentence_silence'), false);
+    assert.equal(capturedArgs.includes('--noise-w-scale'), false);
+    assert.equal(capturedArgs.includes('--volume'), false);
 
     // 2. en-GB synthesis must NOT apply PT-PT text normalization
     const enRes = await service.synthesizeSpeech({
@@ -2075,12 +2133,24 @@ function writeCompletePiperDir(
   arch: 'x64' | 'x86' | 'arm64' | 'invalid' = 'x64',
   opts: {
     onnxRuntime?: boolean;
+    providersSharedDll?: boolean;
+    piperDll?: boolean;
     espeakDll?: boolean;
+    dllArch?: 'x64' | 'x86' | 'arm64' | 'invalid';
     espeakData?: 'full' | 'empty' | 'missing';
     cmakeLayout?: boolean;
   } = {}
 ): string {
-  const { onnxRuntime = true, espeakDll = true, espeakData = 'full', cmakeLayout = false } = opts;
+  const isOhfExe = exeName.toLowerCase() === 'piper_exe.exe';
+  const {
+    onnxRuntime = true,
+    providersSharedDll = isOhfExe,
+    piperDll = isOhfExe,
+    espeakDll = !isOhfExe,
+    dllArch = arch === 'invalid' ? 'x64' : arch,
+    espeakData = 'full',
+    cmakeLayout = false,
+  } = opts;
   const binDir = cmakeLayout ? path.join(dir, 'bin') : dir;
   const libDir = cmakeLayout ? path.join(dir, 'lib') : dir;
   const dataDir = cmakeLayout ? path.join(dir, 'share', 'espeak-ng-data') : path.join(dir, 'espeak-ng-data');
@@ -2091,8 +2161,11 @@ function writeCompletePiperDir(
   const exePath = path.join(binDir, exeName);
   fs.writeFileSync(exePath, makeFakePeExecutable(arch));
 
-  if (onnxRuntime) fs.writeFileSync(path.join(libDir, 'onnxruntime.dll'), Buffer.from('onnxrt'));
-  if (espeakDll) fs.writeFileSync(path.join(libDir, 'espeak-ng.dll'), Buffer.from('espeakdll'));
+  const dllBytes = makeFakePeExecutable(dllArch);
+  if (onnxRuntime) fs.writeFileSync(path.join(libDir, 'onnxruntime.dll'), dllBytes);
+  if (providersSharedDll) fs.writeFileSync(path.join(libDir, 'onnxruntime_providers_shared.dll'), dllBytes);
+  if (piperDll) fs.writeFileSync(path.join(libDir, 'piper.dll'), dllBytes);
+  if (espeakDll) fs.writeFileSync(path.join(libDir, 'espeak-ng.dll'), dllBytes);
   if (espeakData === 'full') {
     fs.mkdirSync(dataDir, { recursive: true });
     fs.writeFileSync(path.join(dataDir, 'pt_dict'), Buffer.from('dict'));
@@ -2130,20 +2203,17 @@ test('VoiceService: Piper 1.9.3 C++ executable discovery, ranking, legacy fallba
 
   const badExe = writeCompletePiperDir(dirBad, 'piper.exe', 'x64');
   const legacyExe = writeCompletePiperDir(dirLegacy, 'piper.exe', 'x64');
-  const ttsExe = writeCompletePiperDir(dirTts, 'piper-tts.exe', 'x64');
-  const libpiperExe = writeCompletePiperDir(dir193, 'piper_exe.exe', 'x64');
+  const ttsExe = writeCompletePiperDir(dirTts, 'piper-tts.exe', 'x64', { piperDll: true, espeakDll: false });
+  // Real OHF-Voice/piper1-gpl 1.9.3 layout: bin/piper_exe.exe + piper.dll + onnxruntime.dll + onnxruntime_providers_shared.dll + espeak-ng-data/ (NO espeak-ng.dll, NO piper_phonemize.dll)
+  const libpiperExe = writeCompletePiperDir(dir193, 'piper_exe.exe', 'x64', {
+    piperDll: true,
+    onnxRuntime: true,
+    providersSharedDll: true,
+    espeakDll: false,
+    espeakData: 'full',
+  });
 
-  const PIPER_193_HELP = `
-OHF-Voice/piper1-gpl libpiper 1.9.3
-usage: piper_exe [options]
-  --model FILE
-  --config FILE
-  --output-file FILE
-  --length-scale VALUE
-  --noise-scale VALUE
-  --noise-w-scale VALUE
-  --sentence-silence SECONDS
-`;
+  const PIPER_193_HELP = `OHF-Voice/piper1-gpl libpiper 1.9.3\n${PIPER_GPL_HELP}`;
   const validWav = makeValidWhisperWav(0.2);
 
   // Case 1: Skip bogus piper.exe and prefer piper_exe.exe 1.9.3 over legacy piper.exe 1.2.0
@@ -2173,8 +2243,14 @@ usage: piper_exe [options]
     if (file === libpiperExe) {
       if (args.includes('--help')) return { stdout: PIPER_193_HELP, stderr: '' };
       if (args.includes('--version')) return { stdout: 'libpiper version: 1.9.3 (onnxruntime 1.20.1)', stderr: '' };
-      assert.ok((options.stdin ?? '').toString().includes('olá') || (options.stdin ?? '').toString().length > 0);
-      const idx = args.indexOf('--output-file');
+      assert.ok((options.stdin ?? '').toString().length > 0);
+      assert.equal(args.includes('--sentence-silence'), false);
+      assert.equal(args.includes('--noise-w-scale'), false);
+      assert.equal(args.includes('--volume'), false);
+      assert.ok(args.includes('--output_file'));
+      assert.ok(args.includes('--length_scale'));
+      assert.ok(args.includes('--espeak_data'));
+      const idx = args.indexOf('--output_file');
       if (idx !== -1) fs.writeFileSync(args[idx + 1], validWav);
       return { stdout: '', stderr: '' };
     }
@@ -2342,25 +2418,75 @@ test('VoiceService: Piper C++ PE/DLL/espeak-ng-data security checks, CMake layou
     assert.equal(inspectPeArchitecture(arm64Exe), 'arm64');
     assert.equal(inspectPeArchitecture(corruptExe), 'unknown');
 
-    // 2. Missing onnxruntime.dll, missing espeak-ng.dll, missing/empty espeak-ng-data, symlink, corrupt PE, wrong arch
+    // 2. Real OHF-Voice 1.9.3 bin/ layout WITHOUT espeak-ng.dll and WITHOUT piper_phonemize.dll MUST PASS
+    const realOhfBinExe = writeCompletePiperDir(path.join(tmp, 'real-ohf-bin'), 'piper_exe.exe', 'x64', {
+      piperDll: true,
+      onnxRuntime: true,
+      providersSharedDll: true,
+      espeakDll: false,
+      espeakData: 'full',
+    });
+    const realOhfDeps = inspectPiperRuntimeDependencies(realOhfBinExe, { platform: 'win32', targetArch: 'x64' });
+    assert.equal(realOhfDeps.ok, true);
+    assert.equal(realOhfDeps.layout, 'ohf-libpiper');
+    assert.ok(realOhfDeps.piperDll);
+    assert.ok(realOhfDeps.onnxRuntimeDll);
+    assert.ok(realOhfDeps.onnxRuntimeProvidersSharedDll);
+    assert.equal(realOhfDeps.espeakNgDll, null);
+    assert.equal(realOhfDeps.piperPhonemizeDll, null);
+    assert.ok(realOhfDeps.espeakNgDataDir);
+
+    // 3. Reject missing piper.dll (for OHF-Voice), missing onnxruntime.dll, missing espeak-ng.dll (for legacy piper.exe),
+    //    missing/empty espeak-ng-data, symlink exe/dll, corrupt PE exe/dll, and wrong arch exe/dll
+    const noPiperDllExe = writeCompletePiperDir(path.join(tmp, 'no-piper-dll'), 'piper_exe.exe', 'x64', {
+      piperDll: false,
+      onnxRuntime: true,
+      espeakDll: false,
+    });
     const noOnnxExe = writeCompletePiperDir(path.join(tmp, 'no-onnx'), 'piper_exe.exe', 'x64', { onnxRuntime: false });
-    const noEspeakDllExe = writeCompletePiperDir(path.join(tmp, 'no-espeak-dll'), 'piper_exe.exe', 'x64', { espeakDll: false });
+    const legacyNoEspeakDllExe = writeCompletePiperDir(path.join(tmp, 'legacy-no-espeak-dll'), 'piper.exe', 'x64', {
+      piperDll: false,
+      onnxRuntime: true,
+      espeakDll: false,
+    });
     const noEspeakDataExe = writeCompletePiperDir(path.join(tmp, 'no-espeak-data'), 'piper_exe.exe', 'x64', { espeakData: 'missing' });
     const emptyEspeakDataExe = writeCompletePiperDir(path.join(tmp, 'empty-espeak-data'), 'piper_exe.exe', 'x64', { espeakData: 'empty' });
+    const wrongArchDllExe = writeCompletePiperDir(path.join(tmp, 'wrong-arch-dll'), 'piper_exe.exe', 'x64', { dllArch: 'x86' });
+    const corruptDllExe = writeCompletePiperDir(path.join(tmp, 'corrupt-dll'), 'piper_exe.exe', 'x64', { dllArch: 'invalid' });
     const symlinkDir = path.join(tmp, 'symlink-dir');
     fs.mkdirSync(symlinkDir, { recursive: true });
     const symlinkExe = path.join(symlinkDir, 'piper_exe.exe');
     fs.symlinkSync(x64Exe, symlinkExe);
 
+    const symlinkDllDir = path.join(tmp, 'symlink-dll-dir');
+    const symlinkDllExe = writeCompletePiperDir(symlinkDllDir, 'piper_exe.exe', 'x64', { piperDll: false });
+    fs.symlinkSync(path.join(path.dirname(x64Exe), 'piper.dll'), path.join(symlinkDllDir, 'piper.dll'));
+
+    const corruptProviderDir = path.join(tmp, 'corrupt-provider-dir');
+    const corruptProviderExe = writeCompletePiperDir(corruptProviderDir, 'piper_exe.exe', 'x64', { providersSharedDll: false });
+    fs.writeFileSync(path.join(corruptProviderDir, 'onnxruntime_providers_shared.dll'), Buffer.from('corrupt-not-pe'));
+
+    assert.equal(inspectPiperRuntimeDependencies(noPiperDllExe, { platform: 'win32', targetArch: 'x64' }).ok, false);
+    assert.match(inspectPiperRuntimeDependencies(noPiperDllExe, { platform: 'win32', targetArch: 'x64' }).missing.join(','), /piper\.dll/);
     assert.equal(inspectPiperRuntimeDependencies(noOnnxExe, { platform: 'win32', targetArch: 'x64' }).ok, false);
     assert.match(inspectPiperRuntimeDependencies(noOnnxExe, { platform: 'win32', targetArch: 'x64' }).missing.join(','), /onnxruntime\.dll/);
-    assert.equal(inspectPiperRuntimeDependencies(noEspeakDllExe, { platform: 'win32', targetArch: 'x64' }).ok, false);
-    assert.match(inspectPiperRuntimeDependencies(noEspeakDllExe, { platform: 'win32', targetArch: 'x64' }).missing.join(','), /espeak-ng\.dll/);
+    assert.equal(inspectPiperRuntimeDependencies(legacyNoEspeakDllExe, { platform: 'win32', targetArch: 'x64' }).ok, false);
+    assert.match(inspectPiperRuntimeDependencies(legacyNoEspeakDllExe, { platform: 'win32', targetArch: 'x64' }).missing.join(','), /espeak-ng\.dll/);
     assert.equal(inspectPiperRuntimeDependencies(noEspeakDataExe, { platform: 'win32', targetArch: 'x64' }).ok, false);
     assert.equal(inspectPiperRuntimeDependencies(emptyEspeakDataExe, { platform: 'win32', targetArch: 'x64' }).ok, false);
     assert.equal(inspectPiperRuntimeDependencies(x86Exe, { platform: 'win32', targetArch: 'x64' }).ok, false);
     assert.equal(inspectPiperRuntimeDependencies(corruptExe, { platform: 'win32', targetArch: 'x64' }).ok, false);
+    assert.equal(inspectPiperRuntimeDependencies(wrongArchDllExe, { platform: 'win32', targetArch: 'x64' }).ok, false);
+    assert.match(inspectPiperRuntimeDependencies(wrongArchDllExe, { platform: 'win32', targetArch: 'x64' }).missing.join(','), /x86/);
+    assert.equal(inspectPiperRuntimeDependencies(corruptDllExe, { platform: 'win32', targetArch: 'x64' }).ok, false);
     assert.equal(inspectPiperRuntimeDependencies(symlinkExe, { platform: 'win32', targetArch: 'x64' }).ok, false);
+    assert.equal(inspectPiperRuntimeDependencies(symlinkDllExe, { platform: 'win32', targetArch: 'x64' }).ok, false);
+    assert.match(inspectPiperRuntimeDependencies(symlinkDllExe, { platform: 'win32', targetArch: 'x64' }).missing.join(','), /symlink/);
+    assert.equal(inspectPiperRuntimeDependencies(corruptProviderExe, { platform: 'win32', targetArch: 'x64' }).ok, false);
+    assert.match(
+      inspectPiperRuntimeDependencies(corruptProviderExe, { platform: 'win32', targetArch: 'x64' }).missing.join(','),
+      /onnxruntime_providers_shared\.dll/
+    );
 
     // Ensure rejected binaries are NEVER spawned by VoiceService
     const spawnedPaths: string[] = [];
@@ -2374,7 +2500,19 @@ test('VoiceService: Piper C++ PE/DLL/espeak-ng-data security checks, CMake layou
         if (file === 'where') {
           if (args[0] === 'piper_exe') {
             return {
-              stdout: [noOnnxExe, noEspeakDllExe, emptyEspeakDataExe, x86Exe, corruptExe, symlinkExe].join('\r\n') + '\r\n',
+              stdout:
+                [
+                  noPiperDllExe,
+                  noOnnxExe,
+                  emptyEspeakDataExe,
+                  x86Exe,
+                  corruptExe,
+                  wrongArchDllExe,
+                  corruptDllExe,
+                  symlinkExe,
+                  symlinkDllExe,
+                  corruptProviderExe,
+                ].join('\r\n') + '\r\n',
               stderr: '',
             };
           }
@@ -2395,13 +2533,21 @@ test('VoiceService: Piper C++ PE/DLL/espeak-ng-data security checks, CMake layou
       await rejectService.shutdown();
     }
 
-    // 3. CMake install layout (bin/piper_exe.exe + lib/*.dll + share/espeak-ng-data) with spaces & non-ASCII
+    // 4. CMake install layout (bin/piper_exe.exe + lib/*.dll + share/espeak-ng-data) with spaces & non-ASCII, WITHOUT espeak-ng.dll
     const installRoot = path.join(tmp, 'Dir com Espaços e João Tugão');
-    const cmakeExe = writeCompletePiperDir(installRoot, 'piper_exe.exe', 'x64', { cmakeLayout: true });
+    const cmakeExe = writeCompletePiperDir(installRoot, 'piper_exe.exe', 'x64', {
+      cmakeLayout: true,
+      piperDll: true,
+      onnxRuntime: true,
+      providersSharedDll: true,
+      espeakDll: false,
+    });
     const cmakeDeps = inspectPiperRuntimeDependencies(cmakeExe, { platform: 'win32', targetArch: 'x64' });
     assert.equal(cmakeDeps.ok, true);
+    assert.equal(cmakeDeps.layout, 'ohf-libpiper');
+    assert.ok(cmakeDeps.piperDll?.includes(path.join(installRoot, 'lib')));
     assert.ok(cmakeDeps.onnxRuntimeDll?.includes(path.join(installRoot, 'lib')));
-    assert.ok(cmakeDeps.espeakNgDll?.includes(path.join(installRoot, 'lib')));
+    assert.equal(cmakeDeps.espeakNgDll, null);
     assert.ok(cmakeDeps.espeakNgDataDir?.includes(path.join(installRoot, 'share', 'espeak-ng-data')));
 
     const validWav = makeValidWhisperWav(0.2);
@@ -2424,18 +2570,7 @@ test('VoiceService: Piper C++ PE/DLL/espeak-ng-data security checks, CMake layou
         }
         if (file === cmakeExe) {
           if (args.includes('--help')) {
-            return {
-              stdout: `
-OHF-Voice/piper1-gpl libpiper 1.9.3
-  --model FILE
-  --output-file FILE
-  --length-scale VALUE
-  --noise-scale VALUE
-  --noise-w-scale VALUE
-  --sentence-silence SECONDS
-`,
-              stderr: '',
-            };
+            return { stdout: PIPER_GPL_HELP, stderr: '' };
           }
           if (args.includes('--version')) return { stdout: 'piper_exe 1.9.3', stderr: '' };
           capturedCwd = options.cwd;
@@ -2450,7 +2585,7 @@ OHF-Voice/piper1-gpl libpiper 1.9.3
               options.signal?.addEventListener('abort', () => reject(new Error('AbortError: cancelled')));
             });
           }
-          const idx = args.indexOf('--output-file');
+          const idx = args.indexOf('--output_file');
           if (idx !== -1) fs.writeFileSync(args[idx + 1], validWav);
           return { stdout: '', stderr: '' };
         }
@@ -2476,10 +2611,15 @@ OHF-Voice/piper1-gpl libpiper 1.9.3
       assert.ok(capturedPathEnv.includes(path.join(installRoot, 'bin')));
       assert.ok(capturedPathEnv.includes(path.join(installRoot, 'lib')));
       assert.match(capturedStdin, /dezoito vírgula cinco por cento concluído/);
-      assert.ok(capturedArgs.includes('--length-scale') && capturedArgs.includes('0.87'));
-      assert.ok(capturedArgs.includes('--noise-scale') && capturedArgs.includes('0.65'));
-      assert.ok(capturedArgs.includes('--noise-w-scale') && capturedArgs.includes('0.82'));
-      assert.ok(capturedArgs.includes('--sentence-silence') && capturedArgs.includes('0.25'));
+      assert.ok(capturedArgs.includes('--output_file'));
+      assert.ok(capturedArgs.includes('--length_scale') && capturedArgs.includes('0.87'));
+      assert.ok(capturedArgs.includes('--noise_scale') && capturedArgs.includes('0.65'));
+      assert.ok(capturedArgs.includes('--noise_w') && capturedArgs.includes('0.82'));
+      assert.ok(capturedArgs.includes('--espeak_data') && capturedArgs.includes(cmakeDeps.espeakNgDataDir!));
+      assert.equal(capturedArgs.includes('--sentence-silence'), false);
+      assert.equal(capturedArgs.includes('--sentence_silence'), false);
+      assert.equal(capturedArgs.includes('--noise-w-scale'), false);
+      assert.equal(capturedArgs.includes('--volume'), false);
 
       // Error leaves no leftover temp files
       synthMode = 'error';
@@ -2730,7 +2870,7 @@ test('VoiceService: concurrent synthesis of 2 agents sharing exact same Piper mo
       }
       if (args.includes('--help')) {
         return {
-          stdout: 'usage: piper --model M --output-file O --length-scale L --noise-scale N --noise-w-scale W --sentence-silence S --speaker K',
+          stdout: PIPER_GPL_HELP,
           stderr: '',
         };
       }
@@ -2739,7 +2879,7 @@ test('VoiceService: concurrent synthesis of 2 agents sharing exact same Piper mo
       }
       invocations.push({ args: [...args], stdin: String(options.stdin ?? '') });
       await new Promise((r) => setTimeout(r, args.includes('1') ? 35 : 10));
-      const outIdx = args.indexOf('--output-file');
+      const outIdx = args.indexOf('--output_file');
       if (outIdx !== -1 && args[outIdx + 1]) {
         fs.writeFileSync(args[outIdx + 1], synthWav);
       }
@@ -2792,8 +2932,11 @@ test('VoiceService: concurrent synthesis of 2 agents sharing exact same Piper mo
     assert.ok(invA && invB);
     assert.equal(invA.args[invA.args.indexOf('--speaker') + 1], '1');
     assert.equal(invB.args[invB.args.indexOf('--speaker') + 1], '2');
-    assert.equal(invA.args[invA.args.indexOf('--length-scale') + 1], '1.11');
-    assert.equal(invB.args[invB.args.indexOf('--length-scale') + 1], '0.71');
+    assert.equal(invA.args[invA.args.indexOf('--length_scale') + 1], '1.11');
+    assert.equal(invB.args[invB.args.indexOf('--length_scale') + 1], '0.71');
+    assert.equal(invA.args.includes('--sentence-silence'), false);
+    assert.equal(invA.args.includes('--noise-w-scale'), false);
+    assert.equal(invA.args.includes('--volume'), false);
 
     // Out-of-range speaker ID rejected cleanly
     const badSpk = await service.synthesizeSpeech({

@@ -316,18 +316,41 @@ export function inspectPeArchitecture(filePath: string): PiperArchitecture {
   }
 }
 
-function findSafeRegularFile(candidates: string[]): string | null {
+interface DllInspectionResult {
+  foundPath: string | null;
+  architecture: PiperArchitecture | null;
+  error: string | null;
+}
+
+function inspectSafePeDll(candidates: string[], dllName: string, expectedArch: PiperArchitecture): DllInspectionResult {
+  let firstError: string | null = null;
   for (const candidate of candidates) {
+    let stat: fs.Stats;
     try {
-      const stat = fs.lstatSync(candidate);
-      if (stat.isFile() && !stat.isSymbolicLink() && stat.size > 0) {
-        return candidate;
-      }
+      stat = fs.lstatSync(candidate);
     } catch {
-      // not found
+      continue;
     }
+    if (stat.isSymbolicLink()) {
+      firstError = firstError ?? `${dllName} (symlink rejeitado)`;
+      continue;
+    }
+    if (!stat.isFile() || stat.size <= 0) {
+      firstError = firstError ?? `${dllName} (ficheiro inválido ou vazio)`;
+      continue;
+    }
+    const dllArch = inspectPeArchitecture(candidate);
+    if (dllArch === 'unknown') {
+      firstError = firstError ?? `${dllName} (PE inválido ou arquitetura não reconhecida)`;
+      continue;
+    }
+    if (dllArch !== expectedArch) {
+      firstError = firstError ?? `${dllName} (arquitetura ${dllArch} incompatível, esperado ${expectedArch})`;
+      continue;
+    }
+    return { foundPath: candidate, architecture: dllArch, error: null };
   }
-  return null;
+  return { foundPath: null, architecture: null, error: firstError };
 }
 
 function findSafeNonEmptyDirectory(candidates: string[]): string | null {
@@ -348,11 +371,27 @@ function findSafeNonEmptyDirectory(candidates: string[]): string | null {
 
 export function inspectPiperRuntimeDependencies(
   execPath: string,
-  options: { platform?: NodeJS.Platform; targetArch?: string } = {}
+  options: { platform?: NodeJS.Platform; targetArch?: string; variant?: PiperVariant } = {}
 ): PiperRuntimeDependencies {
   const platform = options.platform ?? process.platform;
   const targetArch = options.targetArch ?? process.arch;
   const isWindowsBinary = platform === 'win32' || /\.exe$/i.test(execPath);
+
+  const makeUnchecked = (detail: string): PiperRuntimeDependencies => ({
+    checked: false,
+    ok: true,
+    layout: 'unknown',
+    architecture: null,
+    architectureCompatible: true,
+    onnxRuntimeDll: null,
+    onnxRuntimeProvidersSharedDll: null,
+    espeakNgDll: null,
+    espeakNgDataDir: null,
+    piperDll: null,
+    piperPhonemizeDll: null,
+    missing: [],
+    detail,
+  });
 
   let stat: fs.Stats | null = null;
   try {
@@ -360,42 +399,20 @@ export function inspectPiperRuntimeDependencies(
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | undefined)?.code;
     if (code === 'ENOENT' && !isWindowsBinary) {
-      return {
-        checked: false,
-        ok: true,
-        architecture: null,
-        architectureCompatible: true,
-        onnxRuntimeDll: null,
-        espeakNgDll: null,
-        espeakNgDataDir: null,
-        piperDll: null,
-        piperPhonemizeDll: null,
-        missing: [],
-        detail: 'Verificação de dependências Windows não aplicável neste binário.',
-      };
+      return makeUnchecked('Verificação de dependências Windows não aplicável neste binário.');
     }
     if (code === 'ENOENT' && platform !== 'win32') {
       // Mocked non-existent Windows path in non-Windows unit test harnesses
-      return {
-        checked: false,
-        ok: true,
-        architecture: null,
-        architectureCompatible: true,
-        onnxRuntimeDll: null,
-        espeakNgDll: null,
-        espeakNgDataDir: null,
-        piperDll: null,
-        piperPhonemizeDll: null,
-        missing: [],
-        detail: 'Executável Windows não acessível localmente para inspeção de ficheiros.',
-      };
+      return makeUnchecked('Executável Windows não acessível localmente para inspeção de ficheiros.');
     }
     return {
       checked: true,
       ok: false,
+      layout: 'unknown',
       architecture: 'unknown',
       architectureCompatible: false,
       onnxRuntimeDll: null,
+      onnxRuntimeProvidersSharedDll: null,
       espeakNgDll: null,
       espeakNgDataDir: null,
       piperDll: null,
@@ -409,9 +426,11 @@ export function inspectPiperRuntimeDependencies(
     return {
       checked: true,
       ok: false,
+      layout: 'unknown',
       architecture: 'unknown',
       architectureCompatible: false,
       onnxRuntimeDll: null,
+      onnxRuntimeProvidersSharedDll: null,
       espeakNgDll: null,
       espeakNgDataDir: null,
       piperDll: null,
@@ -425,9 +444,11 @@ export function inspectPiperRuntimeDependencies(
     return {
       checked: true,
       ok: false,
+      layout: 'unknown',
       architecture: 'unknown',
       architectureCompatible: false,
       onnxRuntimeDll: null,
+      onnxRuntimeProvidersSharedDll: null,
       espeakNgDll: null,
       espeakNgDataDir: null,
       piperDll: null,
@@ -438,22 +459,11 @@ export function inspectPiperRuntimeDependencies(
   }
 
   if (!isWindowsBinary) {
-    return {
-      checked: false,
-      ok: true,
-      architecture: null,
-      architectureCompatible: true,
-      onnxRuntimeDll: null,
-      espeakNgDll: null,
-      espeakNgDataDir: null,
-      piperDll: null,
-      piperPhonemizeDll: null,
-      missing: [],
-      detail: 'Verificação de DLLs Windows não aplicável neste binário.',
-    };
+    return makeUnchecked('Verificação de DLLs Windows não aplicável neste binário.');
   }
 
   const execDir = path.dirname(execPath);
+  const execBase = path.basename(execPath).toLowerCase();
   const dllDirs = [
     execDir,
     path.join(execDir, 'lib'),
@@ -470,11 +480,30 @@ export function inspectPiperRuntimeDependencies(
     targetArch === 'arm64' ? 'arm64' : targetArch === 'ia32' || targetArch === 'x86' ? 'x86' : 'x64';
   const architectureCompatible = arch === expectedArch;
 
-  const onnxRuntimeDll = findSafeRegularFile(dllDirs.map((d) => path.join(d, 'onnxruntime.dll')));
-  const espeakNgDll = findSafeRegularFile(dllDirs.map((d) => path.join(d, 'espeak-ng.dll')));
+  const onnxRuntimeCheck = inspectSafePeDll(dllDirs.map((d) => path.join(d, 'onnxruntime.dll')), 'onnxruntime.dll', expectedArch);
+  const providersCheck = inspectSafePeDll(
+    dllDirs.map((d) => path.join(d, 'onnxruntime_providers_shared.dll')),
+    'onnxruntime_providers_shared.dll',
+    expectedArch
+  );
+  const piperDllCheck = inspectSafePeDll(dllDirs.map((d) => path.join(d, 'piper.dll')), 'piper.dll', expectedArch);
+  const espeakNgDllCheck = inspectSafePeDll(dllDirs.map((d) => path.join(d, 'espeak-ng.dll')), 'espeak-ng.dll', expectedArch);
+  const piperPhonemizeCheck = inspectSafePeDll(
+    dllDirs.map((d) => path.join(d, 'piper_phonemize.dll')),
+    'piper_phonemize.dll',
+    expectedArch
+  );
   const espeakNgDataDir = findSafeNonEmptyDirectory(dataDirs);
-  const piperDll = findSafeRegularFile(dllDirs.map((d) => path.join(d, 'piper.dll')));
-  const piperPhonemizeDll = findSafeRegularFile(dllDirs.map((d) => path.join(d, 'piper_phonemize.dll')));
+
+  // OHF-Voice/piper1-gpl 1.9.3 C++ (libpiper) links piper_exe.exe -> piper.dll -> onnxruntime.dll
+  // and does NOT depend on espeak-ng.dll or piper_phonemize.dll. Legacy rhasspy/piper ships without
+  // piper.dll and requires espeak-ng.dll.
+  const hasPiperDllArtifact = Boolean(piperDllCheck.foundPath || piperDllCheck.error);
+  const isOhfLayout =
+    options.variant === 'piper1-gpl' ||
+    hasPiperDllArtifact ||
+    execBase === 'piper_exe.exe';
+  const layout: 'ohf-libpiper' | 'rhasspy-cpp' = isOhfLayout ? 'ohf-libpiper' : 'rhasspy-cpp';
 
   const missing: string[] = [];
   if (!architectureCompatible) {
@@ -484,25 +513,58 @@ export function inspectPiperRuntimeDependencies(
         : `arquitetura ${arch} incompatível (esperado ${expectedArch})`
     );
   }
-  if (!onnxRuntimeDll) missing.push('onnxruntime.dll');
-  if (!espeakNgDll) missing.push('espeak-ng.dll');
-  if (!espeakNgDataDir) missing.push('espeak-ng-data');
+
+  if (!onnxRuntimeCheck.foundPath) {
+    missing.push(onnxRuntimeCheck.error ?? 'onnxruntime.dll');
+  }
+  // Optional provider DLL: reject only if present and corrupt/symlink/wrong-arch
+  if (!providersCheck.foundPath && providersCheck.error) {
+    missing.push(providersCheck.error);
+  }
+
+  if (layout === 'ohf-libpiper') {
+    if (!piperDllCheck.foundPath) {
+      missing.push(piperDllCheck.error ?? 'piper.dll');
+    }
+    // Optional for OHF-Voice: reject only if present and invalid/symlink/wrong-arch
+    if (!espeakNgDllCheck.foundPath && espeakNgDllCheck.error) {
+      missing.push(espeakNgDllCheck.error);
+    }
+    if (!piperPhonemizeCheck.foundPath && piperPhonemizeCheck.error) {
+      missing.push(piperPhonemizeCheck.error);
+    }
+  } else {
+    if (!espeakNgDllCheck.foundPath) {
+      missing.push(espeakNgDllCheck.error ?? 'espeak-ng.dll');
+    }
+    if (!piperPhonemizeCheck.foundPath && piperPhonemizeCheck.error) {
+      missing.push(piperPhonemizeCheck.error);
+    }
+  }
+
+  if (!espeakNgDataDir) {
+    missing.push('espeak-ng-data');
+  }
 
   const ok = architectureCompatible && missing.length === 0;
   const detail = ok
-    ? `Binário ${arch} validado com onnxruntime.dll, espeak-ng.dll e espeak-ng-data.`
+    ? layout === 'ohf-libpiper'
+      ? `Binário ${arch} validado (OHF-Voice/libpiper) com piper.dll, onnxruntime.dll e espeak-ng-data.`
+      : `Binário ${arch} validado (rhasspy/piper legado) com onnxruntime.dll, espeak-ng.dll e espeak-ng-data.`
     : `Dependências ou arquitetura inválidas em ${execDir}: em falta/erro (${missing.join(', ')}).`;
 
   return {
     checked: true,
     ok,
+    layout,
     architecture: arch,
     architectureCompatible,
-    onnxRuntimeDll,
-    espeakNgDll,
+    onnxRuntimeDll: onnxRuntimeCheck.foundPath,
+    onnxRuntimeProvidersSharedDll: providersCheck.foundPath,
+    espeakNgDll: espeakNgDllCheck.foundPath,
     espeakNgDataDir,
-    piperDll,
-    piperPhonemizeDll,
+    piperDll: piperDllCheck.foundPath,
+    piperPhonemizeDll: piperPhonemizeCheck.foundPath,
     missing,
     detail,
   };
@@ -522,7 +584,7 @@ function getSafeExecDirectory(execPath: string): string | undefined {
   return undefined;
 }
 
-function buildSafePiperEnv(
+export function buildSafePiperEnv(
   execPath: string,
   deps: PiperRuntimeDependencies | null | undefined,
   platform: NodeJS.Platform
@@ -530,7 +592,13 @@ function buildSafePiperEnv(
   const safeExecDir = getSafeExecDirectory(execPath);
   const extraDirs: string[] = [];
   if (safeExecDir) extraDirs.push(safeExecDir);
-  for (const dllPath of [deps?.onnxRuntimeDll, deps?.espeakNgDll, deps?.piperDll, deps?.piperPhonemizeDll]) {
+  for (const dllPath of [
+    deps?.piperDll,
+    deps?.onnxRuntimeDll,
+    deps?.onnxRuntimeProvidersSharedDll,
+    deps?.espeakNgDll,
+    deps?.piperPhonemizeDll,
+  ]) {
     if (dllPath) {
       const dllDir = getSafeExecDirectory(dllPath);
       if (dllDir && !extraDirs.includes(dllDir)) {
@@ -561,12 +629,13 @@ export interface BuildPiperArgsOptions {
   noiseWidth?: number;
   sentenceSilence?: number;
   speakerId?: number | null;
+  espeakDataDir?: string | null;
   volume?: number;
   applyVolumeFlag?: boolean;
 }
 
 export function buildPiperArgs(
-  variant: PiperVariant,
+  _variant: PiperVariant,
   modelPath: string,
   outputWavPath: string,
   lengthScale: number,
@@ -574,8 +643,10 @@ export function buildPiperArgs(
 ): string[] {
   const caps = options?.capabilities;
   const modelFlag = caps?.modelFlag ?? '--model';
-  const outputFlag = caps?.outputFileFlag ?? (variant === 'piper1-gpl' ? '--output-file' : '--output_file');
-  const lengthFlag = caps?.lengthScaleFlag ?? (variant === 'piper1-gpl' ? '--length-scale' : '--length_scale');
+  // OHF-Voice/piper1-gpl 1.9.3 C++ (libpiper) and legacy rhasspy/piper both use underscore flags.
+  // Always honor the exact flags detected from --help when capabilities are present.
+  const outputFlag = caps?.outputFileFlag ?? '--output_file';
+  const lengthFlag = caps?.lengthScaleFlag ?? '--length_scale';
   const clampedLength = Math.min(2.0, Math.max(0.5, Number.isFinite(lengthScale) ? lengthScale : 1.0));
   const args = [modelFlag, modelPath, outputFlag, outputWavPath, lengthFlag, String(Number(clampedLength.toFixed(2)))];
 
@@ -598,6 +669,13 @@ export function buildPiperArgs(
     options.speakerId >= 0
   ) {
     args.push(caps.speakerFlag, String(options.speakerId));
+  }
+  if (
+    caps?.espeakDataFlag &&
+    typeof options?.espeakDataDir === 'string' &&
+    options.espeakDataDir.trim().length > 0
+  ) {
+    args.push(caps.espeakDataFlag, options.espeakDataDir.trim());
   }
   if (
     options?.applyVolumeFlag &&
@@ -763,8 +841,11 @@ export class VoiceService {
       if (localAppData) {
         dirsToScan.push(
           path.join(localAppData, 'Programs', 'piper'),
+          path.join(localAppData, 'Programs', 'piper', 'bin'),
           path.join(localAppData, 'Programs', 'piper1-gpl'),
+          path.join(localAppData, 'Programs', 'piper1-gpl', 'bin'),
           path.join(localAppData, 'Programs', 'libpiper'),
+          path.join(localAppData, 'Programs', 'libpiper', 'bin'),
           path.join(localAppData, 'Jarvis', 'bin'),
           path.join(localAppData, 'Programs', 'whisper.cpp')
         );
@@ -965,6 +1046,7 @@ export class VoiceService {
 
     const capabilities = helpResult.compatible ? detectPiperCapabilities(helpRaw) : null;
 
+    let versionRawCombined = '';
     let versionInfo: { version: string | null; meetsPiper15: boolean | null } = {
       version: null,
       meetsPiper15: null,
@@ -973,13 +1055,16 @@ export class VoiceService {
       for (const verFlag of ['--version', '-V'] as const) {
         try {
           const { stdout, stderr } = await this.execRunner(execPath, [verFlag], probeExecOpts);
-          const parsed = parsePiperVersionOutput(`${stdout}\n${stderr}`);
+          const raw = `${stdout}\n${stderr}`;
+          versionRawCombined += `\n${raw}`;
+          const parsed = parsePiperVersionOutput(raw);
           if (parsed.version) {
             versionInfo = parsed;
             break;
           }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
+          versionRawCombined += `\n${msg}`;
           const parsed = parsePiperVersionOutput(msg);
           if (parsed.version) {
             versionInfo = parsed;
@@ -995,12 +1080,43 @@ export class VoiceService {
       }
     }
 
+    let finalVariant = helpResult.variant;
+    let finalDetail = helpResult.detail;
+    let finalDependencies = dependencies;
+    let finalCompatible = helpResult.compatible;
+
+    const versionMentionsOhf = /(?:ohf-voice\/(?:piper1-gpl|libpiper)|piper1-gpl|libpiper)/i.test(versionRawCombined);
+    if (
+      finalCompatible &&
+      finalVariant === 'rhasspy-cpp' &&
+      (versionMentionsOhf || (dependencies.layout === 'ohf-libpiper' && versionInfo.meetsPiper15 === true))
+    ) {
+      finalVariant = 'piper1-gpl';
+      finalDetail = 'Variante OHF-Voice/piper1-gpl (libpiper) compatível (texto via stdin UTF-8, --output_file, --length_scale).';
+    }
+
+    // Ensure OHF-Voice variant strictly enforces piper.dll + onnxruntime.dll + espeak-ng-data
+    // even if the executable was renamed (e.g. piper.exe).
+    if (finalCompatible && finalVariant === 'piper1-gpl' && dependencies.checked && dependencies.layout !== 'ohf-libpiper') {
+      finalDependencies = inspectPiperRuntimeDependencies(execPath, {
+        platform: this.platform,
+        targetArch: this.targetArch,
+        variant: 'piper1-gpl',
+      });
+      if (!finalDependencies.ok) {
+        finalCompatible = false;
+        finalDetail = finalDependencies.detail;
+      }
+    }
+
     const result = {
-      ...helpResult,
+      variant: finalVariant,
+      compatible: finalCompatible,
+      detail: finalDetail,
       version: versionInfo.version,
       meetsPiper15: versionInfo.meetsPiper15,
       capabilities,
-      dependencies,
+      dependencies: finalDependencies,
     };
     this.piperProbeCache.set(execPath, { checkedAt: Date.now(), mtimeMs, value: result });
     return result;
@@ -2018,6 +2134,7 @@ export class VoiceService {
         noiseWidth,
         sentenceSilence,
         speakerId: validatedSpeakerId,
+        espeakDataDir: piperProbe.dependencies?.espeakNgDataDir ?? undefined,
         volume: req.volume,
         applyVolumeFlag: req.applyPiperVolume,
       });

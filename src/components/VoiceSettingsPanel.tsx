@@ -1030,6 +1030,17 @@ export function VoiceSettingsPanel({
 
                   {piperProbe.dependencies?.checked && (
                     <div className="flex flex-wrap gap-1.5 text-[10px]">
+                      {(piperProbe.dependencies.layout === 'ohf-libpiper' || piperProbe.dependencies.piperDll) && (
+                        <span
+                          className={`rounded border px-1.5 py-0.5 font-mono ${
+                            piperProbe.dependencies.piperDll
+                              ? 'border-emerald-400/35 bg-emerald-500/10 text-emerald-200'
+                              : 'border-rose-400/35 bg-rose-500/10 text-rose-200'
+                          }`}
+                        >
+                          piper.dll {piperProbe.dependencies.piperDll ? '✓' : '✗'}
+                        </span>
+                      )}
                       <span
                         className={`rounded border px-1.5 py-0.5 font-mono ${
                           piperProbe.dependencies.onnxRuntimeDll
@@ -1039,15 +1050,17 @@ export function VoiceSettingsPanel({
                       >
                         onnxruntime.dll {piperProbe.dependencies.onnxRuntimeDll ? '✓' : '✗'}
                       </span>
-                      <span
-                        className={`rounded border px-1.5 py-0.5 font-mono ${
-                          piperProbe.dependencies.espeakNgDll
-                            ? 'border-emerald-400/35 bg-emerald-500/10 text-emerald-200'
-                            : 'border-rose-400/35 bg-rose-500/10 text-rose-200'
-                        }`}
-                      >
-                        espeak-ng.dll {piperProbe.dependencies.espeakNgDll ? '✓' : '✗'}
-                      </span>
+                      {(piperProbe.dependencies.layout !== 'ohf-libpiper' || piperProbe.dependencies.espeakNgDll) && (
+                        <span
+                          className={`rounded border px-1.5 py-0.5 font-mono ${
+                            piperProbe.dependencies.espeakNgDll
+                              ? 'border-emerald-400/35 bg-emerald-500/10 text-emerald-200'
+                              : 'border-rose-400/35 bg-rose-500/10 text-rose-200'
+                          }`}
+                        >
+                          espeak-ng.dll {piperProbe.dependencies.espeakNgDll ? '✓' : '✗'}
+                        </span>
+                      )}
                       <span
                         className={`rounded border px-1.5 py-0.5 font-mono ${
                           piperProbe.dependencies.espeakNgDataDir
@@ -1057,9 +1070,9 @@ export function VoiceSettingsPanel({
                       >
                         espeak-ng-data {piperProbe.dependencies.espeakNgDataDir ? '✓' : '✗'}
                       </span>
-                      {piperProbe.dependencies.piperDll && (
+                      {piperProbe.dependencies.onnxRuntimeProvidersSharedDll && (
                         <span className="rounded border border-emerald-400/35 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-emerald-200">
-                          piper.dll ✓
+                          onnxruntime_providers_shared.dll ✓
                         </span>
                       )}
                       {piperProbe.dependencies.piperPhonemizeDll && (

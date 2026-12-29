@@ -738,9 +738,11 @@ export type PiperArchitecture = 'x64' | 'x86' | 'arm64' | 'unknown';
 export interface PiperRuntimeDependencies {
   checked: boolean;
   ok: boolean;
+  layout?: 'ohf-libpiper' | 'rhasspy-cpp' | 'unknown';
   architecture: PiperArchitecture | null;
   architectureCompatible: boolean;
   onnxRuntimeDll: string | null;
+  onnxRuntimeProvidersSharedDll?: string | null;
   espeakNgDll: string | null;
   espeakNgDataDir: string | null;
   piperDll: string | null;
@@ -753,12 +755,17 @@ export interface PiperCapabilities {
   modelFlag?: '--model' | '-m' | null;
   configFlag?: '--config' | '-c' | null;
   outputFileFlag: '--output-file' | '--output_file' | '-f' | null;
+  outputDirFlag?: '--output_dir' | '--output-dir' | '-d' | null;
   lengthScaleFlag: '--length-scale' | '--length_scale' | null;
   noiseScaleFlag: '--noise-scale' | '--noise_scale' | null;
   noiseWidthFlag: '--noise-w-scale' | '--noise_w_scale' | '--noise-w' | '--noise_w' | null;
   sentenceSilenceFlag: '--sentence-silence' | '--sentence_silence' | null;
   speakerFlag?: '--speaker' | '-s' | null;
   volumeFlag: '--volume' | null;
+  espeakDataFlag?: '--espeak_data' | '--espeak-data' | null;
+  dataDirFlag?: '--data_dir' | '--data-dir' | null;
+  g2pwDirFlag?: '--g2pw_dir' | '--g2pw-dir' | null;
+  jsonInputFlag?: '--json-input' | '--json_input' | null;
 }
 
 export const PIPER_TUGAO_RECOMMENDED_PARAMS = {
@@ -771,7 +778,7 @@ export const PIPER_TUGAO_RECOMMENDED_PARAMS = {
 
 function hasCliFlag(helpText: string, flag: string): boolean {
   const escaped = flag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`(?:^|[\\s,|\\[\\]()=])${escaped}(?=$|[\\s,=\\]\\)<:])`, 'im');
+  const re = new RegExp(`(?:^|[\\s,|/\\[\\]()=])${escaped}(?=$|[\\s,/=\\]\\)<:])`, 'im');
   return re.test(helpText);
 }
 
@@ -794,6 +801,13 @@ export function detectPiperCapabilities(helpText: string): PiperCapabilities {
         ? '--output_file'
         : hasCliFlag(text, '-f')
           ? '-f'
+          : null,
+    outputDirFlag: hasCliFlag(text, '--output_dir')
+      ? '--output_dir'
+      : hasCliFlag(text, '--output-dir')
+        ? '--output-dir'
+        : hasCliFlag(text, '-d')
+          ? '-d'
           : null,
     lengthScaleFlag: hasCliFlag(text, '--length-scale')
       ? '--length-scale'
@@ -825,6 +839,26 @@ export function detectPiperCapabilities(helpText: string): PiperCapabilities {
         ? '-s'
         : null,
     volumeFlag: hasCliFlag(text, '--volume') ? '--volume' : null,
+    espeakDataFlag: hasCliFlag(text, '--espeak_data')
+      ? '--espeak_data'
+      : hasCliFlag(text, '--espeak-data')
+        ? '--espeak-data'
+        : null,
+    dataDirFlag: hasCliFlag(text, '--data_dir')
+      ? '--data_dir'
+      : hasCliFlag(text, '--data-dir')
+        ? '--data-dir'
+        : null,
+    g2pwDirFlag: hasCliFlag(text, '--g2pw_dir')
+      ? '--g2pw_dir'
+      : hasCliFlag(text, '--g2pw-dir')
+        ? '--g2pw-dir'
+        : null,
+    jsonInputFlag: hasCliFlag(text, '--json-input')
+      ? '--json-input'
+      : hasCliFlag(text, '--json_input')
+        ? '--json_input'
+        : null,
   };
 }
 
@@ -834,9 +868,11 @@ export function classifyPiperHelpOutput(helpText: string): {
   detail: string;
 } {
   const text = helpText || '';
+  const hasOhfBanner = /(?:ohf-voice\/(?:piper1-gpl|libpiper)|piper1-gpl|libpiper)/i.test(text);
   const hasModelFlag = hasCliFlag(text, '--model') || hasCliFlag(text, '-m');
   const hasOutputFileHyphen = hasCliFlag(text, '--output-file');
   const hasOutputFileUnderscore = hasCliFlag(text, '--output_file');
+  const hasOutputFileShort = hasCliFlag(text, '-f');
   const hasInputFileHyphen = hasCliFlag(text, '--input-file');
   const hasLengthScaleHyphen = hasCliFlag(text, '--length-scale');
   const hasLengthScaleUnderscore = hasCliFlag(text, '--length_scale');
@@ -850,16 +886,33 @@ export function classifyPiperHelpOutput(helpText: string): {
     hasCliFlag(text, '--noise_w_scale') ||
     hasCliFlag(text, '--noise_w') ||
     hasCliFlag(text, '--sentence_silence');
+  const hasEspeakDataFlag = hasCliFlag(text, '--espeak_data') || hasCliFlag(text, '--espeak-data');
+  const hasDataDirFlag = hasCliFlag(text, '--data_dir') || hasCliFlag(text, '--data-dir');
+  const hasG2pwDirFlag = hasCliFlag(text, '--g2pw_dir') || hasCliFlag(text, '--g2pw-dir');
 
-  if (
-    hasModelFlag &&
-    (hasInputFileHyphen ||
-      (hasOutputFileHyphen && (hasLengthScaleHyphen || hasNoiseHyphen)))
-  ) {
+  const hasAnyOutputFlag = hasOutputFileHyphen || hasOutputFileUnderscore || hasOutputFileShort;
+  const hasAnySynthesisFlag =
+    hasLengthScaleHyphen || hasLengthScaleUnderscore || hasNoiseHyphen || hasNoiseUnderscore;
+
+  // OHF-Voice/piper1-gpl 1.9.3 C++ (libpiper) uses underscore flags (--output_file, --length_scale,
+  // --noise_scale, --noise_w, --espeak_data, --data_dir, --g2pw_dir) plus --json-input, while
+  // hyphenated CLI builds use --output-file / --length-scale. Recognize both without misclassifying
+  // OHF-Voice 1.9.3 C++ as legacy rhasspy/piper.
+  const isOhfBannerMatch = hasModelFlag && hasOhfBanner && (hasAnyOutputFlag || hasAnySynthesisFlag);
+  const isOhfG2pwMatch = hasModelFlag && hasG2pwDirFlag && hasAnyOutputFlag;
+  const isOhfDataDirMatch =
+    hasModelFlag && hasOutputFileUnderscore && hasDataDirFlag && hasEspeakDataFlag && hasAnySynthesisFlag;
+  const isOhfHyphenMatch =
+    hasModelFlag && (hasInputFileHyphen || (hasOutputFileHyphen && (hasLengthScaleHyphen || hasNoiseHyphen)));
+
+  if (isOhfBannerMatch || isOhfG2pwMatch || isOhfDataDirMatch || isOhfHyphenMatch) {
+    const styleNote = hasOutputFileUnderscore || hasLengthScaleUnderscore
+      ? '--output_file, --length_scale'
+      : '--output-file, --length-scale';
     return {
       variant: 'piper1-gpl',
       compatible: true,
-      detail: 'Variante OHF-Voice/piper1-gpl compatível (texto via stdin UTF-8, --output-file, --length-scale).',
+      detail: `Variante OHF-Voice/piper1-gpl (libpiper) compatível (texto via stdin UTF-8, ${styleNote}).`,
     };
   }
   if (

@@ -613,8 +613,48 @@ test('voiceCatalog: Piper 1.9.3 C++ executable names, flexible version parsing, 
   assert.deepEqual(parsePiperVersionOutput('piper-onnx 1.20.1'), { version: null, meetsPiper15: null });
   assert.deepEqual(parsePiperVersionOutput('piper ready (onnx 1.16.0)'), { version: null, meetsPiper15: null });
 
-  // Short flags, --config, and --noise_w_scale detection
-  const shortHelp = `
+  // Real OHF-Voice/piper1-gpl 1.9.3 C++ (libpiper) help output (underscore flags, no --sentence-silence/--noise-w-scale)
+  const realOhf193HelpNoBanner = `
+usage: piper_exe [options]
+  -m / --model FILE          path to ONNX voice model
+  -c / --config FILE         path to JSON voice config
+  -f / --output_file FILE    path to output WAV file
+  -d / --output_dir DIR      path to output directory
+  -s / --speaker ID          speaker id (multi-speaker models)
+  --noise_scale FLOAT        generator noise
+  --length_scale FLOAT       phoneme length scale
+  --noise_w FLOAT            phoneme width noise
+  --espeak_data DIR          path to espeak-ng-data directory
+  --data_dir DIR             path to data directory
+  --g2pw_dir DIR             path to g2pW directory
+  --json-input               read JSON lines from stdin
+`;
+  const realOhf193WithBanner = `OHF-Voice/piper1-gpl libpiper 1.9.3\n${realOhf193HelpNoBanner}`;
+
+  const realCaps = detectPiperCapabilities(realOhf193HelpNoBanner);
+  assert.equal(realCaps.modelFlag, '--model');
+  assert.equal(realCaps.configFlag, '--config');
+  assert.equal(realCaps.outputFileFlag, '--output_file');
+  assert.equal(realCaps.outputDirFlag, '--output_dir');
+  assert.equal(realCaps.speakerFlag, '--speaker');
+  assert.equal(realCaps.noiseScaleFlag, '--noise_scale');
+  assert.equal(realCaps.lengthScaleFlag, '--length_scale');
+  assert.equal(realCaps.noiseWidthFlag, '--noise_w');
+  assert.equal(realCaps.espeakDataFlag, '--espeak_data');
+  assert.equal(realCaps.dataDirFlag, '--data_dir');
+  assert.equal(realCaps.g2pwDirFlag, '--g2pw_dir');
+  assert.equal(realCaps.jsonInputFlag, '--json-input');
+  assert.equal(realCaps.sentenceSilenceFlag, null);
+  assert.equal(realCaps.volumeFlag, null);
+
+  // Must classify as piper1-gpl BOTH with and without explicit banner (never misclassified as rhasspy-cpp)
+  assert.equal(classifyPiperHelpOutput(realOhf193WithBanner).compatible, true);
+  assert.equal(classifyPiperHelpOutput(realOhf193WithBanner).variant, 'piper1-gpl');
+  assert.equal(classifyPiperHelpOutput(realOhf193HelpNoBanner).compatible, true);
+  assert.equal(classifyPiperHelpOutput(realOhf193HelpNoBanner).variant, 'piper1-gpl');
+
+  // Legacy hyphenated CLI compatibility still works
+  const shortCaps = detectPiperCapabilities(`
 usage: piper_exe [options]
   -m, --model FILE
   -c, --config FILE
@@ -623,8 +663,7 @@ usage: piper_exe [options]
   --noise-scale: FLOAT
   --noise_w_scale: FLOAT
   --sentence-silence: FLOAT
-`;
-  const shortCaps = detectPiperCapabilities(shortHelp);
+`);
   assert.equal(shortCaps.modelFlag, '--model');
   assert.equal(shortCaps.configFlag, '--config');
   assert.equal(shortCaps.outputFileFlag, '-f');
@@ -639,27 +678,23 @@ usage: piper_exe [options]
   assert.equal(shortOnlyCaps.configFlag, '-c');
   assert.equal(shortOnlyCaps.outputFileFlag, '-f');
 
-  // Variant classification
-  const gplLibpiperHelp = `
-libpiper 1.9.3
-  --model FILE
-  --output-file FILE
-  --length-scale FLOAT
-  --noise-scale FLOAT
-  --noise-w-scale FLOAT
-  --sentence-silence FLOAT
-`;
-  assert.equal(classifyPiperHelpOutput(gplLibpiperHelp).compatible, true);
-  assert.equal(classifyPiperHelpOutput(gplLibpiperHelp).variant, 'piper1-gpl');
-
+  // Legacy rhasspy/piper C++ still classifies as rhasspy-cpp
   const rhasspyHelp = `
 usage: piper [options]
   --model FILE
   --output_file FILE
   --length_scale FLOAT
+  --noise_scale FLOAT
+  --noise_w FLOAT
+  --sentence_silence FLOAT
 `;
   assert.equal(classifyPiperHelpOutput(rhasspyHelp).compatible, true);
   assert.equal(classifyPiperHelpOutput(rhasspyHelp).variant, 'rhasspy-cpp');
+
+  // Slash-separated banner-only OHF help without --g2pw_dir/--data_dir
+  const bannerSlashHelp = 'libpiper 1.9.3\n  -m/--model FILE\n  -f/--output_file FILE\n  --length_scale FLOAT\n';
+  assert.equal(classifyPiperHelpOutput(bannerSlashHelp).variant, 'piper1-gpl');
+  assert.equal(detectPiperCapabilities(bannerSlashHelp).outputFileFlag, '--output_file');
 
   assert.equal(classifyPiperHelpOutput('unrelated cli --help --version').compatible, false);
 });
