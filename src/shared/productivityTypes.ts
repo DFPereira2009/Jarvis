@@ -110,6 +110,12 @@ export interface CalendarConflict {
   overlapEnd: string;
 }
 
+export interface AvailabilitySlot {
+  startAt: string;
+  endAt: string;
+  durationMinutes: number;
+}
+
 export interface ProductivityStoreData {
   schemaVersion: 1;
   spaces: WorkspaceSpace[];

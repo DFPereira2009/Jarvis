@@ -499,6 +499,8 @@ registerCanonicalToolHandlers({
   printerManager,
   knowledgeGraph,
   researchAgent,
+  getProductivityStore: () => (typeof expansionHandles !== 'undefined' ? expansionHandles.productivityStore : null),
+  getInboxStore: () => (typeof expansionHandles !== 'undefined' ? expansionHandles.inboxStore : null),
 });
 
 const mcpManager = new McpManager({

@@ -17,6 +17,10 @@ import type { ApprovalExecutionEngine } from '../security/approvals';
 import type { ExecutionControlManager } from '../security/execution-control';
 import { DATA_DIR, getRealSystemMetrics, type LocalStore } from '../store';
 import { getDiskSpaceInfo } from '../system/environment';
+import { analyzeKeywordUsage, runDeterministicSeoAudit } from '../content/seo-auditor';
+import { buildDeterministicProductivityDigest } from '../productivity/productivity-ai';
+import type { ProductivityStore } from '../productivity/productivity-store';
+import type { InboxStore } from '../inbox/inbox-store';
 import type { ToolExecutionRunner, ToolHandlerResult } from './tool-runner';
 
 const execFileAsync = promisify(execFile);
@@ -68,6 +72,8 @@ export interface RegisterCanonicalToolsOptions {
   printerManager: PrinterManager;
   knowledgeGraph: KnowledgeGraphStore;
   researchAgent: ResearchAgentService;
+  getProductivityStore?: () => ProductivityStore | null;
+  getInboxStore?: () => InboxStore | null;
 }
 
 /**
@@ -89,6 +95,8 @@ export function registerCanonicalToolHandlers(opts: RegisterCanonicalToolsOption
     printerManager,
     knowledgeGraph,
     researchAgent,
+    getProductivityStore,
+    getInboxStore,
   } = opts;
 
   const readSystemSnapshot = (): ToolHandlerResult => {
@@ -502,6 +510,121 @@ export function registerCanonicalToolHandlers(opts: RegisterCanonicalToolsOption
   toolRunner.registerHandler('system_optimize', async ({ args, signal }) =>
     executeOptimizeAction(args.actionId, signal)
   );
+
+  toolRunner.registerHandler('search_workspace', async ({ args }) => {
+    const pStore = getProductivityStore?.() ?? null;
+    if (!pStore) {
+      return {
+        ok: false,
+        unsupported: true,
+        errorCode: 'STORE_UNAVAILABLE',
+        output: '',
+        error: 'Productivity workspace store is not initialized in this runtime.',
+      };
+    }
+    const query = typeof args.query === 'string' ? args.query.trim().slice(0, 200) : '';
+    const hits = pStore.searchAll(query);
+    return {
+      ok: true,
+      outputData: {
+        query,
+        documentsCount: hits.documents.length,
+        tasksCount: hits.tasks.length,
+        eventsCount: hits.events.length,
+        documents: hits.documents.slice(0, 8).map((d) => ({ id: d.id, title: d.title, tags: d.tags })),
+        tasks: hits.tasks.slice(0, 10).map((t) => ({ id: t.id, title: t.title, status: t.status, priority: t.priority, dueDate: t.dueDate })),
+        events: hits.events.slice(0, 8).map((e) => ({ id: e.id, title: e.title, startAt: e.startAt, endAt: e.endAt })),
+      },
+      output: `Workspace matches for "${query}": ${hits.documents.length} document(s), ${hits.tasks.length} task(s), ${hits.events.length} event(s).`,
+    };
+  });
+
+  toolRunner.registerHandler('productivity_overview', async () => {
+    const pStore = getProductivityStore?.() ?? null;
+    if (!pStore) {
+      return {
+        ok: false,
+        unsupported: true,
+        errorCode: 'STORE_UNAVAILABLE',
+        output: '',
+        error: 'Productivity workspace store is not initialized in this runtime.',
+      };
+    }
+    const snap = pStore.getSnapshot();
+    const digest = buildDeterministicProductivityDigest({
+      tasks: snap.tasks,
+      events: snap.events,
+      documents: snap.documents,
+    });
+    return {
+      ok: true,
+      outputData: {
+        documentsCount: snap.documents.length,
+        projectsCount: snap.projects.length,
+        tasksCount: snap.tasks.length,
+        eventsCount: snap.events.length,
+        ...digest,
+      },
+      output: `Productivity: ${snap.documents.length} doc(s), ${digest.overdueCount} overdue task(s), ${digest.highPriorityOpen.length} high-priority open, ${digest.upcomingEventsCount} event(s) next 7d, ${digest.conflictsCount} conflict(s). ${digest.suggestedFocus}`,
+    };
+  });
+
+  toolRunner.registerHandler('inbox_overview', async ({ args }) => {
+    const iStore = getInboxStore?.() ?? null;
+    if (!iStore) {
+      return {
+        ok: false,
+        unsupported: true,
+        errorCode: 'STORE_UNAVAILABLE',
+        output: '',
+        error: 'Unified Inbox store is not initialized in this runtime.',
+      };
+    }
+    const limit = Math.max(1, Math.min(20, Math.floor(Number(args.limit) || 10)));
+    const snap = iStore.getSnapshot();
+    const attention = snap.conversations.filter((c) => c.needsAttention || c.unreadCount > 0).slice(0, limit);
+    return {
+      ok: true,
+      outputData: {
+        channels: snap.channels.map((c) => ({ id: c.id, name: c.name, type: c.type, status: c.status, enabled: c.enabled })),
+        totalConversations: snap.conversations.length,
+        attentionCount: snap.conversations.filter((c) => c.needsAttention || c.unreadCount > 0).length,
+        conversations: attention.map((c) => ({
+          id: c.id,
+          subject: c.subject,
+          channelType: c.channelType,
+          priority: c.priority,
+          status: c.status,
+          unreadCount: c.unreadCount,
+        })),
+      },
+      output: `Inbox: ${snap.channels.filter((c) => c.status === 'ready').length}/${snap.channels.length} channel(s) ready, ${snap.conversations.length} conversation(s), ${attention.length} needing attention.`,
+    };
+  });
+
+  toolRunner.registerHandler('seo_audit_html', async ({ args }) => {
+    const html = typeof args.html === 'string' ? args.html : '';
+    if (!html.trim()) {
+      return { ok: false, errorCode: 'INVALID_TOOL_ARGS', output: '', error: 'html string is required for seo_audit_html.' };
+    }
+    const url = typeof args.url === 'string' && args.url.trim() ? args.url.trim() : 'https://local-draft.invalid/';
+    const report = runDeterministicSeoAudit({ url, html: html.slice(0, 500_000) });
+    const keywords = Array.isArray(args.keywords)
+      ? args.keywords.filter((k): k is string => typeof k === 'string' && Boolean(k.trim())).slice(0, 20)
+      : [];
+    const keywordAnalysis = keywords.length > 0 ? analyzeKeywordUsage({ url, html: html.slice(0, 500_000), keywords }) : null;
+    return {
+      ok: true,
+      outputData: {
+        observableScore: report.observableScore,
+        findingsCount: report.findings.length,
+        metrics: report.metrics,
+        findings: report.findings.slice(0, 12),
+        ...(keywordAnalysis ? { keywordAnalysis } : {}),
+      },
+      output: `Offline SEO audit score: ${report.observableScore}/100 (${report.findings.length} finding(s), ${report.metrics.wordCount} word(s)).`,
+    };
+  });
 
   toolRunner.registerHandler('run_automation', async ({ args, principal, agent }) => {
     const workflowId = String(args.workflowId || '');

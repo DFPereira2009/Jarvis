@@ -2,6 +2,7 @@ import type express from 'express';
 import dns from 'node:dns/promises';
 import http from 'node:http';
 import https from 'node:https';
+import os from 'node:os';
 import type { BrowserAction, BrowserActionExecutionResult, BrowserActionTarget, BrowserCaptureResult } from '../src/shared/browserAgentTypes';
 import type { ContentAssetType, ContentPublishStatus } from '../src/shared/contentSeoTypes';
 import type { InboxConversationStatus, InboxPriority } from '../src/shared/inboxTypes';
@@ -15,13 +16,14 @@ import { evaluateBrowserActionPolicy } from './browser-agent/policy';
 import { BrowserAgentRunner } from './browser-agent/runner';
 import { generateContentDraftWithAi, synthesizeResearchSources } from './content/content-ai';
 import { ContentStore } from './content/content-store';
-import { runDeterministicSeoAudit } from './content/seo-auditor';
+import { analyzeKeywordUsage, compareSeoReports, runDeterministicSeoAudit } from './content/seo-auditor';
+import { evaluateLocalRuntimeCoexistence, getMagnitudeAdapter } from './ai-providers/registry';
 import { getChannelConnector, sanitizeTelegramError } from './inbox/connectors';
 import { analyzeConversationWithAi, classifyMessagePriorityDeterministic } from './inbox/inbox-ai';
 import { InboxStore } from './inbox/inbox-store';
 import { TelegramPollingService } from './inbox/telegram-poller';
 import { buildDeterministicProductivityDigest, generateProductivityDraftWithAi } from './productivity/productivity-ai';
-import { detectCalendarConflicts, expandEventOccurrences, ProductivityStore } from './productivity/productivity-store';
+import { detectCalendarConflicts, expandEventOccurrences, findAvailableSlots, ProductivityStore } from './productivity/productivity-store';
 import { CalendarReminderScheduler } from './productivity/reminder-scheduler';
 import { resolveAndValidatePublicHost, validatePublicHttpUrl } from './research/security';
 import type { ApprovalExecutionEngine } from './security/approvals';
@@ -908,6 +910,41 @@ export function registerExpansionRoutes(deps: ExpansionRoutesDeps): ExpansionRun
     res.json({ events: snapshot.events, occurrences: expanded, conflicts });
   });
 
+  app.get('/api/productivity/availability', (req, res) => {
+    if (!requireOwnerOrDesktop(req, res)) return;
+    const now = new Date();
+    const defaultStart = now.toISOString();
+    const defaultEnd = new Date(now.getTime() + 7 * 86_400_000).toISOString();
+    const startIso = typeof req.query.start === 'string' && req.query.start.trim() ? req.query.start.trim() : defaultStart;
+    const endIso = typeof req.query.end === 'string' && req.query.end.trim() ? req.query.end.trim() : defaultEnd;
+    const slotDurationMinutes = req.query.duration ? Number(req.query.duration) : 30;
+    const bufferMinutes = req.query.buffer ? Number(req.query.buffer) : 0;
+    const workdayStartHour = req.query.dayStart ? Number(req.query.dayStart) : 9;
+    const workdayEndHour = req.query.dayEnd ? Number(req.query.dayEnd) : 18;
+    const weekdaysOnly = req.query.weekdaysOnly !== 'false';
+    const result = findAvailableSlots(productivityStore.getSnapshot().events, {
+      startIso,
+      endIso,
+      slotDurationMinutes,
+      bufferMinutes,
+      workdayStartHour,
+      workdayEndHour,
+      weekdaysOnly,
+    });
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      startAt: startIso,
+      endAt: endIso,
+      slotDurationMinutes,
+      bufferMinutes,
+      slots: result.slots,
+    });
+  });
+
   app.post('/api/productivity/events', (req, res) => {
     if (!requireOwnerOrDesktop(req, res)) return;
     const body = (req.body ?? {}) as {
@@ -1135,6 +1172,102 @@ export function registerExpansionRoutes(deps: ExpansionRoutesDeps): ExpansionRun
     contentStore.recordAudit(report);
     broadcast('content:updated', { entity: 'audit', id: report.id });
     res.json({ ok: true, report });
+  });
+
+  app.post('/api/content/seo/analyze-keywords', async (req, res) => {
+    if (!requireOwnerOrDesktop(req, res)) return;
+    const body = (req.body ?? {}) as { url?: string; html?: string; keywords?: string[] };
+    let targetUrl = (body.url || '').trim();
+    let html = typeof body.html === 'string' ? body.html : '';
+    const keywords = Array.isArray(body.keywords) ? body.keywords : [];
+
+    if (!html && targetUrl) {
+      if (!requireExternalIntegrationsAuth(req, res)) return;
+      const fetched = await fetchPublicHtmlForSeoAudit(targetUrl);
+      if (!fetched.ok) {
+        res.status(400).json({ error: fetched.error });
+        return;
+      }
+      targetUrl = fetched.finalUrl;
+      html = fetched.html;
+    } else if (!html) {
+      res.status(400).json({ error: 'Provide either a public URL or raw HTML content to analyze keywords.' });
+      return;
+    }
+
+    const analysis = analyzeKeywordUsage({
+      url: targetUrl || 'https://local-draft.invalid/',
+      html,
+      keywords,
+    });
+    res.json({ ok: true, analysis });
+  });
+
+  app.post('/api/content/seo/compare', async (req, res) => {
+    if (!requireOwnerOrDesktop(req, res)) return;
+    const body = (req.body ?? {}) as {
+      primary?: { url?: string; html?: string };
+      competitors?: Array<{ url?: string; html?: string }>;
+    };
+    if (!body.primary) {
+      res.status(400).json({ error: 'primary page { url or html } is required.' });
+      return;
+    }
+
+    const resolvePage = async (item: { url?: string; html?: string }): Promise<{ ok: true; url: string; html: string } | { ok: false; error: string }> => {
+      const html = typeof item.html === 'string' ? item.html : '';
+      const url = (item.url || '').trim();
+      if (html) return { ok: true, url: url || 'https://local-draft.invalid/', html };
+      if (!url) return { ok: false, error: 'Each page must provide either html or a public url.' };
+      if (!requireExternalIntegrationsAuth(req, res)) return { ok: false, error: 'External web access disabled.' };
+      const fetched = await fetchPublicHtmlForSeoAudit(url);
+      if (!fetched.ok) return { ok: false, error: fetched.error };
+      return { ok: true, url: fetched.finalUrl, html: fetched.html };
+    };
+
+    const primary = await resolvePage(body.primary);
+    if (!primary.ok) {
+      if (!res.headersSent) res.status(400).json({ error: primary.error });
+      return;
+    }
+
+    const comps: Array<{ url: string; html: string }> = [];
+    for (const c of (body.competitors ?? []).slice(0, 5)) {
+      const resolved = await resolvePage(c);
+      if (!resolved.ok) {
+        if (!res.headersSent) res.status(400).json({ error: resolved.error });
+        return;
+      }
+      comps.push({ url: resolved.url, html: resolved.html });
+    }
+
+    const report = compareSeoReports({ primary: { url: primary.url, html: primary.html }, competitors: comps });
+    res.json({ ok: true, report });
+  });
+
+  // Optional external Magnitude local tiered inference status/probe routes
+  app.get('/api/ai/magnitude/status', (req, res) => {
+    if (!requireOwnerOrDesktop(req, res)) return;
+    const adapter = getMagnitudeAdapter();
+    const summary = adapter.getSummary();
+    const state = getState();
+    const totalRamGb = Number((os.totalmem() / 1024 ** 3).toFixed(1));
+    const availableRamGb = Number((os.freemem() / 1024 ** 3).toFixed(1));
+    const coexistence = evaluateLocalRuntimeCoexistence({
+      ollamaRunning: state.routingConfig.lastOllamaStatus === 'running',
+      magnitudeRunning: summary.reachable === true,
+      totalRamGb,
+      availableRamGb,
+      vramGb: 0,
+    });
+    res.json({ ok: true, provider: summary, coexistence });
+  });
+
+  app.post('/api/ai/magnitude/test', async (req, res) => {
+    if (!requireOwnerOrDesktop(req, res)) return;
+    const adapter = getMagnitudeAdapter();
+    const probe = await adapter.testConnection();
+    res.json({ ok: probe.ok, probe, provider: adapter.getSummary() });
   });
 
   app.post('/api/content/ai/generate', async (req, res) => {

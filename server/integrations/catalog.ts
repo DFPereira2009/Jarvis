@@ -8,7 +8,7 @@ import type {
   SearchProviderConfig,
   SearchProviderId,
 } from '../../src/shared/types';
-import { getNvidiaAdapter, getOpenRouterAdapter } from '../ai-providers/registry';
+import { getMagnitudeAdapter, getNvidiaAdapter, getOpenRouterAdapter } from '../ai-providers/registry';
 import { maskKeyHint } from '../ai-providers/types';
 import { probeOllamaServer } from '../ai';
 import type { ConfigManager } from '../config/config-manager';
@@ -121,6 +121,14 @@ export const PLANNED_INTEGRATIONS: ReadonlyArray<PlannedIntegrationDef> = [
     description: 'Trigger external workflow webhooks with payload inspection.',
     capabilities: ['List workflows', 'Trigger webhooks'],
     docsNote: 'Not yet implemented. Requires n8n instance URL and webhook signing.',
+  },
+  {
+    id: 'planned-dataforseo',
+    name: 'DataForSEO (OpenSEO optional)',
+    category: 'web_research',
+    description: 'Optional BYO API integration for live SERP rank tracking, search volume, backlinks, and AI visibility.',
+    capabilities: ['Keyword volume', 'Backlink profiles', 'Rank tracking'],
+    docsNote: 'Requires paid BYO DataForSEO API key. Jarvis local HTML SEO auditor, keyword density, and competitor comparison work free without it.',
   },
 ];
 
@@ -295,6 +303,43 @@ export function buildIntegrationCatalog(deps: IntegrationCatalogDeps): Integrati
     capabilities: ['Local chat', 'Model discovery', 'Streaming', 'Privacy-first'],
     lastCheckedAt: state.routingConfig.lastOllamaProbeAt ?? null,
     lastError: state.routingConfig.lastOllamaError ?? null,
+    canDisconnect: false,
+    canTest: true,
+    settingsRoute: 'ai',
+  });
+
+  // Magnitude (optional external local tiered GPU/RAM/SSD inference runtime)
+  const magnitudeAdapter = getMagnitudeAdapter();
+  const magnitudeSummary = magnitudeAdapter.getSummary();
+  let magnitudeStatus: IntegrationCatalogStatus = 'unverified';
+  let magnitudeDetail =
+    'Optional external runtime (Apache-2.0). Start Magnitude Desktop or `magnitude serve` on loopback port 10100, then click Test Connection.';
+  if (!magnitudeSummary.configured) {
+    magnitudeStatus = 'needs_setup';
+    magnitudeDetail = magnitudeSummary.lastError || 'Configure a local loopback URL for Magnitude.';
+  } else if (magnitudeSummary.reachable === true) {
+    magnitudeStatus = 'connected';
+    magnitudeDetail = `Magnitude loopback reachable with ${magnitudeSummary.modelsCount} model(s).`;
+  } else if (magnitudeSummary.reachable === false) {
+    magnitudeStatus = 'available';
+    magnitudeDetail = magnitudeSummary.lastError || 'Magnitude is not currently running on loopback port 10100.';
+  }
+  items.push({
+    id: 'ai-magnitude',
+    name: 'Magnitude (Local Tiered AI)',
+    category: 'ai_provider',
+    description: 'Optional external local inference engine (Apache-2.0) supporting GPU/RAM/NVMe-SSD tiered MoE models via /inference/v1.',
+    implemented: true,
+    connectable: true,
+    status: magnitudeStatus,
+    statusLabel: STATUS_LABELS[magnitudeStatus],
+    statusDetail: magnitudeDetail,
+    authType: 'local_service',
+    endpoint: magnitudeSummary.endpoint,
+    capabilities: ['Local loopback HTTP', 'Streaming', 'Model discovery', 'RAM/VRAM guard'],
+    lastCheckedAt: magnitudeSummary.lastCheckedAt,
+    lastError: magnitudeSummary.lastError,
+    docsNote: 'External optional install — Jarvis never bundles or auto-downloads Magnitude or model weights.',
     canDisconnect: false,
     canTest: true,
     settingsRoute: 'ai',
@@ -566,6 +611,23 @@ export async function testCatalogIntegration(
         : probe.error || 'Could not reach Ollama.',
       errorCode: probe.errorCode,
       latencyMs: probe.latencyMs ?? Date.now() - started,
+      checkedAt,
+    };
+  }
+
+  if (id === 'ai-magnitude') {
+    const adapter = getMagnitudeAdapter();
+    const probe = await adapter.testConnection();
+    return {
+      ok: probe.ok,
+      id,
+      status: probe.ok ? 'connected' : 'available',
+      statusLabel: probe.ok ? 'Connected' : 'Available',
+      message: probe.ok
+        ? `Magnitude reachable at ${probe.endpoint} (${probe.modelsCount} model(s)).`
+        : probe.error || 'Magnitude local runtime is not running.',
+      errorCode: probe.errorCode,
+      latencyMs: probe.latencyMs,
       checkedAt,
     };
   }

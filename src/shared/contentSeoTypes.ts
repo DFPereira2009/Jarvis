@@ -153,3 +153,47 @@ export interface ContentAiSynthesizeResponse {
   documentId?: string;
   error?: string;
 }
+
+export interface KeywordUsageEntry {
+  keyword: string;
+  count: number;
+  densityPct: number;
+  inTitle: boolean;
+  inMetaDescription: boolean;
+  inH1: boolean;
+  inUrl: boolean;
+  inFirstParagraph: boolean;
+  status: 'optimal' | 'missing' | 'overused';
+}
+
+export interface SeoKeywordAnalysis {
+  sourceUrl: string;
+  wordCount: number;
+  keywords: KeywordUsageEntry[];
+  topTerms: Array<{ term: string; count: number; densityPct: number }>;
+  findings: string[];
+  limitations: string[];
+}
+
+export interface SeoCompetitorSnapshot {
+  sourceUrl: string;
+  observableScore: number;
+  wordCount: number;
+  h1Count: number;
+  internalLinks: number;
+  externalLinks: number;
+  imagesMissingAlt: number;
+  hasMetaDescription: boolean;
+  hasCanonical: boolean;
+  topTerms: string[];
+}
+
+export interface SeoCompareReport {
+  primary: SeoCompetitorSnapshot;
+  competitors: SeoCompetitorSnapshot[];
+  keywordGaps: string[];
+  advantages: string[];
+  gaps: string[];
+  limitations: string[];
+}
+

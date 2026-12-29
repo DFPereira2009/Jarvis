@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import type {
+  AvailabilitySlot,
   CalendarConflict,
   CalendarEvent,
   CalendarRecurrence,
@@ -204,6 +205,100 @@ export function detectCalendarConflicts(
     }
   }
   return conflicts;
+}
+
+/**
+ * Cal.diy-style local availability slot finder.
+ * Expands recurring calendar events, merges overlapping busy blocks (with optional buffer),
+ * and emits free non-overlapping slots within the configured daily working window.
+ */
+export function findAvailableSlots(
+  events: CalendarEvent[],
+  options: {
+    startIso: string;
+    endIso: string;
+    slotDurationMinutes?: number;
+    bufferMinutes?: number;
+    workdayStartHour?: number;
+    workdayEndHour?: number;
+    weekdaysOnly?: boolean;
+    maxSlots?: number;
+  }
+): { ok: true; slots: AvailabilitySlot[] } | { ok: false; error: string } {
+  const rangeStartMs = Date.parse(options.startIso);
+  const rangeEndMs = Date.parse(options.endIso);
+  if (!Number.isFinite(rangeStartMs) || !Number.isFinite(rangeEndMs) || rangeEndMs <= rangeStartMs) {
+    return { ok: false, error: 'Invalid availability date range.' };
+  }
+  const maxRangeMs = 31 * 86_400_000;
+  const clampedEndMs = Math.min(rangeEndMs, rangeStartMs + maxRangeMs);
+  const slotMin = Math.max(5, Math.min(480, Math.floor(options.slotDurationMinutes ?? 30)));
+  const slotMs = slotMin * 60_000;
+  const bufferMs = Math.max(0, Math.min(120, Math.floor(options.bufferMinutes ?? 0))) * 60_000;
+  const startHour = Math.max(0, Math.min(23, Math.floor(options.workdayStartHour ?? 9)));
+  const endHour = Math.max(startHour + 1, Math.min(24, Math.floor(options.workdayEndHour ?? 18)));
+  const weekdaysOnly = options.weekdaysOnly !== false;
+  const maxSlots = Math.max(1, Math.min(100, Math.floor(options.maxSlots ?? 40)));
+
+  // Collect busy intervals expanded from all events (including recurring)
+  const busy: Array<{ start: number; end: number }> = [];
+  for (const ev of events) {
+    const occs = expandEventOccurrences(ev, rangeStartMs - bufferMs, clampedEndMs + bufferMs, 80);
+    for (const occ of occs) {
+      const s = Date.parse(occ.occurrenceStart) - bufferMs;
+      const e = Date.parse(occ.occurrenceEnd) + bufferMs;
+      if (Number.isFinite(s) && Number.isFinite(e) && e > s) {
+        busy.push({ start: s, end: e });
+      }
+    }
+  }
+  busy.sort((a, b) => a.start - b.start);
+
+  // Merge overlapping busy intervals
+  const merged: Array<{ start: number; end: number }> = [];
+  for (const interval of busy) {
+    const prev = merged[merged.length - 1];
+    if (prev && interval.start <= prev.end) {
+      prev.end = Math.max(prev.end, interval.end);
+    } else {
+      merged.push({ ...interval });
+    }
+  }
+
+  const slots: AvailabilitySlot[] = [];
+  const cursorDay = new Date(rangeStartMs);
+  cursorDay.setHours(0, 0, 0, 0);
+
+  while (cursorDay.getTime() <= clampedEndMs && slots.length < maxSlots) {
+    const dow = cursorDay.getDay();
+    if (!weekdaysOnly || (dow !== 0 && dow !== 6)) {
+      const winStart = new Date(cursorDay);
+      winStart.setHours(startHour, 0, 0, 0);
+      const winEnd = new Date(cursorDay);
+      winEnd.setHours(endHour, 0, 0, 0);
+
+      let slotCursor = Math.max(winStart.getTime(), rangeStartMs);
+      const dayEnd = Math.min(winEnd.getTime(), clampedEndMs);
+
+      while (slotCursor + slotMs <= dayEnd && slots.length < maxSlots) {
+        const candidateEnd = slotCursor + slotMs;
+        const clash = merged.find((b) => b.start < candidateEnd && b.end > slotCursor);
+        if (!clash) {
+          slots.push({
+            startAt: new Date(slotCursor).toISOString(),
+            endAt: new Date(candidateEnd).toISOString(),
+            durationMinutes: slotMin,
+          });
+          slotCursor = candidateEnd;
+        } else {
+          slotCursor = Math.max(slotCursor + 5 * 60_000, clash.end);
+        }
+      }
+    }
+    cursorDay.setDate(cursorDay.getDate() + 1);
+  }
+
+  return { ok: true, slots };
 }
 
 export class ProductivityStore {

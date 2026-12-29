@@ -1,5 +1,13 @@
 import crypto from 'node:crypto';
-import type { SeoAuditMetrics, SeoAuditReport, SeoFinding } from '../../src/shared/contentSeoTypes';
+import type {
+  KeywordUsageEntry,
+  SeoAuditMetrics,
+  SeoAuditReport,
+  SeoCompareReport,
+  SeoCompetitorSnapshot,
+  SeoFinding,
+  SeoKeywordAnalysis,
+} from '../../src/shared/contentSeoTypes';
 
 function stripTags(html: string): string {
   return html
@@ -322,3 +330,231 @@ export function runDeterministicSeoAudit(params: {
     ],
   };
 }
+
+const SEO_STOPWORDS = new Set([
+  'the', 'and', 'for', 'that', 'this', 'with', 'from', 'your', 'have', 'more', 'will', 'about', 'what', 'when',
+  'where', 'which', 'into', 'than', 'them', 'then', 'they', 'been', 'were', 'also', 'some', 'such', 'only', 'over',
+  'para', 'com', 'uma', 'por', 'mais', 'como', 'mas', 'dos', 'das', 'nos', 'nas', 'que', 'sem', 'sobre', 'entre',
+  'também', 'pode', 'podem', 'seja', 'esta', 'este', 'esse', 'essa', 'isso', 'aqui', 'muito', 'todos', 'todas',
+  'foi', 'são', 'está', 'estão', 'ser', 'ter', 'fazer', 'seus', 'suas', 'nosso', 'nossa', 'você', 'seu', 'sua',
+]);
+
+function normalizeForMatch(text: string): string {
+  return String(text ?? '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function extractTopTerms(plainText: string, limit = 15): Array<{ term: string; count: number; densityPct: number }> {
+  const words = normalizeForMatch(plainText)
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 4 && !SEO_STOPWORDS.has(w) && !/^\d+$/.test(w));
+  const totalWords = Math.max(1, words.length);
+  const counts = new Map<string, number>();
+  for (const w of words) {
+    counts.set(w, (counts.get(w) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, limit)
+    .map(([term, count]) => ({
+      term,
+      count,
+      densityPct: Number(((count / totalWords) * 100).toFixed(2)),
+    }));
+}
+
+/**
+ * Deterministic on-page keyword usage & density analyzer over observable HTML.
+ * Never fabricates search volume, keyword difficulty, CPC, or SERP rankings.
+ */
+export function analyzeKeywordUsage(params: {
+  url?: string;
+  html: string;
+  keywords: string[];
+}): SeoKeywordAnalysis {
+  const rawHtml = String(params.html ?? '');
+  const sourceUrl = String(params.url ?? '').trim() || 'https://local-draft.invalid/';
+  const bodyOnlyHtml = rawHtml.replace(/<head\b[^>]*>[\s\S]*?<\/head>/gi, ' ');
+  const plainText = stripTags(bodyOnlyHtml);
+  const normalizedBody = normalizeForMatch(plainText);
+  const words = normalizedBody ? normalizedBody.split(/\s+/).filter(Boolean) : [];
+  const wordCount = words.length;
+
+  const titleMatch = rawHtml.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const normalizedTitle = normalizeForMatch(titleMatch ? stripTags(titleMatch[1]) : '');
+
+  const metaTags = rawHtml.match(/<meta\b[^>]*>/gi) ?? [];
+  let metaDescription = '';
+  for (const tag of metaTags) {
+    if (getAttr(tag, 'name').toLowerCase() === 'description') {
+      metaDescription = getAttr(tag, 'content');
+      break;
+    }
+  }
+  const normalizedMeta = normalizeForMatch(metaDescription);
+
+  const h1Match = rawHtml.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+  const normalizedH1 = normalizeForMatch(h1Match ? stripTags(h1Match[1]) : '');
+
+  const firstPMatch = rawHtml.match(/<p[^>]*>([\s\S]*?)<\/p>/i);
+  const normalizedFirstP = normalizeForMatch(firstPMatch ? stripTags(firstPMatch[1]) : '');
+
+  const normalizedUrl = normalizeForMatch(sourceUrl.replace(/[-_/+]/g, ' '));
+
+  const uniqueKeywords = [...new Set(
+    (params.keywords ?? [])
+      .map((k) => String(k ?? '').trim())
+      .filter((k) => k.length >= 2)
+  )].slice(0, 25);
+
+  const findings: string[] = [];
+  const entries: KeywordUsageEntry[] = uniqueKeywords.map((rawKw) => {
+    const normKw = normalizeForMatch(rawKw);
+    const re = new RegExp(`(?:^|[^a-z0-9])${escapeRegex(normKw)}(?=$|[^a-z0-9])`, 'g');
+    let count = 0;
+    while (re.exec(normalizedBody) !== null) {
+      count += 1;
+    }
+    const kwWordCount = Math.max(1, normKw.split(/\s+/).length);
+    const densityPct = wordCount > 0 ? Number((((count * kwWordCount) / wordCount) * 100).toFixed(2)) : 0;
+
+    const inTitle = Boolean(normKw && normalizedTitle.includes(normKw));
+    const inMetaDescription = Boolean(normKw && normalizedMeta.includes(normKw));
+    const inH1 = Boolean(normKw && normalizedH1.includes(normKw));
+    const inUrl = Boolean(normKw && normalizedUrl.includes(normKw));
+    const inFirstParagraph = Boolean(normKw && normalizedFirstP.includes(normKw));
+
+    const status: KeywordUsageEntry['status'] =
+      count === 0 ? 'missing' : densityPct > 3.5 ? 'overused' : 'optimal';
+
+    if (status === 'missing') {
+      findings.push(`Keyword "${rawKw}" was not found in the visible page text.`);
+    } else if (status === 'overused') {
+      findings.push(`Keyword "${rawKw}" density is high (${densityPct}%); consider reducing repetition to avoid stuffing.`);
+    } else if (!inTitle && !inH1) {
+      findings.push(`Keyword "${rawKw}" appears in body (${count}x) but is missing from both <title> and <h1>.`);
+    }
+
+    return {
+      keyword: rawKw,
+      count,
+      densityPct,
+      inTitle,
+      inMetaDescription,
+      inH1,
+      inUrl,
+      inFirstParagraph,
+      status,
+    };
+  });
+
+  return {
+    sourceUrl,
+    wordCount,
+    keywords: entries,
+    topTerms: extractTopTerms(plainText, 15),
+    findings,
+    limitations: [
+      'On-page term counts and density only — search volume, keyword difficulty, and CPC require an external BYO API (e.g., DataForSEO) and are NOT fabricated.',
+    ],
+  };
+}
+
+function buildCompetitorSnapshot(url: string, html: string): SeoCompetitorSnapshot {
+  const report = runDeterministicSeoAudit({ url, html });
+  const topTerms = extractTopTerms(stripTags(html), 20).map((t) => t.term);
+  return {
+    sourceUrl: report.sourceUrl,
+    observableScore: report.observableScore,
+    wordCount: report.metrics.wordCount,
+    h1Count: report.metrics.h1Count,
+    internalLinks: report.metrics.internalLinks,
+    externalLinks: report.metrics.externalLinks,
+    imagesMissingAlt: report.metrics.imagesMissingAlt,
+    hasMetaDescription: report.metrics.metaDescriptionLength > 0,
+    hasCanonical: Boolean(report.metrics.canonicalUrl),
+    topTerms,
+  };
+}
+
+/**
+ * Deterministic side-by-side HTML SEO comparison between a primary page and competitor pages.
+ * Surfaces real observable metric deltas and frequent competitor terms missing on the primary page.
+ */
+export function compareSeoReports(params: {
+  primary: { url: string; html: string };
+  competitors: Array<{ url: string; html: string }>;
+}): SeoCompareReport {
+  const primary = buildCompetitorSnapshot(params.primary.url, params.primary.html);
+  const competitors = params.competitors.slice(0, 5).map((c) => buildCompetitorSnapshot(c.url, c.html));
+
+  const primaryTerms = new Set(primary.topTerms);
+  const compTermFreq = new Map<string, number>();
+  for (const comp of competitors) {
+    for (const term of new Set(comp.topTerms)) {
+      if (!primaryTerms.has(term)) {
+        compTermFreq.set(term, (compTermFreq.get(term) ?? 0) + 1);
+      }
+    }
+  }
+  const keywordGaps = [...compTermFreq.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 15)
+    .map(([term]) => term);
+
+  const advantages: string[] = [];
+  const gaps: string[] = [];
+
+  if (competitors.length > 0) {
+    const avgScore = competitors.reduce((acc, c) => acc + c.observableScore, 0) / competitors.length;
+    const avgWords = competitors.reduce((acc, c) => acc + c.wordCount, 0) / competitors.length;
+    const avgInternal = competitors.reduce((acc, c) => acc + c.internalLinks, 0) / competitors.length;
+
+    if (primary.observableScore >= avgScore) {
+      advantages.push(`Observable HTML score (${primary.observableScore}) meets or beats competitor average (${avgScore.toFixed(1)}).`);
+    } else {
+      gaps.push(`Observable HTML score (${primary.observableScore}) trails competitor average (${avgScore.toFixed(1)}).`);
+    }
+
+    if (primary.wordCount < avgWords * 0.7) {
+      gaps.push(`Lower word count (${primary.wordCount}) vs competitor average (${Math.round(avgWords)}).`);
+    } else if (primary.wordCount > avgWords * 1.1) {
+      advantages.push(`More comprehensive text volume (${primary.wordCount} words vs ${Math.round(avgWords)} avg).`);
+    }
+
+    if (primary.internalLinks < avgInternal && avgInternal >= 2) {
+      gaps.push(`Fewer internal links (${primary.internalLinks}) vs competitor average (${avgInternal.toFixed(1)}).`);
+    }
+
+    if (primary.imagesMissingAlt > 0) {
+      gaps.push(`${primary.imagesMissingAlt} image(s) missing alt text on primary page.`);
+    }
+    if (!primary.hasMetaDescription) {
+      gaps.push('Primary page is missing a meta description.');
+    }
+    if (!primary.hasCanonical) {
+      gaps.push('Primary page is missing a canonical URL.');
+    }
+  }
+
+  return {
+    primary,
+    competitors,
+    keywordGaps,
+    advantages,
+    gaps,
+    limitations: [
+      'Comparison uses only observable static HTML metrics and extracted body terms.',
+      'Domain authority, backlink counts, live SERP positions, and organic traffic require optional paid external APIs (e.g., BYO DataForSEO) and are NOT fabricated.',
+    ],
+  };
+}
+
